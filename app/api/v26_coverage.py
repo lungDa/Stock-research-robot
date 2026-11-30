@@ -17,7 +17,12 @@ def summary(user=Depends(current_user)):
     six = get('v27:coverage:six_factor_provisional', {}) or {}
     universe = get('v26:universe:audit', {}) or {}
     verified = get('v26:universe:verified_symbols', {}) or {}
+    from app.services.rolling_coverage import MAX_OBSERVATION_AGE
+    rolling=get('v27:coverage:rolling',{}) or {}
     now = time.time()
+    oldest=rolling.get('oldest_observation_at')
+    rolling_fresh=(type(rolling.get('at')) in (int,float) and 0<=now-rolling['at']<=MAX_AGE
+                   and (oldest is None or type(oldest) in (int,float) and 0<=now-oldest<=MAX_OBSERVATION_AGE))
     diagnostic_fresh = isinstance(diagnostic.get('at'), (int, float)) and 0 <= now - diagnostic['at'] <= MAX_AGE
     six_fresh = isinstance(six.get('at'), (int, float)) and 0 <= now - six['at'] <= MAX_AGE
     universe_fresh = isinstance(universe.get('at'), (int, float)) and 0 <= now - universe['at'] <= MAX_AGE
@@ -44,6 +49,7 @@ def summary(user=Depends(current_user)):
             'market_complete': six.get('market_complete') if six_fresh else None,
             'verified': False,
         },
+        'rolling_financial_coverage': {**rolling,'fresh':True} if rolling_fresh else {'fresh':False},
         'three_field_diagnostic': {
             'fresh': diagnostic_fresh,
             'stock_count': diagnostic.get('market_symbols') if diagnostic_fresh else None,

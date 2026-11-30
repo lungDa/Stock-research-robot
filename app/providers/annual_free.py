@@ -96,6 +96,17 @@ def taiwan_rows(symbol, feeds, today, coverage=None):
         return rows.setdefault(str(year), {'currency':'TWD', 'provenance':'FinMind',
             'source_url':'https://finmind.github.io/tutor/TaiwanMarket/Fundamental/',
             'as_of':today.isoformat(), 'period_basis':'calendar_year', 'notes':[]})
+    from app.providers.date_windows import covers
+    def proof(year,field,feed,basis,unit='TWD',**extra):
+        # Only attach additional evidence when the worker has confirmed a
+        # complete date window for this source. Legacy/manual rows remain
+        # provisional and never gain a fabricated source period.
+        start,end=f'{year}-01-01',f'{year}-12-31'
+        if coverage is None or not covers(coverage.get(feed,[]),start,end):return
+        row(year).setdefault('field_sources',{})[field]={
+            'url':FINMIND,'provenance':'FinMind_derived','as_of':str(today),
+            'unit':unit,'period_start':start,'period_end':end,'basis':basis,
+            'dataset':feed,**extra}
     income = tw_series(feeds.get(TW_DATASETS[0], []), code)
     balance = tw_series(feeds.get(TW_DATASETS[1], []), code)
     cash = tw_series(feeds.get(TW_DATASETS[2], []), code)
@@ -103,7 +114,9 @@ def taiwan_rows(symbol, feeds, today, coverage=None):
         quarters = [f'{y}-{s}' for s in ('03-31','06-30','09-30','12-31')]
         for field, tag in [('revenue','Revenue'), ('net_income','IncomeAfterTaxes')]:
             vals = [income.get((d, tag)) for d in quarters]
-            if all(v is not None for v in vals): row(y)[field] = sum(vals)
+            if all(v is not None for v in vals):
+                row(y)[field] = sum(vals)
+                if field=='revenue':proof(y,field,TW_DATASETS[0],'sum_four_reported_quarters',quarter_ends=quarters)
         # FinMind EPS uses potentially inconsistent quarterly share bases.
         # Keep missing; an official Q4 annual figure or private annual import can fill it.
         end = f'{y}-12-31'
@@ -111,12 +124,12 @@ def taiwan_rows(symbol, feeds, today, coverage=None):
         ni = rows.get(str(y),{}).get('net_income')
         if ni is not None and eq is not None and prev is not None and min(eq,prev)>0:
             row(y)['roe_pct'] = ni / ((eq+prev)/2) * 100
-            row(y)['field_sources']={'roe_pct':{'url':'https://finmind.github.io/tutor/TaiwanMarket/Fundamental/',
+            row(y).setdefault('field_sources',{}).update({'roe_pct':{'url':'https://finmind.github.io/tutor/TaiwanMarket/Fundamental/',
                 'provenance':'FinMind_derived','as_of':str(today),'unit':'PERCENT_POINTS',
                 'period_start':f'{y}-01-01','period_end':end,
                 'basis':'full_year_total_net_income / mean opening and closing total equity',
                 'calculation':{'net_income':ni,'opening_equity':prev,'closing_equity':eq,'mean_equity':(eq+prev)/2,
-                               'quarter_ends':quarters,'scope':'total_consolidated_income_and_equity','currency':'TWD'}}}
+                               'quarter_ends':quarters,'scope':'total_consolidated_income_and_equity','currency':'TWD'}}})
         for field, tag in [('operating_cash_flow','CashFlowsFromOperatingActivities'),
                            ('capital_expenditure','PropertyAndPlantAndEquipment')]:
             val = cash.get((end,tag))
@@ -126,6 +139,7 @@ def taiwan_rows(symbol, feeds, today, coverage=None):
                     if val > 0: continue
                     val = -val
                 row(y)[field] = val
+                proof(y,field,TW_DATASETS[2],'reported_Q4_year_to_date_cash_flow')
         # Only an explicitly named paid cash-flow line, never policy × shares.
         paid=paid_dividend_total(feeds.get(TW_DATASETS[2],[]),code,end)
         if paid is not None:

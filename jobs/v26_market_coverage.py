@@ -6,10 +6,12 @@ six-factor verified completeness required to activate the 95% night gate.
 import math
 import re
 import time
-from app.db import get, get_many, put, init_db
+from app.db import get, get_many, put, put_many, init_db
 from app.services.freshness import local_now
 from app.services.data_queue import prioritize_missing
 from app.services.v26_coverage_adapter import from_documents, PREFIXES
+from app.services.market_coverage import verified_market_symbols
+from app.services.rolling_coverage import accumulate
 
 FIELDS = ('eps', 'roe_pct', 'cash_dividends_paid')
 
@@ -45,21 +47,27 @@ def inspect(symbol, docs, years):
 def run():
     init_db()
     now = time.time()
-    years = list(range(local_now().year - 1, local_now().year - 6, -1))
+    year_now=local_now().year
+    years = list(range(year_now - 1, year_now - 6, -1))
     markets = [get('universe:small:' + market, {}) for market in ('TW', 'TWO')]
     complete = all(m.get('complete') is True and m.get('rows') for m in markets)
     symbols = sorted({row.get('symbol') for m in markets for row in m.get('rows', [])
                       if isinstance(row, dict) and re.fullmatch(r'\d{4}\.(TW|TWO)', str(row.get('symbol', '')))})
+    trusted = verified_market_symbols(get,now,get_many)
+    if trusted:
+        symbols=trusted
+        complete=True
     if not symbols:
         return {'state': 'no_universe', 'verified': False}
+    observations={}
     total_known = 0
     six_known = 0
     six_expected = 0
     six_missing = {}
-    six_priority = []
     priority = []
     completed_symbols = []
     previous = get('v26:priority:partial', {})
+    rolling_previous=get('v27:coverage:rolling_observations',{})
     previous_waiting = previous.get('waiting_since', {}) if isinstance(previous, dict) else {}
     if not isinstance(previous_waiting, dict):
         previous_waiting = {}
@@ -80,15 +88,13 @@ def run():
             quote = docs.get('quote:' + symbol, {})
             if quote.get('kind') == 'ETF':
                 continue
-            six = from_documents(symbol, docs, current_year=local_now().year)
+            six = from_documents(symbol, docs, current_year=year_now)
             six_known += six['complete_items']
             six_expected += six['expected_items']
+            observations[symbol]={'six_known':six['complete_items'],'six_expected':six['expected_items'],
+                'missing_by_factor':{f:len(gaps) for f,gaps in six['missing_years'].items()}}
             for field, gaps in six['missing_years'].items():
                 six_missing[field] = six_missing.get(field, 0) + len(gaps)
-            if six['complete_items'] < six['expected_items']:
-                six_priority.append({'symbol': symbol,
-                    'missing_fields': six['expected_items'] - six['complete_items'],
-                    'requested_at': previous_waiting.get(symbol, now)})
             status = inspect(symbol, docs, years)
             total_known += status['known']
             # A partial EPS/ROE history is useful for prioritization, but is
@@ -123,9 +129,13 @@ def run():
                 cash_verified += 1
             else:
                 cash_missing.append(item['symbol'] + ':' + str(item['year']))
-    put('v26:coverage:cursor', {'value': (cursor + len(selected)) % len(symbols)})
+    rolling=accumulate(rolling_previous,symbols,observations,year_now,now,bool(trusted))
+    retained_priority=prioritize_missing([
+        {'symbol':symbol,'missing_fields':row['six_expected']-row['six_known'],
+         'requested_at':row['waiting_since']}
+        for symbol,row in rolling['entries'].items() if row['six_known']<row['six_expected']
+    ],now=now)[:160]
     priority = prioritize_missing(priority, now=now)
-    six_priority = prioritize_missing(six_priority, now=now)
     count = len(priority) + len(completed_symbols)
     summary = {'state': 'diagnostic', 'at': now, 'market_complete': complete,
                'market_symbols': count, 'universe_symbols': len(symbols), 'batch_complete': len(selected) == len(symbols), 'years': years, 'fields': list(FIELDS),
@@ -136,28 +146,34 @@ def run():
                'partial_coverage_ratio': round(total_known / (count * 15), 4) if count else 0,
                'verified': False,
                'note': '僅EPS/ROE/現金股利支出三欄診斷；不含FCF、營收CAGR、殖利率與十年配息，不能觸發95%切換'}
-    put('v26:coverage:diagnostic', summary)
-    put('v27:coverage:six_factor_provisional', {
+    six_summary={
         'at': now, 'scope': 'SIX_FACTOR_PROVISIONAL', 'verified': False,
-        'market_complete': complete and len(selected) == len(symbols), 'stock_count': count,
+        'market_complete': bool(trusted) and count == len(symbols), 'stock_count': count,
         'known_items': six_known, 'expected_items': six_expected,
         'coverage_ratio': round(six_known / six_expected, 4) if six_expected else 0,
         'missing_by_factor': six_missing,
         'note': '六項指標既有資料初步診斷；未完成官方來源交叉核對，不能用於95%切換。',
-    })
-    put('v27:priority:six_factor_provisional', {
+    }
+    six_priority_snapshot={
         'at': now, 'scope': 'SIX_FACTOR_PROVISIONAL',
-        'symbols': [row['symbol'] for row in six_priority],
-        'waiting_since': {row['symbol']: row['requested_at'] for row in six_priority},
+        'symbols': [row['symbol'] for row in retained_priority],
+        'waiting_since': {row['symbol']: row['requested_at'] for row in retained_priority},
         'verified': False,
-    })
+    }
     # Keep a bounded snapshot. The worker rotates through this list and its
     # own checkpoint; this is not yet the full six-factor priority engine.
-    put('v26:priority:partial', {'at': now,
+    three_priority={'at': now,
                                   'symbols': [row['symbol'] for row in priority] + sorted(completed_symbols),
                                   'waiting_since': {row['symbol']: row['requested_at'] for row in priority},
-                                  'scope': 'THREE_FIELD_DIAGNOSTIC'})
-    return summary
+                                  'scope': 'THREE_FIELD_DIAGNOSTIC'}
+    put_many({'v26:coverage:cursor':{'value':(cursor+len(selected))%len(symbols)},
+              'v26:coverage:diagnostic':summary,
+              'v27:coverage:six_factor_provisional':six_summary,
+              'v27:priority:six_factor_provisional':six_priority_snapshot,
+              'v26:priority:partial':three_priority,
+              'v27:coverage:rolling_observations':rolling,
+              'v27:coverage:rolling':rolling['summary']})
+    return {**summary,'rolling':rolling['summary']}
 
 
 if __name__ == '__main__':

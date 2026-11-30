@@ -1,7 +1,7 @@
 """Small resumable official annual EPS/ROE batches, without a paid data token."""
 import os,re,time,copy
 from datetime import datetime,timezone
-from app.db import init_db,get,get_many,put,leased
+from app.db import init_db,get,get_many,put,put_many,leased
 from app.services.data_queue import requested,source_slot
 from app.services.accounts import member_users
 from app.services.watchlist import watches
@@ -21,12 +21,14 @@ def failure_detail(exc,stage):
 def run(symbols=None,max_requests=4,seconds=24):
     started=time.monotonic();init_db();start=time.monotonic();now=time.time();count=0;touched=set();failed=0
     failures=[]
+    market_batch=None
     stop_reason=None;scanned=0;skipped=0;total=0;preparation_seconds=0
     max_requests=max(1,min(int(max_requests),4));seconds=max(1,min(float(seconds),24))
     def finish(state,reason=None,persist=True):
         result={'state':state,'official_requests':count,'updated_symbols':len(touched),
                 'failed_feeds':failed,'failures':failures,'stop_reason':reason,
                 'total_tasks':total,'scanned_tasks':scanned,'skipped_feed_cooldown':skipped,
+                'scope':'market_cohort' if market_batch else 'requested_and_tracked',
                 'db_init_seconds':round(start-started,3),'preparation_seconds':round(preparation_seconds,3),
                 'elapsed_budget_seconds':round(time.monotonic()-start,3),'budget_seconds':seconds,
                 'updated_at':datetime.now(timezone.utc).isoformat()}
@@ -43,12 +45,37 @@ def run(symbols=None,max_requests=4,seconds=24):
         if symbols is None:
             symbols=list(requested())+[s for u in member_users() for s in watches(u)]
             symbols+=[s.strip() for s in os.getenv('ANNUAL_SYMBOLS','').split(',') if s.strip()]
+            # Only the existing financial background workflow enables market
+            # backfill. Alternate with normal watch/request work; never spend
+            # extra provider slots or change explicit per-stock requests.
+            if os.getenv('MOPS_MARKET_BATCH')=='1':
+                from app.services.market_coverage import verified_market_symbols
+                from app.services.annual_priority import choose_market_batch
+                universe=verified_market_symbols(get,now,get_many)
+                if universe:
+                    turn=get('mopsfin:market_turn',{}).get('value',0)%2
+                    put('mopsfin:market_turn',{'value':1-turn})
+                    if turn or not symbols:
+                        saved=get('mopsfin:market_batch',{})
+                        cohort=saved.get('symbols',[])
+                        if (not isinstance(cohort,list) or not cohort or len(cohort)>6
+                                or any(s not in universe for s in cohort)):
+                            cursor=int(get('mopsfin:market_cursor',{}).get('value',0))%len(universe)
+                            cohort,advance=choose_market_batch(universe,cursor,get('v27:priority:six_factor_provisional',{}),now,limit=6)
+                            saved={'symbols':cohort,'next_market_cursor':(cursor+advance)%len(universe)}
+                            put_many({'mopsfin:market_batch':saved,'mopsfin:market_batch:cursor':{'value':0}})
+                        symbols=cohort
+                        market_batch=saved
         symbols=sorted({normalize(s) for s in symbols if s.strip()})
         symbols=[s for s in symbols if re.fullmatch(r'\d{4}\.(TW|TWO)',s)]
         kinds={}
         for offset in range(0,len(symbols),80):
             kinds.update(get_many(['quote:'+s for s in symbols[offset:offset+80]]))
-        symbols=[s for s in symbols if kinds.get('quote:'+s,{}).get('kind')!='ETF']
+        # In a reconciled official company cohort, the verified registry is
+        # more authoritative than an old quote's classification. For personal
+        # requests preserve the existing ETF exclusion policy.
+        if not market_batch:
+            symbols=[s for s in symbols if kinds.get('quote:'+s,{}).get('kind')!='ETF']
         def download(path,**kwargs):
             nonlocal count,stop_reason
             if budget_limit():raise StopIteration
@@ -81,7 +108,8 @@ def run(symbols=None,max_requests=4,seconds=24):
             failed=1;failures.append(detail)
             return finish('failed','catalog_failure')
         tasks=[(symbol,field) for field in ('eps','roe_pct') for symbol in symbols]
-        cursor_key='mopsfin:cursor' if len(symbols)>1 else 'mopsfin:cursor:'+symbols[0]
+        cursor_key=('mopsfin:market_batch:cursor' if market_batch else
+                    'mopsfin:cursor' if len(symbols)>1 else 'mopsfin:cursor:'+symbols[0])
         cursor=get(cursor_key,{'value':0})['value']%len(tasks)
         feed_states={}
         feed_keys=['mopsfin:feed:'+symbol+':'+field for symbol,field in tasks]
@@ -89,7 +117,7 @@ def run(symbols=None,max_requests=4,seconds=24):
             if budget_limit():break
             feed_states.update(get_many(feed_keys[at:at+80]))
         next_cursor=cursor
-        for offset in range(len(tasks)):
+        for offset in range(len(tasks)-cursor if market_batch else len(tasks)):
             if budget_limit():break
             i=(cursor+offset)%len(tasks);symbol,field=tasks[i];key='mopsfin:feed:'+symbol+':'+field
             state=feed_states.get(key,{})
@@ -145,6 +173,11 @@ def run(symbols=None,max_requests=4,seconds=24):
                     put('annual:source:mopsfin',{'next_attempt':now+86400,**detail})
                     stop_reason='source_cooldown';break
         if scanned:put(cursor_key,{'value':next_cursor})
+        if market_batch and scanned and next_cursor==0:
+            # Complete one cohort before replacing it; metadata-only attempts
+            # keep the same company/metric checkpoint.
+            put_many({'mopsfin:market_batch':{},'mopsfin:market_batch:cursor':{'value':0},
+                      'mopsfin:market_cursor':{'value':market_batch['next_market_cursor']}})
         if failed:return finish('partial',stop_reason or 'feed_failure')
         if stop_reason:return finish('limited',stop_reason)
         if skipped==total:return finish('cooldown','feed_cooldown')

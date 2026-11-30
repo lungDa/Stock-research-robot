@@ -29,28 +29,40 @@ def deliver(user,key,texts,dry_run,remaining):
     return remaining
 
 def ranking_snapshots(target):
-    """Publish only date-bound snapshots, with an independent TWSE closing report."""
+    """Keep same-date market evidence across partial responses."""
     from app.providers.taiwan_official import snapshot, dated_tw_snapshot
+    from app.services.market_coverage import date_rows, merge_date_snapshot
     snapshots={}
     for market in ('TW','TWO'):
         key='recommendations:prices:'+market+':'+str(target)
+        quotes=get(key,{})
         try:
             latest=snapshot(market)
             days={v['date'] for k,v in latest.items() if k!='_meta' and isinstance(v,dict) and 'date' in v}
             for day in days:
-                saved={k:v for k,v in latest.items() if k=='_meta' or v.get('date')==day}
-                put('recommendations:prices:'+market+':'+day,saved)
+                saved_key='recommendations:prices:'+market+':'+day
+                incoming={**date_rows(latest,day),'_meta':dict(latest.get('_meta',{}))}
+                if len(days)!=1:incoming['_meta']['complete']=False
+                previous=quotes if day==str(target) else get(saved_key,{})
+                merged=merge_date_snapshot(previous,incoming,day)
+                if merged:put(saved_key,merged)
+                if day==str(target):quotes=merged
         except Exception as exc:
             print({'stage':'ranking_snapshot','market':market,'error_type':type(exc).__name__},flush=True)
-        quotes=get(key,{})
-        if market=='TW' and not any(isinstance(v,dict) and v.get('date')==str(target) for k,v in quotes.items() if k!='_meta'):
+        if market=='TW' and (not date_rows(quotes,target) or quotes.get('_meta',{}).get('complete') is not True):
             try:
-                quotes=dated_tw_snapshot(target)
-                put(key,quotes)
+                backup=dated_tw_snapshot(target)
+                # Preserve the primary close for overlapping rows; the dated
+                # report supplements gaps without overriding fresh primary data.
+                source={**date_rows(backup,target),**date_rows(quotes,target),
+                        '_meta':{**backup.get('_meta',{}),'complete':False}}
+                quotes=merge_date_snapshot(quotes,source,target)
+                if quotes:put(key,quotes)
             except Exception as exc:
                 print({'stage':'ranking_dated_backup','market':market,'error_type':type(exc).__name__},flush=True)
-        snapshots[market]=quotes
+        snapshots[market]=quotes if date_rows(quotes,target) else {}
     return snapshots
+
 
 def run(slot,dry_run=True,now=None,catch_up=False):
     now=(now or local_now()).astimezone(TAIPEI);today=now.date()
@@ -126,6 +138,12 @@ def run(slot,dry_run=True,now=None,catch_up=False):
             if pending and not dry_run:
                 remaining=deliver(user,key,[],False,remaining);continue
             items,coverage=collect(symbols,snapshots,target,user,deadline)
+            # Market-only public stock codes, not a user's holdings or rules.
+            # The bounded existing price worker can repair one missing quote
+            # per scheduled run without increasing the daily provider cap.
+            gaps=coverage.pop('missing_price_symbols',None)
+            if gaps is not None:
+                put('market:price_gaps:'+str(target),{'at':time.time(),'target_date':str(target),'symbols':gaps})
             report={**rank(items,settings_for(user),today),'coverage':coverage,'target_date':str(target),'date':str(today),'slot':slot,'slot_label':'11:30' if slot=='morning' else '19:30','universe_partial':partial,'missing_markets':missing_markets,'generated_at':now.isoformat()}
             texts=messages(report)
             # Summary stays a plain text message; ranked stocks become one

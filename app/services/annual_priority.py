@@ -22,7 +22,10 @@ def choose_market_batch(universe, cursor, snapshot, now, limit=12, max_age=36*36
             s for s in snapshot.get('symbols',[]) if isinstance(s,str) and s in market_set))
     # Keep at least half of each run for rotating market coverage.
     priority_limit=min(len(priority),limit//2)
-    selected=priority[:priority_limit]
+    # Resume across the advisory queue instead of repeatedly selecting its
+    # first six entries on every market rotation.
+    priority_start=(cursor//max(1,limit-priority_limit)*max(1,priority_limit))%len(priority) if priority else 0
+    selected=(priority[priority_start:]+priority[:priority_start])[:priority_limit]
     advanced=0
     # Advance across at least half the market slots, even on overlap.
     market_slots=limit-priority_limit

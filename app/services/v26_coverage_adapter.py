@@ -45,6 +45,18 @@ def _derived_fcf(row, year):
 def _record(row, field, year):
     if not isinstance(row, dict):
         return None
+    if field == 'cash_dividend_years' and row.get(field) is None:
+        # A verified paid common-dividend cash-flow total proves the annual
+        # payment observation (including explicitly reported zero). It does
+        # not prove a per-share amount or a positive dividend streak.
+        meta=_source(row,'cash_dividends_paid')
+        value=row.get('cash_dividends_paid')
+        if (type(value) in (int,float) and math.isfinite(value) and value>=0
+                and meta.get('unit')=='TWD' and str(meta.get('url','')).startswith('https://')
+                and meta.get('period_start')==f'{year}-01-01' and meta.get('period_end')==f'{year}-12-31'
+                and meta.get('basis') in ('reported_full_year_cash_dividend_outflow','reported_Q4_year_to_date_cash_dividend_outflow')):
+            return {'value':value,'year':year,'source_url':meta['url'],'unit':'TWD','period_end':meta['period_end']}
+        return None
     if field == 'fcf' and row.get('fcf') is None:
         return _derived_fcf(row, year)
     value = row.get(field)
@@ -69,6 +81,7 @@ def from_documents(symbol, documents, current_year=None):
         raise ValueError('限四碼台灣上市上櫃股票')
     current_year = date.today().year if current_year is None else current_year
     factors = {field: {} for field in FIELDS}
+    revenues={}
     for prefix in PREFIXES:
         rows = (documents.get(prefix + symbol) or {}).get('rows') or {}
         if not isinstance(rows, dict):
@@ -77,6 +90,14 @@ def from_documents(symbol, documents, current_year=None):
             if not str(year_key).isdigit():
                 continue
             year = int(year_key)
+            if isinstance(row,dict):
+                meta=_source(row,'revenue');value=row.get('revenue')
+                if (type(value) in (int,float) and math.isfinite(value) and value>=0
+                        and meta.get('unit')=='TWD' and str(meta.get('url','')).startswith('https://')
+                        and meta.get('basis')=='sum_four_reported_quarters'
+                        and meta.get('period_start')==f'{year}-01-01'
+                        and meta.get('period_end')==f'{year}-12-31'):
+                    revenues.setdefault(year,(value,meta['url'],meta.get('provenance')))
             for field in FIELDS:
                 if str(year) in factors[field]:
                     continue
@@ -85,6 +106,15 @@ def from_documents(symbol, documents, current_year=None):
                     from jobs.v26_six_factor_coverage import valid_record
                     if valid_record(record, year, field):
                         factors[field][str(year)] = record
+    end=current_year-1
+    required=range(end-5,end+1)
+    if str(end) not in factors['revenue_cagr'] and all(year in revenues for year in required):
+        series=[revenues[year] for year in required]
+        if series[0][0]>0 and len({r[1:] for r in series})==1:
+            value=((series[-1][0]/series[0][0])**(1/5)-1)*100
+            if math.isfinite(value):
+                factors['revenue_cagr'][str(end)]={'value':value,'year':end,'source_url':series[0][1],
+                    'unit':'PERCENT_POINTS','period_end':f'{end}-12-31'}
     result = inspect(symbol, factors, current_year=current_year)
     result['verified'] = False  # No full cross-source audit or company-period proof yet.
     result['status'] = 'provisional'
