@@ -36,8 +36,15 @@ def run():
     for user in users:
         if not can_use_personal(user):continue
         c=settings_for(user);revision=config_hash(c)
-        for symbol in watches(user)[:30]:
+        symbols=watches(user)[:30]
+        cursor_key='signal:cursor:'+user
+        next_symbol=get(cursor_key,{}).get('next_symbol')
+        if next_symbol in symbols:
+            at=symbols.index(next_symbol)
+            symbols=symbols[at:]+symbols[:at]
+        for symbol in symbols:
             if time.monotonic()>deadline-20:
+                put(cursor_key,{'next_symbol':symbol,'at':time.time()})
                 print({'status':'budget_exhausted','subscribers':len(users),'sent':sent,'failed':failed,'unchanged':unchanged})
                 return
             key='signal:state:'+user+':'+symbol;state=get(key,{})
@@ -79,8 +86,10 @@ def run():
                 return
             pending['last_attempt']=time.time();put(key,{**state,'pending':pending});remaining-=1
             try:
-                push(user,pending['text'],pending['retry_key'])
-                put(key,{'grade':pending['grade'],'config_hash':pending['config_hash'],'sent_at':time.time()})
+                receipt=push(user,pending['text'],pending['retry_key'])
+                entry={'grade':pending['grade'],'config_hash':pending['config_hash'],'sent_at':time.time()}
+                if isinstance(receipt,dict):entry['acceptance']=receipt
+                put(key,entry)
                 sent+=1
             except Exception as exc:
                 # 明確4xx（409由line.send處理）不盲目重試；網路不確定回應沿用同payload/key。
@@ -90,7 +99,8 @@ def run():
                 failed+=1
                 log.warning('單檔通知未確認，保留狀態；不新增重複訊息')
 
-        if not watches(user):
+        if next_symbol in symbols:put(cursor_key,{'next_symbol':None,'at':time.time()})
+        if not symbols:
             remaining=nudge(user,day,now,remaining,c['daily_cap'],slot,push,deadline,local_now())
     print({'status':'finished','subscribers':len(users),'sent':sent,'failed':failed,'unchanged':unchanged})
 
