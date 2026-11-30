@@ -88,13 +88,15 @@ def run(symbols=None,max_requests=4,seconds=24):
         for at in range(0,len(feed_keys),80):
             if budget_limit():break
             feed_states.update(get_many(feed_keys[at:at+80]))
+        next_cursor=cursor
         for offset in range(len(tasks)):
             if budget_limit():break
             i=(cursor+offset)%len(tasks);symbol,field=tasks[i];key='mopsfin:feed:'+symbol+':'+field
             state=feed_states.get(key,{})
             scanned+=1
             if now<state.get('next_attempt',0):
-                skipped+=1;continue
+                skipped+=1;next_cursor=(i+1)%len(tasks);continue
+            next_cursor=i
             put(cursor_key,{'value':i})  # Resume this task if metadata uses the last request.
             stage='公司快取讀取'
             try:
@@ -124,7 +126,8 @@ def run(symbols=None,max_requests=4,seconds=24):
                 stage='年度'+field+'寫入'
                 put('financial:official:'+symbol,shared)
                 put(key,{'status':'ok','at':now,'years':sorted(rows),'next_attempt':now+7*86400})
-                put(cursor_key,{'value':(i+1)%len(tasks)})
+                next_cursor=(i+1)%len(tasks)
+                put(cursor_key,{'value':next_cursor})
                 touched.add(symbol)
             except StopIteration:break
             except Exception as exc:
@@ -136,10 +139,12 @@ def run(symbols=None,max_requests=4,seconds=24):
                     # Refresh verified company metadata next attempt; never relax identity checks.
                     put('mopsfin:company:'+symbol,{})
                 put(key,{**state,'status':'failed','last_attempt':now,**detail,'next_attempt':now+86400})
-                put(cursor_key,{'value':(i+1)%len(tasks)})
+                next_cursor=(i+1)%len(tasks)
+                put(cursor_key,{'value':next_cursor})
                 if detail['error_code'] in ('http_401','http_403','http_429'):
                     put('annual:source:mopsfin',{'next_attempt':now+86400,**detail})
                     stop_reason='source_cooldown';break
+        if scanned:put(cursor_key,{'value':next_cursor})
         if failed:return finish('partial',stop_reason or 'feed_failure')
         if stop_reason:return finish('limited',stop_reason)
         if skipped==total:return finish('cooldown','feed_cooldown')

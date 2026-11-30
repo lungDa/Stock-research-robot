@@ -5,7 +5,8 @@ import time
 import requests
 from app.db import init_db,get,put
 from app.providers.bounded_http import fetch_json
-from app.providers.fundamentals import FEEDS,merge
+from app.providers.fundamentals import FEEDS,OTC,merge
+from app.providers.source_errors import describe
 
 
 def run():
@@ -29,26 +30,39 @@ def _run():
         key='fundamentals:feed:'+url
         state=get(key,{})
         status='cached'
+        detail=None
+        # The TPEx OpenAPI catalog documents a financial-information ('A')
+        # endpoint for each income-statement sector. Use it on a subsequent
+        # scheduled attempt after a contract failure, never to retry HTTP
+        # denials/limits or increase the per-run request budget.
+        alternative = url+'A' if market=='TWO' and category=='eps' and url in {
+            OTC+'mopsfin_t187ap06_O_'+sector for sector in ('ci','basi','bd','fh','ins','mim')
+        } else None
+        source = alternative if alternative and state.get('source')==alternative else url
         if now>=state.get('next_attempt',0):
             # 先寫冷卻，途中中斷也不連續重打；一天最多一次同端點。
             put(key,{**state, 'next_attempt':now+86400})
             try:
-                payload=fetch_json(url,max_bytes=1048576,seconds=6,array=True)
-                count=merge(market,payload['records'],category,url,now)
+                payload=fetch_json(source,max_bytes=1048576,seconds=6,array=True)
+                count=merge(market,payload['records'],category,source,now)
                 if not count: raise ValueError('沒有可解析的基本面資料')
                 status=f"{count}筆；完整={payload['complete']}"
                 put(key,{'next_attempt':now+86400,'updated_at':now,
-                         'complete':payload['complete'],'count':count})
+                         'complete':payload['complete'],'count':count,
+                         **({'source':source} if source!=url else {})})
             except Exception as exc:
                 status='failed:'+type(exc).__name__
+                detail=describe(exc,'共享基本面')
                 response = getattr(exc, 'response', None)
                 code = getattr(response, 'status_code', None)
                 if isinstance(exc, (requests.Timeout, requests.ConnectionError)) or (
                     code is not None and 500 <= code < 600
                 ):
                     put(key, {**state, 'next_attempt': now + 3600})
+                elif alternative and source==url and detail['error_code']=='contract':
+                    put(key,{**state,'next_attempt':now+86400,'source':alternative})
                 logging.warning('基本面來源暫不可用，保留既有資料：%s %s',market,category)
-        results.append({'market':market,'category':category,'status':status})
+        results.append({'market':market,'category':category,'status':status, **({'failure':detail} if detail else {})})
         put('fundamentals:cursor',{'value':(i+1)%len(FEEDS)})
     print(results)
     return results

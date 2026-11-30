@@ -2,7 +2,7 @@
 import re,unicodedata
 import time
 from datetime import date
-from app.db import get, put
+from app.db import get, get_many, put_many
 from app.providers.taiwan_official import numeric, trading_date
 from app.services.freshness import local_now
 
@@ -81,21 +81,27 @@ def merge(market, rows, category, source, now):
     key = 'fundamentals:index:'+market
     index = get(key, {})
     count = 0
-    for row in rows:
-        parsed = parse(row,market,category,source,now)
-        if parsed is None: continue
-        code, entry = parsed
+    entries = [entry for row in rows if (entry := parse(row,market,category,source,now)) is not None]
+    history_keys = list(dict.fromkeys('eps:official:'+code+'.'+market for code,entry in entries
+        if entry['fields'].get('eps',{}).get('period','').endswith('Q4')))
+    histories = {}
+    for offset in range(0,len(history_keys),80):
+        histories.update(get_many(history_keys[offset:offset+80]))
+    writes = {}
+    expected={'eps':('eps',),'valuation':('pe','official_yield'),
+              'roe_report':('reported_roe',),'fund':('fund_type',)}
+    for code, entry in entries:
         eps=entry['fields'].get('eps',{})
         if eps.get('period','').endswith('Q4'):
             history_key='eps:official:'+code+'.'+market
-            history=get(history_key,{'rows':{}});year=eps['period'][:4]
+            history=histories.setdefault(history_key,{'rows':{}});year=eps['period'][:4]
             old=history['rows'].get(year,{})
             if eps['as_of']>=old.get('as_of',''):
-                history['rows'][year]={'eps':eps['value'],'as_of':eps['as_of'],'currency':'TWD',
+                history['rows'][year]={**old,'eps':eps['value'],'as_of':eps['as_of'],'currency':'TWD',
                     'source_url':source,'provenance':'official_Q4','period_end':year+'-12-31',
-                'field_sources':{'eps':{'url':source,'as_of':eps['as_of'],'unit':'TWD_PER_SHARE','basis':eps['basis'],
+                'field_sources':{**old.get('field_sources',{}),'eps':{'url':source,'as_of':eps['as_of'],'unit':'TWD_PER_SHARE','basis':eps['basis'],
                     'provenance':'official_Q4','period_start':year+'-01-01','period_end':year+'-12-31'}}}
-                put(history_key,history)
+                writes[history_key]=history
         existing = index.setdefault(code, {'name': entry['name'], 'fields': {}})
         for field, value in entry['fields'].items():
             old = existing['fields'].get(field, {})
@@ -103,8 +109,14 @@ def merge(market, rows, category, source, now):
             if (value.get('period',''),value['as_of']) >= (old.get('period',''),old.get('as_of','')):
                 existing['fields'][field] = value
                 existing['name'] = entry['name']
-        count += 1
-    if count: put(key,index)
+        # A company name/classification is not an EPS, valuation or ROE
+        # observation. Do not count missing/unparseable financial fields as
+        # successful updates; classification can still be retained.
+        if any(field in entry['fields'] for field in expected.get(category,())):
+            count += 1
+    if entries:
+        writes[key]=index
+        put_many(writes)
     return count
 
 
