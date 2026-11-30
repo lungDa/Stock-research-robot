@@ -17,7 +17,7 @@ def test_scheduler_authorization_and_due_window(monkeypatch):
     monkeypatch.setattr(s,'local_now',lambda:datetime(2026,11,25,18,16,tzinfo=TAIPEI))
     assert client.post('/internal/scheduled-reports/watch',headers=headers).json()['status']=='outside_send_window'
     calls=[]
-    def execute(slot):
+    def execute(slot, day):
         calls.append(slot)
         s._gate.release()
     monkeypatch.setattr(s,'execute',execute)

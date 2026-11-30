@@ -1,7 +1,7 @@
 """Small resumable official annual EPS/ROE batches, without a paid data token."""
 import os,re,time,copy
 from datetime import datetime,timezone
-from app.db import init_db,get,put,leased
+from app.db import init_db,get,get_many,put,leased
 from app.services.data_queue import requested,source_slot
 from app.services.accounts import member_users
 from app.services.watchlist import watches
@@ -44,7 +44,11 @@ def run(symbols=None,max_requests=4,seconds=24):
             symbols=list(requested())+[s for u in member_users() for s in watches(u)]
             symbols+=[s.strip() for s in os.getenv('ANNUAL_SYMBOLS','').split(',') if s.strip()]
         symbols=sorted({normalize(s) for s in symbols if s.strip()})
-        symbols=[s for s in symbols if re.fullmatch(r'\d{4}\.(TW|TWO)',s) and get('quote:'+s,{}).get('kind')!='ETF']
+        symbols=[s for s in symbols if re.fullmatch(r'\d{4}\.(TW|TWO)',s)]
+        kinds={}
+        for offset in range(0,len(symbols),80):
+            kinds.update(get_many(['quote:'+s for s in symbols[offset:offset+80]]))
+        symbols=[s for s in symbols if kinds.get('quote:'+s,{}).get('kind')!='ETF']
         def download(path,**kwargs):
             nonlocal count,stop_reason
             if budget_limit():raise StopIteration
@@ -79,10 +83,15 @@ def run(symbols=None,max_requests=4,seconds=24):
         tasks=[(symbol,field) for field in ('eps','roe_pct') for symbol in symbols]
         cursor_key='mopsfin:cursor' if len(symbols)>1 else 'mopsfin:cursor:'+symbols[0]
         cursor=get(cursor_key,{'value':0})['value']%len(tasks)
+        feed_states={}
+        feed_keys=['mopsfin:feed:'+symbol+':'+field for symbol,field in tasks]
+        for at in range(0,len(feed_keys),80):
+            if budget_limit():break
+            feed_states.update(get_many(feed_keys[at:at+80]))
         for offset in range(len(tasks)):
             if budget_limit():break
             i=(cursor+offset)%len(tasks);symbol,field=tasks[i];key='mopsfin:feed:'+symbol+':'+field
-            state=get(key,{})
+            state=feed_states.get(key,{})
             scanned+=1
             if now<state.get('next_attempt',0):
                 skipped+=1;continue
@@ -123,6 +132,9 @@ def run(symbols=None,max_requests=4,seconds=24):
                 detail=failure_detail(exc,stage)
                 # Bound log size even for cached metadata failures without requests.
                 if len(failures)<4:failures.append(detail)
+                if detail['error_code']=='contract' and stage.endswith('解析'):
+                    # Refresh verified company metadata next attempt; never relax identity checks.
+                    put('mopsfin:company:'+symbol,{})
                 put(key,{**state,'status':'failed','last_attempt':now,**detail,'next_attempt':now+86400})
                 put(cursor_key,{'value':(i+1)%len(tasks)})
                 if detail['error_code'] in ('http_401','http_403','http_429'):

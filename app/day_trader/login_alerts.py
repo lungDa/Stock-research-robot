@@ -4,7 +4,7 @@ Every newly authenticated LINE session is treated as an unrecognized session unt
 a separate trusted-device protocol is implemented. Do not claim fingerprint certainty.
 """
 import logging
-import secrets
+import uuid
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
@@ -31,7 +31,7 @@ def notify_admin_login(user: str, session_id: str) -> bool:
     key = "auth:admin-login-alert:" + sha256(session_id.encode()).hexdigest()
     status = "failed"
     try:
-        line.push(user, message, secrets.token_hex(16))
+        line.push(user, message, str(uuid.uuid4()))
         status = "sent"
         return True
     except Exception:

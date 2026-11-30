@@ -28,6 +28,30 @@ def deliver(user,key,texts,dry_run,remaining):
         entry['sent']=True;remaining-=1;put(key,state)
     return remaining
 
+def ranking_snapshots(target):
+    """Publish only date-bound snapshots, with an independent TWSE closing report."""
+    from app.providers.taiwan_official import snapshot, dated_tw_snapshot
+    snapshots={}
+    for market in ('TW','TWO'):
+        key='recommendations:prices:'+market+':'+str(target)
+        try:
+            latest=snapshot(market)
+            days={v['date'] for k,v in latest.items() if k!='_meta' and isinstance(v,dict) and 'date' in v}
+            for day in days:
+                saved={k:v for k,v in latest.items() if k=='_meta' or v.get('date')==day}
+                put('recommendations:prices:'+market+':'+day,saved)
+        except Exception as exc:
+            print({'stage':'ranking_snapshot','market':market,'error_type':type(exc).__name__},flush=True)
+        quotes=get(key,{})
+        if market=='TW' and not any(isinstance(v,dict) and v.get('date')==str(target) for k,v in quotes.items() if k!='_meta'):
+            try:
+                quotes=dated_tw_snapshot(target)
+                put(key,quotes)
+            except Exception as exc:
+                print({'stage':'ranking_dated_backup','market':market,'error_type':type(exc).__name__},flush=True)
+        snapshots[market]=quotes
+    return snapshots
+
 def run(slot,dry_run=True,now=None,catch_up=False):
     now=(now or local_now()).astimezone(TAIPEI);today=now.date()
     if slot not in ('morning','evening'):raise ValueError('slot錯誤')
@@ -82,21 +106,9 @@ def run(slot,dry_run=True,now=None,catch_up=False):
             users = pending_users
             if not users:
                 return {'status':'sent','reports':[],'four_reports':four_reports,'messages_sent':initial_remaining-remaining}
-        from app.providers.taiwan_official import snapshot
         from jobs.refresh_universe import build
         from app.providers.universe import load
-        build();snapshots={}
-        for market in ('TW','TWO'):
-            try:
-                latest=snapshot(market)
-                days={v['date'] for k,v in latest.items() if k!='_meta' and isinstance(v,dict) and 'date' in v}
-                for day in days:
-                    # Store observed closes for the morning run if source rolls over early.
-                    saved={k:v for k,v in latest.items() if k=='_meta' or v.get('date')==day}
-                    put('recommendations:prices:'+market+':'+day,saved)
-                snapshots[market]=latest if str(target) in days else get('recommendations:prices:'+market+':'+str(target),{})
-            except Exception:
-                snapshots[market]=get('recommendations:prices:'+market+':'+str(target),{})
+        build();snapshots=ranking_snapshots(target)
         missing_markets=[]
         for market,quotes in snapshots.items():
             dates={v['date'] for k,v in quotes.items() if k!='_meta' and isinstance(v,dict) and 'date' in v}
