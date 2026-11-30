@@ -128,6 +128,51 @@ def snapshot(market):
     return cached('snapshot:' + market, 3600, load)
 
 
+
+def parse_dated_tw_snapshot(payload, day):
+    """Strict date-bound TWSE MI_INDEX table; no use of adjacent index tables."""
+    if not isinstance(payload, dict) or payload.get('stat') not in ('OK','ok'):
+        raise ValueError('Invalid TWSE closing report')
+    if trading_date(payload.get('date')) != day.isoformat():
+        raise ValueError('TWSE closing report date mismatch')
+    tables = [t for t in payload.get('tables', []) if isinstance(t, dict)
+              and '每日收盤行情' in str(t.get('title',''))
+              and all(k in t.get('fields', []) for k in ('證券代號','證券名稱','收盤價'))]
+    if len(tables) != 1:
+        raise ValueError('Ambiguous closing-price table')
+    table=tables[0]
+    title=f'{day.year-1911}年{day.month:02d}月{day.day:02d}日'
+    if not str(table['title']).startswith(title):
+        raise ValueError('Closing-price table title date mismatch')
+    fields=table['fields']; out={}
+    for raw in table.get('data', []):
+        if not isinstance(raw,list) or len(raw)!=len(fields):
+            raise ValueError('Invalid closing-price row')
+        row=dict(zip(fields,raw));code=str(row['證券代號']).strip()
+        value=numeric(row['收盤價'])
+        if not re.fullmatch(r'\d{4}|00\d{3,4}[A-Z]?',code) or value is None or value<=0:
+            continue
+        item={'date':day.isoformat(),'close':value,'name':str(row['證券名稱']).strip()}
+        if code in out and out[code]!=item:
+            raise ValueError('Conflicting closing-price rows')
+        out[code]=item
+    if not out:
+        raise ValueError('No usable closing prices')
+    # The report excludes some instrument classes; individual coverage is measured separately.
+    out['_meta']={'complete':False,'source':'TWSE_MI_INDEX'}
+    return out
+
+
+def dated_tw_snapshot(day):
+    from app.providers.bounded_http import fetch_json
+    url='https://www.twse.com.tw/exchangeReport/MI_INDEX'
+    def load():
+        payload=fetch_json(url,{'response':'json','date':day.strftime('%Y%m%d'),'type':'ALLBUT0999'},
+                           max_bytes=1048576,seconds=10)
+        return parse_dated_tw_snapshot(payload,day)
+    return cached('dated_tw_snapshot:'+day.isoformat(),86400,load)
+
+
 def catalog(market):
     # 商品分類屬後續完善項目；掃描不再下載龐大的ISIN HTML。
     record = get('official:catalog:' + market)
