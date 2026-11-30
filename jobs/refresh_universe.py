@@ -54,7 +54,9 @@ def build():
     partial = False
     backup=None
     market_status={}
+    from app.services.market_coverage import registry
     for market in ('TW', 'TWO'):
+        official=registry(get('official:catalog:'+market,{}),market)
         key = 'universe:small:' + market
         prior = get(key)
         ttl = 7 * 86400 if prior and prior.get('complete') else 3600
@@ -85,6 +87,9 @@ def build():
                     if backup.get(market):
                         part={'at':time.time(),'rows':backup[market],'complete':True,'source':'FinMind / TaiwanStockInfo'}
                         put(key,part)
+                    elif official:
+                        part={'at':time.time(),'rows':[{'symbol':code+'.'+market,'name':row['name']}
+                              for code,row in official.items()],'complete':False,'source':'official_company_registry_only'}
                     else:
                         print(f'{market}母體暫不可用，本次不涵蓋該市場：{type(exc).__name__}')
                         partial = True
@@ -99,6 +104,12 @@ def build():
                 part={'at':time.time(),'rows':list(merged.values()),'complete':True,
                       'source':'official_partial_plus_FinMind_verified_master'}
                 put(key,part)
+        # A closing-price feed omits suspended/newly listed companies. A
+        # current official registry adds their identity, not fictional prices.
+        merged={row['symbol']:row for row in part['rows']}
+        for code, company in official.items():
+            merged.setdefault(code+'.'+market,{'symbol':code+'.'+market,'name':company['name']})
+        part={**part,'rows':list(merged.values())}
         market_status[market]={'count':len(part['rows']),'complete':bool(part.get('complete')),
                                'source':part.get('source','official_snapshot')}
         rows.extend(part['rows'])

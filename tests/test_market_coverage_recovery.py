@@ -1,0 +1,175 @@
+"""Isolated regressions for market coverage, source proof and bounded backfill."""
+from datetime import date, datetime
+import time
+from unittest.mock import Mock
+
+from app.db import get, put
+from app.services.market_coverage import (REGISTRY_SOURCES, cached_target_price,
+    merge_date_snapshot, verified_market_symbols)
+from app.services.rolling_coverage import accumulate
+from app.services.freshness import TAIPEI, local_now
+
+DAY=date(2026,11,27)
+
+
+def registry_doc(market,codes,now):
+    return {'at':now,'source':REGISTRY_SOURCES[market],'scope':'OFFICIAL_COMPANY_REGISTRY',
+            'data':{c:{'kind':'STOCK','name':c} for c in codes}}
+
+
+def seed_registry(tw=('2330',),two=('6488',)):
+    now=time.time()
+    for market,codes in [('TW',tw),('TWO',two)]:
+        put('official:catalog:'+market,registry_doc(market,codes,now))
+    symbols=sorted([c+'.TW' for c in tw]+[c+'.TWO' for c in two])
+    common={'at':now,'verified':True,'method':'OFFICIAL_COMPANY_REGISTRY'}
+    put('v26:universe:verified_symbols',{**common,'symbols':symbols})
+    put('v26:universe:audit',common)
+    return symbols
+
+
+def quote(code,day=DAY,close=100):
+    return {'date':str(day),'close':close,'name':code}
+
+
+def backup(symbol,day=DAY,source='FinMind / TaiwanStockPrice'):
+    return {'symbol':symbol,'date':str(day),'price':100,'name':symbol,
+            'price_basis':'未還原收盤價','source':source,'data_status':'partial'}
+
+
+def test_partial_date_merge_preserves_existing_and_never_mixes_days():
+    old={'2330':quote('2330'),'2412':quote('2412'),'_meta':{'complete':True}}
+    incoming={'2330':quote('2330',close=101),'6488':quote('6488',day=date(2026,11,26)),
+              '_meta':{'complete':False}}
+    result=merge_date_snapshot(old,incoming,DAY)
+    assert set(result)=={'2330','2412','_meta'} and result['2330']['close']==101
+    assert not result['_meta']['complete']
+    incoming['_meta']['complete']=True
+    assert set(merge_date_snapshot(old,incoming,DAY))=={'2330','_meta'}
+
+
+def test_taiwan_partial_snapshot_supplemented_without_overwriting_primary(monkeypatch):
+    from jobs import recommend
+    from app.providers import taiwan_official as provider
+    put('recommendations:prices:TW:'+str(DAY),{'2412':quote('2412'),'_meta':{'complete':True}})
+    monkeypatch.setattr(provider,'snapshot',lambda m:{'2330':quote('2330',close=110),'_meta':{'complete':False}} if m=='TW' else {})
+    monkeypatch.setattr(provider,'dated_tw_snapshot',lambda day:{'2330':quote('2330',close=100),'2303':quote('2303'),'_meta':{'complete':False}})
+    rows=recommend.ranking_snapshots(DAY)['TW']
+    assert rows['2330']['close']==110 and '2412' in rows and '2303' in rows
+    assert rows['_meta']['complete'] is False
+
+
+def test_exact_date_market_backup_rejects_stale_unattributed_and_wrong_symbol():
+    for wrong in [backup('2330.TW',date(2026,11,26)), backup('2330.TW',source='Yahoo'),
+                  backup('2330.TWO'),{**backup('2330.TW'),'data_status':'stale'},
+                  {**backup('2330.TW'),'price_basis':'還原價'}]:
+        assert cached_target_price('2330.TW',DAY,wrong) is None
+    assert cached_target_price('2330.TW',DAY,backup('2330.TW'))['close']==100
+
+
+def test_registry_and_same_day_backup_recover_missing_rank_data():
+    from app.services.market_recommendations import collect
+    seed_registry(('2330','2412','2303'),('6488',))
+    put('twdaily:quote:2412.TW',backup('2412.TW'))
+    put('twdaily:quote:2303.TW',backup('2303.TW',date(2026,11,26)))
+    items,stats=collect(['2330.TW','2412.TW','2303.TW','6488.TWO'],
+        {'TW':{'2330':quote('2330')},'TWO':{'6488':quote('6488')}},DAY,'public',time.monotonic()+10)
+    assert len(items)==3 and stats['registry_classified']==4
+    assert stats['backup_quotes']==1 and stats['missing_price_symbols']==['2303.TW']
+    assert stats['missing_price']==1 and stats['stock_quotes']==3
+
+
+def test_catalog_reconciles_exact_market_set_and_rejects_stale():
+    symbols=seed_registry()
+    assert verified_market_symbols(get)==symbols
+    put('v26:universe:verified_symbols',{**get('v26:universe:verified_symbols'),'symbols':['2330.TW']})
+    assert verified_market_symbols(get)==[]
+
+
+def test_rolling_observations_dedupe_expire_and_never_verify():
+    now=1000000
+    row={'six_known':5,'six_expected':31,'missing_by_factor':{'eps':3}}
+    syms=['2330.TW','6488.TWO']
+    first=accumulate({},syms,{'2330.TW':row},2026,now,True)
+    second=accumulate(first,syms,{'6488.TWO':row},2026,now+1,True)
+    assert second['summary']['audited_symbols']==2
+    assert second['summary']['market_complete'] and second['summary']['verified'] is False
+    assert second['summary']['known_items']==10
+    third=accumulate(second,syms,{'2330.TW':{**row,'six_known':7}},2026,now+2,True)
+    assert third['summary']['known_items']==12
+    assert third['entries']['2330.TW']['waiting_since']==now
+    expired=accumulate(third,syms,{},2026,now+48*3600+3,True)
+    assert expired['summary']['audited_symbols']==0 and expired['summary']['coverage_ratio_market'] is None
+
+
+def test_diagnostic_rotates_and_persists_market_progress(monkeypatch):
+    from jobs import v26_market_coverage as job
+    symbols=seed_registry(tuple(str(c) for c in range(1000,1090)),('6488',))
+    one=job.run()['rolling']
+    assert one['audited_symbols']==80 and one['unassessed_symbols']==11
+    two=job.run()['rolling']
+    assert two['audited_symbols']==len(symbols) and two['market_complete']
+    assert two['verified'] is False and get('v26:coverage:verified') is None
+
+
+def test_market_price_gap_uses_one_budgeted_slot_and_keeps_personal(monkeypatch):
+    from jobs import refresh_tw_prices as job
+    seed_registry(('2330','2412','2303'),('6488',))
+    now=local_now();target=now.date()
+    monkeypatch.setattr('app.services.trading_calendar.expected_close',lambda *a:target)
+    monkeypatch.setenv('FINMIND_TOKEN','test')
+    monkeypatch.setenv('ANNUAL_SYMBOLS','2330.TW')
+    monkeypatch.setattr(job,'member_users',lambda:[])
+    monkeypatch.setattr(job,'requested',lambda:{})
+    put('market:price_gaps:'+str(target),{'at':time.time(),'target_date':str(target),'symbols':['2412.TW','2303.TW']})
+    put('twdaily:quote:2412.TW',backup('2412.TW',target))
+    calls=[]
+    def fetch(url,params,**kw):
+        calls.append(params['data_id'])
+        return {'status':200,'data':[{'stock_id':params['data_id'],'date':str(target),'close':100}]}
+    monkeypatch.setattr(job,'fetch_json',fetch)
+    outcome=job.run()
+    assert calls==['2330','2303'] and outcome['market_gap_requests']==1
+    assert outcome['tw_price_requests']==2
+
+
+def test_official_market_cohort_keeps_checkpoint_after_metadata_only(monkeypatch):
+    from jobs import refresh_tw_financials as job
+    from tests.test_mopsfin import CATALOG
+    seed_registry(('2330','2412'),('6488',))
+    monkeypatch.setenv('MOPS_MARKET_BATCH','1')
+    monkeypatch.setenv('ANNUAL_SYMBOLS','')
+    monkeypatch.setattr(job,'requested',lambda:{})
+    monkeypatch.setattr(job,'member_users',lambda:[])
+    loader=Mock(return_value=CATALOG)
+    monkeypatch.setattr(job,'request',loader)
+    outcome=job.run(max_requests=1)
+    assert outcome['scope']=='market_cohort' and outcome['official_requests']==1
+    assert get('mopsfin:market_batch')['symbols']
+    assert get('mopsfin:market_batch:cursor')['value']==0
+
+
+def test_paid_dividend_zero_counts_as_available_only_with_source_proof():
+    from app.services.v26_coverage_adapter import from_documents
+    row={'cash_dividends_paid':0,'field_sources':{'cash_dividends_paid':{
+        'unit':'TWD','url':'https://example.test','period_start':'2025-01-01','period_end':'2025-12-31',
+        'basis':'reported_full_year_cash_dividend_outflow'}}}
+    key='cashflow:official:2330.TW'
+    docs={key:{'rows':{'2025':row}}}
+    assert 2025 not in from_documents('2330.TW',docs,2026)['missing_years']['cash_dividend_years']
+    row['field_sources']={}
+    assert 2025 in from_documents('2330.TW',docs,2026)['missing_years']['cash_dividend_years']
+
+
+def test_revenue_cagr_requires_six_consecutive_proved_years():
+    from app.providers.annual_free import TW_DATASETS,taiwan_rows
+    from app.services.v26_coverage_adapter import from_documents
+    feeds={TW_DATASETS[0]:[{'stock_id':'2330','date':f'{y}-{q}','type':'Revenue','value':100}
+                            for y in range(2020,2026) for q in ('03-31','06-30','09-30','12-31')]}
+    coverage={TW_DATASETS[0]:[{'start':'2020-01-01','end':'2025-12-31'}]}
+    rows=taiwan_rows('2330.TW',feeds,date(2026,11,27),coverage)
+    assert rows['2025']['field_sources']['revenue']['period_end']=='2025-12-31'
+    doc={'annual:shared:2330.TW':{'rows':rows}}
+    assert not from_documents('2330.TW',doc,2026)['missing_years']['revenue_cagr']
+    del rows['2022']
+    assert from_documents('2330.TW',doc,2026)['missing_years']['revenue_cagr']==[2025]

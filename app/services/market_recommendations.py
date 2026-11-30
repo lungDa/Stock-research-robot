@@ -86,9 +86,12 @@ def rank(items,config,today):
 
 def collect(symbols,snapshots,target,user,deadline):
     from app.providers.taiwan_official import build_result
+    from app.services.market_coverage import registry,cached_target_price,positive
     items=[];stats={'universe':len(symbols),'stock_quotes':0,'unknown_or_etf':0,'missing_price':0}
-    base_keys = ('fundamentals:index:TW', 'fundamentals:index:TWO')
+    base_keys = ('fundamentals:index:TW', 'fundamentals:index:TWO','official:catalog:TW','official:catalog:TWO')
     base = {**dict.fromkeys(base_keys, {}), **get_many(base_keys)}
+    catalogs={market:registry(base['official:catalog:'+market],market) for market in ('TW','TWO')}
+    stats.update(snapshot_quotes=0,backup_quotes=0,registry_classified=0,missing_price_symbols=[])
     from app.providers.corporate_actions import FEEDS,attach as adjust_technicals
     batch_size = 80 // (7 + len(FEEDS))
     for offset in range(0,len(symbols),batch_size):
@@ -101,11 +104,21 @@ def collect(symbols,snapshots,target,user,deadline):
             code,market=s.rsplit('.',1);meta=base['fundamentals:index:'+market].get(code,{})
             kind=meta.get('fields',{}).get('kind',{}).get('value');cached=docs.get('quote:'+s,{})
             if kind is None:kind=cached.get('kind')
+            if kind in (None,'UNKNOWN') and code in catalogs[market] and code not in catalogs['TWO' if market=='TW' else 'TW']:
+                kind='STOCK';stats['registry_classified']+=1
             if kind in (None,'UNKNOWN') and (docs.get('eps:official:'+s,{}).get('rows') or docs.get('financial:official:'+s,{}).get('rows')):kind='STOCK'
             if kind!='STOCK':stats['unknown_or_etf']+=1;continue
             current=snapshots.get(market,{}).get(code)
-            if not current or current.get('date')!=str(target):stats['missing_price']+=1;continue
-            d={'symbol':s,'name':meta.get('name') or current['name'],'kind':'STOCK','currency':'TWD','price':current['close'],'adjusted_close':current['close'],'date':str(target),'ma20':None,'ma60':None,'data_status':'partial','price_basis':'未還原收盤價'}
+            if not current or current.get('date')!=str(target) or not positive(current.get('close')):
+                current=cached_target_price(s,target,cached,docs.get('twdaily:quote:'+s,{}))
+                if not current:
+                    stats['missing_price']+=1
+                    if code in catalogs[market] and len(stats['missing_price_symbols'])<500:
+                        stats['missing_price_symbols'].append(s)
+                    continue
+                stats['backup_quotes']+=1
+            else:stats['snapshot_quotes']+=1
+            d={'symbol':s,'name':meta.get('name') or catalogs[market].get(code,{}).get('name') or current.get('name') or code,'kind':'STOCK','currency':'TWD','price':current['close'],'adjusted_close':current['close'],'date':str(target),'ma20':None,'ma60':None,'data_status':'partial','price_basis':'未還原收盤價'}
             for old in [cached,docs.get('twdaily:quote:'+s,{})]:
                 if old.get('technical_history_incomplete'):continue
                 history=[{**r,'volume':r.get('volume')} for r in old.get('history',[]) if r.get('date','')<=str(target)]

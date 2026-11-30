@@ -2,7 +2,7 @@
 import os,re,time,copy
 from contextlib import contextmanager
 from datetime import datetime,timezone
-from app.db import init_db,get,put,leased
+from app.db import init_db,get,get_many,put,leased
 from app.providers.market import normalize
 from app.providers.mopsfin import request
 from app.providers.cashflow_report import catalog,fields,parse
@@ -14,6 +14,9 @@ from app.services.watchlist import watches
 
 
 def universe():
+    from app.services.market_coverage import verified_market_symbols
+    trusted=verified_market_symbols(get,read_many=get_many)
+    if trusted:return trusted,True
     rows=[];complete=True
     for market in ('TW','TWO'):
         state=get('universe:small:'+market,{})
@@ -46,7 +49,7 @@ def run(symbols=None,max_requests=2,years=5):
             for user in member_users():
                 from app.services.multifactor import settings_for
                 rules=settings_for(user).get('stock_rules',[])
-                years=max([years]+[r['years'] for r in rules if r.get('enabled') and r.get('metric')=='fcf_coverage'])
+                years=max([years]+[r['years'] for r in rules if r.get('enabled') and r.get('metric') in ('fcf_coverage','dividend_streak')])
             requested_years=list(range(today.year-1,max(2012,today.year-years-1),-1))
         mark('universe_and_preferences')
         # Classification is read in bounded batches below, rather than one SQL

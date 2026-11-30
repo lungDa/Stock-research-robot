@@ -12,7 +12,7 @@ concurrency:
 jobs:
   backfill:
     runs-on: ubuntu-latest
-    timeout-minutes: 9
+    timeout-minutes: 11
     env:
       DATABASE_URL: ${{ secrets.DATABASE_URL }}
       USER_TOKENS_JSON: ${{ secrets.USER_TOKENS_JSON }}
@@ -59,8 +59,16 @@ jobs:
       - name: Refresh official annual EPS and ROE (bounded)
         if: steps.window.outputs.run != 'false'
         timeout-minutes: 2
+        env:
+          MOPS_MARKET_BATCH: '1'
         run: python -m jobs.refresh_tw_financials
       - name: Refresh annual cash dividend totals (bounded)
         if: steps.window.outputs.run != 'false'
         timeout-minutes: 2
         run: python -m jobs.refresh_cash_dividends
+      - name: Refresh missing free annual fundamentals (two bounded requests)
+        if: steps.window.outputs.run != 'false'
+        timeout-minutes: 2
+        env:
+          ANNUAL_UNIVERSE_BATCH: '1'
+        run: python -m jobs.refresh_step annual
