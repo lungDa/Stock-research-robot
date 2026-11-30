@@ -1,13 +1,15 @@
 """Accumulate bounded financial observations without inventing missing fields."""
 from collections import Counter
 
-MAX_OBSERVATION_AGE = 48 * 3600
+MAX_OBSERVATION_AGE = 7 * 86400
 
 
 def accumulate(previous, symbols, observations, year, now, universe_verified):
     """Reconcile the current symbol set and observation age, never enable a gate."""
+    symbols=list(dict.fromkeys(symbols))
     allowed = set(symbols)
     entries = {}
+    previous=previous if isinstance(previous,dict) else {}
     if previous.get('year') == year and previous.get('universe_verified') == universe_verified:
         for symbol, row in previous.get('entries', {}).items():
             if (symbol in allowed and isinstance(row, dict)

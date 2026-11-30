@@ -71,4 +71,5 @@ jobs:
         timeout-minutes: 2
         env:
           ANNUAL_UNIVERSE_BATCH: '1'
+          ANNUAL_REQUIRE_VERIFIED_MARKET: '1'
         run: python -m jobs.refresh_step annual

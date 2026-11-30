@@ -98,7 +98,7 @@ def test_rolling_observations_dedupe_expire_and_never_verify():
     third=accumulate(second,syms,{'2330.TW':{**row,'six_known':7}},2026,now+2,True)
     assert third['summary']['known_items']==12
     assert third['entries']['2330.TW']['waiting_since']==now
-    expired=accumulate(third,syms,{},2026,now+48*3600+3,True)
+    expired=accumulate(third,syms,{},2026,now+7*86400+3,True)
     assert expired['summary']['audited_symbols']==0 and expired['summary']['coverage_ratio_market'] is None
 
 
@@ -173,3 +173,20 @@ def test_revenue_cagr_requires_six_consecutive_proved_years():
     assert not from_documents('2330.TW',doc,2026)['missing_years']['revenue_cagr']
     del rows['2022']
     assert from_documents('2330.TW',doc,2026)['missing_years']['revenue_cagr']==[2025]
+
+
+
+def test_background_annual_market_rejects_demo_csv_when_registry_unverified(monkeypatch):
+    from jobs import refresh_annual as job
+    from app.providers import universe
+    monkeypatch.setenv('FINMIND_TOKEN','test')
+    monkeypatch.setenv('ANNUAL_UNIVERSE_BATCH','1')
+    monkeypatch.setenv('ANNUAL_REQUIRE_VERIFIED_MARKET','1')
+    monkeypatch.setenv('ANNUAL_SYMBOLS','')
+    monkeypatch.setattr(job,'member_users',lambda:[])
+    monkeypatch.setattr('app.services.data_queue.requested',lambda:{})
+    loader=Mock(side_effect=AssertionError('demo universe not allowed'))
+    monkeypatch.setattr(universe,'load',loader)
+    result=job.run()
+    assert result['reason']=='no_symbols'
+    loader.assert_not_called()

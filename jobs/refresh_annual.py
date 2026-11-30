@@ -72,7 +72,9 @@ def _run(symbols=None,max_requests=8,seconds=48,query=False):
         from app.providers.universe import load as load_universe
         from app.services.market_coverage import verified_market_symbols
         try:
-            universe=verified_market_symbols(get,now,get_many) or sorted(set(s for s in load_universe() if s.endswith(('.TW','.TWO'))))
+            universe=verified_market_symbols(get,now,get_many)
+            if not universe and os.getenv('ANNUAL_REQUIRE_VERIFIED_MARKET')!='1':
+                universe=sorted(set(s for s in load_universe() if s.endswith(('.TW','.TWO'))))
         except Exception:
             universe=[]
         if universe:

@@ -49,7 +49,7 @@ def render(api, personal, is_admin):
         if rolling.get('fresh'):
             st.markdown('#### 滾動回補進度（未驗證）')
             st.metric('已抽查股票／當前母體', f"{rolling.get('audited_symbols', 0)} / {rolling.get('universe_symbols', 0)}")
-            st.caption('累計最近48小時逐檔診斷；未抽查的不算已知欄位，完整率只計算已抽查範圍。')
+            st.caption('累計最近7天逐檔診斷；未抽查的不算已知欄位，完整率只計算已抽查範圍。')
             market_rows=[]
             for market, data in (rolling.get('markets') or {}).items():
                 ratio=data.get('coverage_ratio_audited')
