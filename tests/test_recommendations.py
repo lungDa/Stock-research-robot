@@ -143,6 +143,7 @@ def setup_job(monkeypatch):
     monkeypatch.setattr(j,'target_day',lambda today,slot:date(2026,11,9) if slot=='morning' else today)
     monkeypatch.setattr(refresh_universe,'build',lambda:None)
     monkeypatch.setattr(universe,'load',lambda:['2412.TW','6488.TWO'])
+    monkeypatch.setattr(taiwan_official,'dated_tw_snapshot',lambda day:{})
     monkeypatch.setattr(taiwan_official,'snapshot',lambda market:{'2412' if market=='TW' else '6488':{'date':'2026-11-09','close':100,'name':'stock'},'_meta':{'complete':True}})
     monkeypatch.setattr(j,'collect',lambda *a:([item()],{'universe':2,'stock_quotes':2}))
     monkeypatch.setattr(j,'settings_for',lambda user:config())
