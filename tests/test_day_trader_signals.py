@@ -69,6 +69,10 @@ def test_historical_breakout_costs_and_execution_bar():
     trade, = outcomes['trades']
     assert (trade['entry_price'], trade['exit_price']) == (110, 111)
     assert (trade['gross_twd'], trade['broker_fees_twd'], trade['sell_tax_twd'], trade['net_twd']) == ('1000', '315', '333', '352')
+    from decimal import Decimal
+    costs = trade['net_twd_by_slippage_bps_per_side']
+    assert Decimal(costs['5']) == Decimal('241.50')
+    assert Decimal(costs['10']) == Decimal('131')
     assert outcomes['pending_next_bar'] == 0
     flat, = run(rows[:-1] + [{**rows[-1], 'close': 110}])['backtest']['trades']
     assert flat['signal_end'] == trade['signal_end'] and flat['net_twd'] == '-644'

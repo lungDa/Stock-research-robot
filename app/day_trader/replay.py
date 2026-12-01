@@ -1,4 +1,5 @@
 """Replay completed five-minute Taiwan bars from a caller-supplied historical snapshot."""
+from decimal import Decimal
 from datetime import datetime, time, timedelta
 from math import isfinite
 
@@ -9,7 +10,7 @@ from app.services.trading_calendar import session
 from app.trading.fee_model import fee_breakdown
 
 
-def _breakout_outcomes(symbol, bars):
+def breakout_outcomes(symbol, bars):
     trades = []
     pending = no_volume = 0
     for index in range(20, len(bars)):
@@ -25,7 +26,16 @@ def _breakout_outcomes(symbol, bars):
             continue
         buy = fee_breakdown(following.open, 1000, 'BUY', 'STOCK')
         sell = fee_breakdown(following.close, 1000, 'SELL', 'STOCK')
+        sensitivity = {}
+        for bps in (5, 10):
+            fraction = Decimal(bps) / 10000
+            entry = Decimal(str(following.open)) * (1 + fraction)
+            exit_price = Decimal(str(following.close)) * (1 - fraction)
+            entry_cash = fee_breakdown(entry, 1000, 'BUY', 'STOCK')['net_cash']
+            exit_cash = fee_breakdown(exit_price, 1000, 'SELL', 'STOCK')['net_cash']
+            sensitivity[str(bps)] = str(entry_cash + exit_cash)
         trades.append({
+            'net_twd_by_slippage_bps_per_side': sensitivity,
             'signal_end': bars[index].timestamp.isoformat(),
             'exit_end': following.timestamp.isoformat(),
             'entry_price': following.open, 'exit_price': following.close,
@@ -73,6 +83,6 @@ def replay(symbol, snapshot, now, read, *, asset_type=None):
     except (ValueError, TypeError, KeyError, OverflowError):
         return missing
     if asset_type == 'STOCK':
-        signal['backtest'] = _breakout_outcomes(symbol, bars)
+        signal['backtest'] = breakout_outcomes(symbol, bars)
     return {**signal, 'scope': 'historical_5m_replay', 'as_of': end.isoformat(),
             'source_url': snapshot['source_url'], 'samples': len(bars)}
