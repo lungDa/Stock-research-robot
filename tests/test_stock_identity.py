@@ -110,3 +110,16 @@ def test_line_api_and_financial_status_share_market(monkeypatch):
         assert handle('Ualice', '取消追蹤6488') == '已取消追蹤 6488／上櫃'
         assert handle('Ualice', '取消追蹤6488') == '追蹤清單中沒有 6488／上櫃'
         assert client.get('/watchlist', headers=A).json() == []
+
+
+def test_financial_feeds_use_one_shared_read(monkeypatch):
+    from unittest.mock import Mock
+    from app.services import query_fundamentals as finance
+    key = 'annual:feed:6488.TWO:' + finance.TW_DATASETS[0]
+    read = Mock(return_value={key: {'status': 'ok', 'records': [{'date': '2026-10-01'}]}})
+    monkeypatch.setattr(finance, 'get_many', read)
+    status = finance.feed_status('6488.TWO')
+    assert read.call_count == 1
+    assert status['available_feeds'] == 1
+    assert status['total_feeds'] == len(finance.TW_DATASETS)
+    assert status['feeds'][0]['latest_record_date'] == '2026-10-01'

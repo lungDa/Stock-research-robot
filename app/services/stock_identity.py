@@ -1,6 +1,6 @@
 """Resolve ordinary Taiwan stock identity using existing verified registry records."""
 import unicodedata
-from app.db import get, get_many
+from app.db import get_many
 from app.providers.market import normalize
 from app.services.market_coverage import MARKETS, registry
 
@@ -41,11 +41,17 @@ def resolve_input(value):
         return normalize(value)
     if value in ALIASES:return ALIASES[value]
     matches=set()
-    for market in ('TW','TWO'):
-        for key in ('official:catalog:','official:snapshot:','fundamentals:index:'):
-            record=get(key+market,{})
-            for code,row in record.get('data',record).items():
-                if isinstance(row,dict) and str(row.get('name','')).replace('臺','台')==value and code!='_meta':matches.add(code+'.'+market)
+    keys = {prefix + market: market for market in MARKETS
+            for prefix in ('official:catalog:', 'official:snapshot:', 'fundamentals:index:')}
+    for key, record in get_many(keys).items():
+        if not isinstance(record, dict):
+            continue
+        rows = record.get('data', record)
+        if not isinstance(rows, dict):
+            continue
+        for code, row in rows.items():
+            if code != '_meta' and isinstance(row, dict) and str(row.get('name', '')).replace('臺', '台') == value:
+                matches.add(code + '.' + keys[key])
     if len(matches)==1:return next(iter(matches))
     if len(matches)>1:raise ValueError('名稱對應多個標的，請指定代號：'+'、'.join(sorted(matches)))
     raise ValueError('尚無法確認這個名稱，請提供股票代號，例如2330或6488.TWO。')
