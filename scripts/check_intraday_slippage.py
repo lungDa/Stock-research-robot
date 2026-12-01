@@ -1,4 +1,4 @@
-"""Offline reproducibility check for the pinned TSMC intraday archive and one reference month."""
+"""Offline reproducibility check for a pinned intraday stock archive and one reference month."""
 import argparse
 import csv
 import hashlib
@@ -12,15 +12,27 @@ from app.day_trader.replay import breakout_outcomes
 from app.day_trader.signals import Bar, analyze
 from app.services.freshness import TAIPEI
 
-ARCHIVE_SHA256 = '1c5096469616f42522e22e4993a5630c06b8221dbdc96dbc25c455a97d363ba7'
+ARCHIVE_SHA256 = {
+    '2330': '1c5096469616f42522e22e4993a5630c06b8221dbdc96dbc25c455a97d363ba7',
+    '2303': '659747466b9235be7509241ce135d70574bc8f7f2207d472e33c31ea351d6fe6',
+}
 
 
-def evaluate(archive, official, month="2024-03"):
+def archive_price(raw):
+    value = float(raw)
+    cents = round(value, 2)
+    # Some archives serialize float32 quotes such as 49.04999923706055.
+    return cents if abs(value - cents) <= 0.00001 else value
+
+
+def evaluate(archive, official, month="2024-03", symbol="2330"):
+    if symbol not in ARCHIVE_SHA256:
+        raise ValueError('unsupported archive symbol')
     target = datetime.strptime(month, "%Y-%m").date()
-    if hashlib.sha256(archive.read_bytes()).hexdigest() != ARCHIVE_SHA256:
+    if hashlib.sha256(archive.read_bytes()).hexdigest() != ARCHIVE_SHA256[symbol]:
         raise ValueError('intraday archive checksum mismatch')
     source = json.loads(official.read_bytes())
-    if (source['stat'] != 'OK' or '2330' not in source['title'].split()
+    if (source['stat'] != 'OK' or symbol not in source['title'].split()
             or source['date'] != target.strftime('%Y%m%d') or not source['data']):
         raise ValueError('incorrect TWSE daily reference')
     days = defaultdict(list)
@@ -32,7 +44,7 @@ def evaluate(archive, official, month="2024-03"):
             start = stamp.astimezone(TAIPEI)
             if (start.year, start.month) == (target.year, target.month):
                 days[start.date()].append(Bar(start + timedelta(minutes=5),
-                    *(float(row[k]) for k in ('Open', 'High', 'Low', 'Close', 'Volume'))))
+                    *(archive_price(row[k]) for k in ('Open', 'High', 'Low', 'Close')), float(row['Volume'])))
     rejected = {}
     sessions = pending = trades = bar_count = 0
     totals = {key: Decimal(0) for key in ('0', '5', '10')}
@@ -61,8 +73,8 @@ def evaluate(archive, official, month="2024-03"):
         if any(b.volume <= 0 for b in sample):
             rejected[str(start.date())] = 'nonpositive intraday volume'
             continue
-        analyze('2330.TW', sample)  # validate every bar, including the last execution interval
-        result = breakout_outcomes('2330.TW', sample)
+        analyze(symbol + '.TW', sample)  # validate every bar, including the last execution interval
+        result = breakout_outcomes(symbol + '.TW', sample)
         sessions += 1
         bar_count += len(sample)
         pending += result['pending_next_bar']
@@ -82,5 +94,6 @@ if __name__ == '__main__':
     parser.add_argument('archive', type=Path)
     parser.add_argument('official', type=Path)
     parser.add_argument('--month', default='2024-03', help='reference year and month (YYYY-MM)')
+    parser.add_argument('--symbol', choices=sorted(ARCHIVE_SHA256), default='2330')
     args = parser.parse_args()
-    print(json.dumps(evaluate(args.archive, args.official, args.month), ensure_ascii=False, indent=2))
+    print(json.dumps(evaluate(args.archive, args.official, args.month, args.symbol), ensure_ascii=False, indent=2))

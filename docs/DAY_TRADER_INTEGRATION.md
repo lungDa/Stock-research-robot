@@ -84,3 +84,27 @@ TWSE monthly response SHA-256 (April through June):
 - `9bee7d0f14b675c09d7fb576533ecc69d50d078f1717d330abe9d51a29196075`
 - `08d2f22ff583bdecef09bdb49aefd7d9363959790bcb50b9446d2a2eda0b80b3`
 - `9efaf6f6fb9962f5fa8d8aa3248dfb566df86089d9afff39b76084d715e47ace`
+
+### Cross-symbol check (UMC, 2024 Q2)
+
+Use `--symbol 2303` with the [pinned UMC archive](https://raw.githubusercontent.com/voidful/tw_stocker/facb2be933a312204f059428e4b7f6ed0a2aa822/data/2303.csv)
+and TWSE STOCK_DAY responses for stockNo=2303 and dates 20240401, 20240501,
+20240601. The input digest and TWSE title must match the selected stock.
+Binary float quotes within TWD 0.00001 of a cent are snapped to the cent
+before price comparisons. All Q2 TSMC results reproduced after this change.
+
+| Month | Accepted / reference | Round trips | Gross TWD | Net at 0 / 5 / 10 bps per side (TWD) |
+|---|---:|---:|---:|---:|
+| April | 14 / 20 | 7 | -100 | -2,157 / -2,506.30 / -2,857.60 |
+| May | 22 / 22 | 18 | 400 | -5,199 / -6,149.50 / -7,101 |
+| June | 19 / 19 | 8 | 200 | -2,444 / -2,896.30 / -3,347.60 |
+
+UMC passed the same 55 sessions as TSMC. One final-bar signal lacked a
+following bar. All 33 completed scenarios lost money after fees at zero
+slippage. The two stocks represent the same industry and quarter.
+
+TWSE response SHA-256 (April through June):
+
+- `f447982e2f559dcc51aa4a23dc189851f89caa55e76303814d738b73589ab827`
+- `c2f6e52d4df22bfe4245b47a7d63e02e1dde537b01f56a7fd753791dbb5819e8`
+- `8235f24ec3b6e7d4fb797d02f8bbf10b13f44bc8af89369439133ee428114b99`
