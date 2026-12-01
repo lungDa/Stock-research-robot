@@ -3,7 +3,7 @@ No access to personal watches; querying does not subscribe or add a watch.
 """
 import os,time,re
 from app.db import get,put,claim
-from app.providers.market import normalize
+from app.services.stock_identity import canonical_symbol
 from app.providers.annual_free import TW_DATASETS,SEC_CONCEPTS
 from app.services.freshness import local_now
 
@@ -21,7 +21,7 @@ def feed_status(symbol):
 
 
 def prepare(symbol):
-    symbol=normalize(symbol);now=time.time()
+    symbol=canonical_symbol(symbol);now=time.time()
     status=feed_status(symbol)
     base={'symbol':symbol,'annual_requests':0,'updated_symbols':0,'failed_feeds':0,**status}
     # No queueing until configured; never announce a download that did not start.
@@ -77,7 +77,7 @@ def request_download(symbol):
     """Return immediately after a bounded durable enqueue, before any HTTP call."""
     from app.db import leased
     from app.services.data_queue import enqueue
-    symbol=normalize(symbol);now=time.time()
+    symbol=canonical_symbol(symbol);now=time.time()
     with leased('annual:enqueue_symbol:'+symbol,15) as owned:
         if not owned:return {**status(symbol),'state':'queued','message':'此標的正在安排更新。'}
         old=get('annual:query_result:'+symbol,{})
@@ -144,7 +144,7 @@ def process_download(symbol):
 
 
 def status(symbol):
-    symbol=normalize(symbol)
+    symbol=canonical_symbol(symbol)
     last=get('annual:query_result:'+symbol,{})
     if last.get('state') in ('running','queued') and time.time()-last.get('at',0)>300:
         last={**last,'state':'partial','message':'即時批次未確認完成；待補需求仍保留，由排程續補。'}

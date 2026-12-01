@@ -32,7 +32,7 @@ def test_catalog_validation():
 def test_research_routes_before_cache_lookup(monkeypatch):
     from app.services import research as service
     from unittest.mock import Mock
-    monkeypatch.setattr(service, 'load_catalogs', lambda read: CATALOGS)
+    monkeypatch.setattr('app.services.stock_identity.load_catalogs', lambda read: CATALOGS)
     monkeypatch.setattr(service, 'shared_us_quote', lambda symbol: None)
     read = Mock(return_value=None)
     monkeypatch.setattr(service, 'get', read)
@@ -59,7 +59,7 @@ def test_batch_quotes_resolve_and_deduplicate(monkeypatch):
 def test_cached_quote_routes_before_read(monkeypatch):
     from app.services import research as service
     from unittest.mock import Mock
-    monkeypatch.setattr(service, 'load_catalogs', lambda read: CATALOGS)
+    monkeypatch.setattr('app.services.stock_identity.load_catalogs', lambda read: CATALOGS)
     monkeypatch.setattr(service, 'shared_us_quote', lambda symbol: None)
     read = Mock(return_value=None)
     monkeypatch.setattr(service, 'get', read)
@@ -85,3 +85,28 @@ def test_watchlist_legacy_aliases_and_user_isolation(monkeypatch):
     assert service.raw_watches('identity_bob') == ['6488.TW']
     assert service.add('identity_alice', '6488.TW') == '6488.TWO'
     assert service.raw_watches('identity_alice') == ['6488.TWO']
+
+
+def test_line_api_and_financial_status_share_market(monkeypatch):
+    from fastapi.testclient import TestClient
+    from app.api.server import app
+    from app.channels.commands import handle
+    from app.db import put
+    from tests.test_api import A
+    import time
+
+    for market, codes in CATALOGS.items():
+        put('official:catalog:' + market, {
+            'at': time.time(), 'source': REGISTRY_SOURCES[market],
+            'scope': 'OFFICIAL_COMPANY_REGISTRY',
+            'data': {code: {'kind': 'STOCK', 'name': '測試' + code} for code in codes},
+        })
+    with TestClient(app) as client:
+        assert client.post('/watchlist', headers=A, json={'symbol': '測試6488'}).json() == {'symbol': '6488.TWO'}
+        for prefix, headers in [('/public', {}), ('', A)]:
+            response = client.get(prefix + '/fundamentals/status/6488.TW', headers=headers)
+            assert response.status_code == 200
+            assert response.json()['symbol'] == '6488.TWO'
+        assert handle('Ualice', '取消追蹤6488') == '已取消追蹤 6488／上櫃'
+        assert handle('Ualice', '取消追蹤6488') == '追蹤清單中沒有 6488／上櫃'
+        assert client.get('/watchlist', headers=A).json() == []

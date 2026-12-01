@@ -1,4 +1,7 @@
 """Resolve ordinary Taiwan stock identity using existing verified registry records."""
+import unicodedata
+from app.db import get, get_many
+from app.providers.market import normalize
 from app.services.market_coverage import MARKETS, registry
 
 
@@ -28,3 +31,28 @@ def load_catalogs(read_many, now=None):
     records = read_many(keys)
     return {m: registry(records.get(key), m, now)
             for m, key in zip(MARKETS, keys)}
+
+
+ALIASES={'台積電':'2330.TW','中華電':'2412.TW','中華電信':'2412.TW','鴻海':'2317.TW','台達電':'2308.TW','聯發科':'2454.TW','元大台灣50':'0050.TW','元大台灣五十':'0050.TW','元大高股息':'0056.TW','國泰永續高股息':'00878.TW','富邦台50':'006208.TW'}
+
+def resolve_input(value):
+    value=unicodedata.normalize('NFKC',value).strip().replace('臺','台')
+    if value.isascii():
+        return normalize(value)
+    if value in ALIASES:return ALIASES[value]
+    matches=set()
+    for market in ('TW','TWO'):
+        for key in ('official:catalog:','official:snapshot:','fundamentals:index:'):
+            record=get(key+market,{})
+            for code,row in record.get('data',record).items():
+                if isinstance(row,dict) and str(row.get('name','')).replace('臺','台')==value and code!='_meta':matches.add(code+'.'+market)
+    if len(matches)==1:return next(iter(matches))
+    if len(matches)>1:raise ValueError('名稱對應多個標的，請指定代號：'+'、'.join(sorted(matches)))
+    raise ValueError('尚無法確認這個名稱，請提供股票代號，例如2330或6488.TWO。')
+
+
+def canonical_symbol(value):
+    symbol = resolve_input(value)
+    if symbol.endswith(('.TW', '.TWO')) and len(symbol.partition('.')[0]) == 4:
+        return resolve_stock(symbol, load_catalogs(get_many))
+    return symbol

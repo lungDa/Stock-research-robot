@@ -5,7 +5,6 @@ from app.db import get,claim
 from app.services.freshness import local_now,quote_due,mark_cached
 from app.services.research import cached_quote,research
 from app.services.multifactor import rated,rated_many
-from app.providers.market import normalize
 router=APIRouter(prefix='/public')
 from app.api.limits import quote_lock as lock
 
@@ -17,7 +16,6 @@ def reserve_refresh():
 @router.get('/quote/{symbol}')
 async def quote(symbol:str):
     try:
-        symbol=normalize(symbol)
         async with lock:
             data=await asyncio.to_thread(cached_quote,symbol)
             if quote_due(data):

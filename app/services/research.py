@@ -4,14 +4,9 @@ from datetime import datetime,timezone
 from app.db import get,put,get_many
 from app.providers.market import normalize,fetch
 from app.services.analysis import enrich
-from app.services.stock_identity import load_catalogs, resolve_stock
+from app.services.stock_identity import canonical_symbol, load_catalogs, resolve_stock
 
 
-def canonical_symbol(symbol):
-    symbol = normalize(symbol)
-    if symbol.endswith(('.TW', '.TWO')) and len(symbol.split('.')[0]) == 4:
-        return resolve_stock(symbol, load_catalogs(get_many))
-    return symbol
 from app.services.freshness import needs_evening_refresh,local_now,mark_cached,quote_due
 
 def prefer_tw_backup(symbol,cached,read=get):

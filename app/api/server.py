@@ -568,13 +568,11 @@ class AIReviewRequest(BaseModel):
 
 @app.post('/ai/review')
 async def ai_review(body:AIReviewRequest,user=Depends(current_user)):
-    from app.providers.market import normalize
     from app.services.research import cached_quote
     from app.services.multifactor import rated
     from app.day_trader.metered_ai import metered_review
     try:
-        symbol=normalize(body.symbol)
-        quote=await asyncio.to_thread(cached_quote,symbol)
+        quote=await asyncio.to_thread(cached_quote,body.symbol)
         if not quote or quote.get("data_status") in ("stale","fundamentals_only"):
             raise HTTPException(409,"缺少有效行情資料，請先更新行情；不扣除 AI 額度")
         rated_quote=await asyncio.to_thread(rated,quote,user)
@@ -585,7 +583,7 @@ async def ai_review(body:AIReviewRequest,user=Depends(current_user)):
         factors=[{"metric":c.get("metric"),"value":c.get("value"),
                   "passed":c.get("passed"),"threshold":c.get("threshold")}
                  for c in checks[:24] if c.get("value") is not None]
-        report={"symbol":symbol,"signal":grade or "資料不足",
+        report={"symbol":quote["symbol"],"signal":grade or "資料不足",
                 "fundamental_score":rating.get("score"),
                 "technical":{"price":rated_quote.get("price"),
                              "date":rated_quote.get("date"),
