@@ -156,3 +156,25 @@ TWSE input SHA-256 by stock (July, August, September respectively):
 - 2002 `602f24799dcf917b725bb506e9f0cf0a70e8a5148c4973fbb92e8d5b3834b144`, `63a744711455dc1ef072d00eeabafd72ac32ca7b31287073c142751af264708f`, `c48bb7f600d3635acc3eda9156f63f89653629e31e107ea7894d784ea4ea99ac`
 - 2303 `21cbdbddd6e8f9f45604ec7b7afd45395aa876938bf294c9f534bcc93281086e`, `ae1494ab91eb2fb49270f3eb4ee12aadb61281da5fbbf3cafbcd44cf9f4b3833`, `c83e810e5b9f001a7938fa84e1e229a79f0b697821dd85b107de87abd54a6578`
 - 2330 `2b72d3d0a42687e08ee2b99ce675f14986507990ec9662ebf2a6ae7428d512c7`, `9346ed87dbc4454bcaf0d416bccfe340c985e437210b80d0052752f88f2284c5`, `864c5ed47d1356a7c4c784a5dd6b4380e7f585e1b5f4ccd887f8812effbeff91`
+
+### Q4 prior-session, same-clock comparison
+
+Run `python -m scripts.check_intraday_quarter INPUT_DIR 2024 4 --matched`
+using the same archives and the nine October–December TWSE monthly responses.
+For each completed breakout trade, compute the mean five-minute open-to-close
+return of non-breakout intervals on *earlier* common dates in the same quarter,
+stock and clock slot. Give each signal and its reference mean equal weight.
+Net returns include standard model fees and sell tax with zero slippage.
+An empty reference pool yields an unmatched signal, excluded from both means.
+This is a descriptive comparison; reference intervals can be reused.
+
+| Stock | Matched trades | Gross signal / reference (bps) | Net signal / reference (bps) | Net TWD |
+|---|---:|---:|---:|---:|
+| 2002 | 18 | -2.24 / -2.48 | -60.72 / -60.97 | -2,444 |
+| 2303 | 28 | 3.91 / -0.57 | -54.57 / -59.08 | -6,909 |
+| 2330 | 11 | 4.68 / -1.21 | -53.84 / -59.71 | -62,679 |
+
+60 of 62 reference days qualified across all stocks. October 30 failed the
+daily OHLC check for all three, and December 31 failed it for 2303.
+All 57 completed signals had prior controls, two final-bar signals lacked an
+execution interval, and one completed trade was profitable after costs.

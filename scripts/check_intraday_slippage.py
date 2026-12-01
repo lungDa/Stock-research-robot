@@ -26,7 +26,7 @@ def archive_price(raw):
     return cents if abs(value - cents) <= 0.00001 else value
 
 
-def evaluate(archive, official, month="2024-03", symbol="2330", *, daily=False):
+def evaluate(archive, official, month="2024-03", symbol="2330", *, daily=False, include_intervals=False):
     if symbol not in ARCHIVE_SHA256:
         raise ValueError('unsupported archive symbol')
     target = datetime.strptime(month, "%Y-%m").date()
@@ -77,6 +77,9 @@ def evaluate(archive, official, month="2024-03", symbol="2330", *, daily=False):
             continue
         analyze(symbol + '.TW', sample)  # validate every bar, including the last execution interval
         result = breakout_outcomes(symbol + '.TW', sample)
+        if daily and include_intervals:
+            result['execution_intervals'] = [(bar.timestamp.isoformat(), bar.open, bar.close)
+                                             for bar in sample[21:]]
         if daily:
             accepted[start.date().isoformat()] = result
         sessions += 1
