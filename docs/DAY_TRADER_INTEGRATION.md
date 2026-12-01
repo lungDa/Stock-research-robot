@@ -132,3 +132,27 @@ TWSE reference SHA-256 (April, May, June):
 - `e974987458be872fa74f63f1b40f1d6b91a0051df51c984c1a7feb92727a8a9f`
 - `da740df2fc21fd0241a4a3d5ba0e91b09bb319e678cfc23e47c9352942ea05f2`
 - `ddd1e49d2496a621ce2f668593e1e5987157ad61847b968914eda89d391d673a`
+
+### Next-quarter validation (2024 Q3)
+
+Run `python -m scripts.check_intraday_quarter INPUT_DIR 2024 3` with the
+three pinned SYMBOL.csv archives and nine TWSE SYMBOL-YYYY-MM.json references
+(STOCK_DAY, stockNo=SYMBOL, date=YYYYMM01). Rules, 1,000-share size, fees
+and slippage assumptions are identical to Q2. All 63 reference sessions
+qualified for all three stocks. Four final-bar signals had no execution bar.
+
+| Stock | Round trips | Gross TWD | Net at 0 / 5 / 10 bps per side (TWD) |
+|---|---:|---:|---:|
+| 2002 | 19 | -250 | -2,732 / -3,157.725 / -3,581.45 |
+| 2303 | 16 | -450 | -5,454 / -6,304.825 / -7,159.65 |
+| 2330 | 50 | -12,000 | -291,624 / -339,368 / -387,077 |
+
+Gross totals were negative for every stock in Q3 before fees. None of the 85
+simulated round trips had positive net P&L even at zero slippage. These
+results apply to the selected stocks, dates and single-bar exit.
+
+TWSE input SHA-256 by stock (July, August, September respectively):
+
+- 2002 `602f24799dcf917b725bb506e9f0cf0a70e8a5148c4973fbb92e8d5b3834b144`, `63a744711455dc1ef072d00eeabafd72ac32ca7b31287073c142751af264708f`, `c48bb7f600d3635acc3eda9156f63f89653629e31e107ea7894d784ea4ea99ac`
+- 2303 `21cbdbddd6e8f9f45604ec7b7afd45395aa876938bf294c9f534bcc93281086e`, `ae1494ab91eb2fb49270f3eb4ee12aadb61281da5fbbf3cafbcd44cf9f4b3833`, `c83e810e5b9f001a7938fa84e1e229a79f0b697821dd85b107de87abd54a6578`
+- 2330 `2b72d3d0a42687e08ee2b99ce675f14986507990ec9662ebf2a6ae7428d512c7`, `9346ed87dbc4454bcaf0d416bccfe340c985e437210b80d0052752f88f2284c5`, `864c5ed47d1356a7c4c784a5dd6b4380e7f585e1b5f4ccd887f8812effbeff91`
