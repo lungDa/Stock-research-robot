@@ -17,3 +17,15 @@ not a drop-in import of the upstream US-market tools.
 - Add Taiwan-specific historical intraday feed, market calendar, backtest and
   fee-aware signal validation before enabling any paper order suggestion.
 - Existing LINE recommendations and fundamental filters remain unchanged.
+
+## V3 Shadow research snapshot
+
+The research agent accepts an optional `intraday_replay` object with a Taiwan
+symbol, source URL and 21–54 consecutive five-minute bars from one regular
+session. Each bar carries the same symbol, timezone-aware interval end,
+completed flag and OHLCV. The caller supplies the session calendar in the
+research documents. The result includes the last bar time and a historical
+replay label. Missing or inconsistent evidence produces INSUFFICIENT_DATA.
+The replay does not affect factor scores, recommendations or order eligibility.
+The source URL is a caller attribution. Live data ingestion and historical
+performance validation remain open.
