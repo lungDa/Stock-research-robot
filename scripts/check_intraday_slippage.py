@@ -1,4 +1,4 @@
-"""Offline reproducibility check for the pinned March 2024 TSMC intraday sample."""
+"""Offline reproducibility check for the pinned TSMC intraday archive and one reference month."""
 import argparse
 import csv
 import hashlib
@@ -15,11 +15,13 @@ from app.services.freshness import TAIPEI
 ARCHIVE_SHA256 = '1c5096469616f42522e22e4993a5630c06b8221dbdc96dbc25c455a97d363ba7'
 
 
-def evaluate(archive, official):
+def evaluate(archive, official, month="2024-03"):
+    target = datetime.strptime(month, "%Y-%m").date()
     if hashlib.sha256(archive.read_bytes()).hexdigest() != ARCHIVE_SHA256:
         raise ValueError('intraday archive checksum mismatch')
     source = json.loads(official.read_bytes())
-    if source['stat'] != 'OK' or '2330' not in source['title'] or source['date'] != '20240301':
+    if (source['stat'] != 'OK' or '2330' not in source['title'].split()
+            or source['date'] != target.strftime('%Y%m%d') or not source['data']):
         raise ValueError('incorrect TWSE daily reference')
     days = defaultdict(list)
     with archive.open(newline='') as stream:
@@ -28,7 +30,7 @@ def evaluate(archive, official):
             if stamp.utcoffset() is None:
                 raise ValueError('timezone missing')
             start = stamp.astimezone(TAIPEI)
-            if (start.year, start.month) == (2024, 3):
+            if (start.year, start.month) == (target.year, target.month):
                 days[start.date()].append(Bar(start + timedelta(minutes=5),
                     *(float(row[k]) for k in ('Open', 'High', 'Low', 'Close', 'Volume'))))
     rejected = {}
@@ -36,10 +38,14 @@ def evaluate(archive, official):
     totals = {key: Decimal(0) for key in ('0', '5', '10')}
     wins = dict.fromkeys(totals, 0)
     gross = Decimal(0)
+    seen = set()
     for record in source['data']:
         fields = dict(zip(source['fields'], record))
         year, month, day = map(int, fields['日期'].split('/'))
         start = datetime.combine(datetime(year + 1911, month, day).date(), time(9), TAIPEI)
+        if start.date().replace(day=1) != target or start.date() in seen:
+            raise ValueError('duplicate or out-of-month TWSE session')
+        seen.add(start.date())
         rows = days.get(start.date(), [])
         expected = [start + timedelta(minutes=5*i) for i in range(1, 54)]
         sample = [bar for bar in rows if start < bar.timestamp <= expected[-1]]
@@ -75,5 +81,6 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('archive', type=Path)
     parser.add_argument('official', type=Path)
+    parser.add_argument('--month', default='2024-03', help='reference year and month (YYYY-MM)')
     args = parser.parse_args()
-    print(json.dumps(evaluate(args.archive, args.official), ensure_ascii=False, indent=2))
+    print(json.dumps(evaluate(args.archive, args.official, args.month), ensure_ascii=False, indent=2))

@@ -60,3 +60,27 @@ price check, and March 19 had an incomplete or duplicated interval. Fifteen
 completed simulated round trips produced gross TWD 3,000 and net TWD
 -63,890 / -75,312.50 / -86,727 at 0 / 5 / 10 bps per side, respectively.
 One signal lacked a following bar. This one-symbol sample is descriptive.
+
+### Forward-period validation (2024 Q2)
+
+Use the same archive and command with `--month 2024-04`, `2024-05` or
+`2024-06` and the corresponding TWSE STOCK_DAY response (date YYYYMM01,
+stockNo 2330). March remains the default. Signal rules, fees, holding period
+and session filters were frozen before running the three additional months.
+
+| Month | Accepted / reference sessions | Simulated round trips | Gross TWD | Net at 0 / 5 / 10 bps per side (TWD) |
+|---|---:|---:|---:|---:|
+| April | 14 / 20 | 7 | 2,000 | -30,237 / -35,740 / -41,243 |
+| May | 22 / 22 | 18 | 2,000 | -86,165 / -101,214 / -116,256 |
+| June | 19 / 19 | 15 | 0 | -81,127 / -94,981 / -108,820 |
+
+Six April sessions failed interval continuity. Two signals lacked an execution
+bar. No completed round trip was profitable after standard model costs.
+These results describe one stock and 55 accepted sessions. Independent rolling
+window calculations reproduced each month's trade count and net P&L.
+
+TWSE monthly response SHA-256 (April through June):
+
+- `9bee7d0f14b675c09d7fb576533ecc69d50d078f1717d330abe9d51a29196075`
+- `08d2f22ff583bdecef09bdb49aefd7d9363959790bcb50b9446d2a2eda0b80b3`
+- `9efaf6f6fb9962f5fa8d8aa3248dfb566df86089d9afff39b76084d715e47ace`
