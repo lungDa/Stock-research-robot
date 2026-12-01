@@ -6,9 +6,41 @@ from app.agents.audit_policy import origin
 from app.day_trader.signals import Bar, analyze
 from app.services.freshness import TAIPEI
 from app.services.trading_calendar import session
+from app.trading.fee_model import fee_breakdown
 
 
-def replay(symbol, snapshot, now, read):
+def _breakout_outcomes(symbol, bars):
+    trades = []
+    pending = no_volume = 0
+    for index in range(20, len(bars)):
+        signal = analyze(symbol, bars[index - 20:index + 1])
+        if signal['signal'] != 'BREAKOUT_WATCH':
+            continue
+        if index + 1 == len(bars):
+            pending += 1
+            continue
+        following = bars[index + 1]
+        if following.volume == 0:
+            no_volume += 1
+            continue
+        buy = fee_breakdown(following.open, 1000, 'BUY', 'STOCK')
+        sell = fee_breakdown(following.close, 1000, 'SELL', 'STOCK')
+        trades.append({
+            'signal_end': bars[index].timestamp.isoformat(),
+            'exit_end': following.timestamp.isoformat(),
+            'entry_price': following.open, 'exit_price': following.close,
+            'gross_twd': str(sell['gross'] - buy['gross']),
+            'broker_fees_twd': str(buy['broker_fee'] + sell['broker_fee']),
+            'sell_tax_twd': str(sell['transaction_tax']),
+            'net_twd': str(sell['net_cash'] + buy['net_cash']),
+        })
+    return {'model': 'long_breakout_next_bar_open_to_close', 'shares': 1000,
+            'cost_model': 'paper_standard_stock', 'slippage_bps': 0,
+            'pending_next_bar': pending, 'skipped_zero_volume': no_volume,
+            'trades': trades}
+
+
+def replay(symbol, snapshot, now, read, *, asset_type=None):
     missing = {'scope': 'historical_5m_replay', 'signal': 'INSUFFICIENT_DATA', 'tradable': False}
     if not isinstance(snapshot, dict) or snapshot.get('symbol') != symbol:
         return missing
@@ -40,5 +72,7 @@ def replay(symbol, snapshot, now, read):
         signal = analyze(symbol, bars)
     except (ValueError, TypeError, KeyError, OverflowError):
         return missing
+    if asset_type == 'STOCK':
+        signal['backtest'] = _breakout_outcomes(symbol, bars)
     return {**signal, 'scope': 'historical_5m_replay', 'as_of': end.isoformat(),
             'source_url': snapshot['source_url'], 'samples': len(bars)}

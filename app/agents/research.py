@@ -65,7 +65,7 @@ class ResearchAgent:
         if factors["required_missing"]:confidence=0
         replay_fields = {}
         if intraday_replay is not None:
-            replay_fields["intraday_replay"] = replay(symbol, intraday_replay, now, documents.get)
+            replay_fields["intraday_replay"] = replay(symbol, intraday_replay, now, documents.get, asset_type=kind)
         return {**replay_fields,"mode":"shadow","status":"research_only","symbol":symbol,"kind":kind,"schema_version":1,"evidence_version":version,"input_digest":input_digest,"as_of":now.isoformat(),
                 "execution_allowed":False,"verified":False,"confidence":confidence,
                 "confidence_basis":"provisional_rule_coverage_not_return_probability","classification_verified":False,"classification_scope":"caller_metadata_checked" if "classification" in quote else "stock_code_and_quote_only",

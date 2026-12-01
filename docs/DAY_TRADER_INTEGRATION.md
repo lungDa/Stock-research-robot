@@ -29,3 +29,11 @@ replay label. Missing or inconsistent evidence produces INSUFFICIENT_DATA.
 The replay does not affect factor scores, recommendations or order eligibility.
 The source URL is a caller attribution. Live data ingestion and historical
 performance validation remain open.
+
+For ordinary stocks, the historical replay also evaluates each long breakout
+using the following five-minute bar's open and close as hypothetical fills
+for 1,000 shares. A final breakout awaits another completed bar. Zero-volume
+execution bars are skipped. Each outcome reports gross P&L, both commissions,
+sell tax and net TWD under the repository's standard stock paper-fee model.
+This benchmark assumes zero slippage and does not model queue priority, depth,
+day-trade tax discounts or actual fills. It does not open a paper account.
