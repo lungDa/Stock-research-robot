@@ -1,9 +1,17 @@
 import time
 import logging
 from datetime import datetime,timezone
-from app.db import get,put
+from app.db import get,put,get_many
 from app.providers.market import normalize,fetch
 from app.services.analysis import enrich
+from app.services.stock_identity import load_catalogs, resolve_stock
+
+
+def canonical_symbol(symbol):
+    symbol = normalize(symbol)
+    if symbol.endswith(('.TW', '.TWO')) and len(symbol.split('.')[0]) == 4:
+        return resolve_stock(symbol, load_catalogs(get_many))
+    return symbol
 from app.services.freshness import needs_evening_refresh,local_now,mark_cached,quote_due
 
 def prefer_tw_backup(symbol,cached,read=get):
@@ -40,7 +48,7 @@ def annual_only(symbol):
         'warnings':['行情暫不可用：僅顯示已下載的年度財報；價格、均線與動能缺資料。']})
 
 def research(symbol,refresh=False):
-    symbol=normalize(symbol)
+    symbol=canonical_symbol(symbol)
     preferred=shared_us_quote(symbol)
     if preferred:return preferred
     cached=get('quote:'+symbol)
@@ -86,7 +94,11 @@ def research(symbol,refresh=False):
 
 
 def quotes_for(symbols):
-    from app.db import get_many
+    symbols = [normalize(s) for s in symbols]
+    if any(s.endswith(('.TW', '.TWO')) and len(s.split('.')[0]) == 4 for s in symbols):
+        catalogs = load_catalogs(get_many)
+        symbols = [resolve_stock(s, catalogs) for s in symbols]
+    symbols = list(dict.fromkeys(symbols))
     keys=['quote:'+s for s in symbols]+['usdaily:quote:'+s for s in symbols if not s.endswith(('.TW','.TWO'))]
     keys += ['twdaily:quote:'+s for s in symbols if s.endswith(('.TW','.TWO'))]
     keys += ['annual:feed:'+s+':TaiwanStockPrice' for s in symbols if s.endswith(('.TW','.TWO'))]
@@ -104,7 +116,7 @@ def quotes_for(symbols):
     return results
 
 def cached_quote(symbol):
-    symbol=normalize(symbol)
+    symbol=canonical_symbol(symbol)
     preferred=shared_us_quote(symbol)
     if preferred:return mark_cached(preferred)
     data=get('quote:'+symbol)
