@@ -40,6 +40,7 @@ def test_public_form_shares_quote_and_financial_identity(monkeypatch, taiwan_mar
         next(button for button in ui.button if button.label == '分析').click().run()
         assert not ui.exception
         assert ui.session_state['result']['symbol'] == '6488.TWO'
+        assert ui.session_state['download_symbol'] == '6488.TWO'
         assert ui.session_state['download_result']['symbol'] == '6488.TWO'
         assert ui.session_state['download_result']['state'] == 'cached'
         assert any('6488.TWO' in heading.value for heading in ui.subheader)
