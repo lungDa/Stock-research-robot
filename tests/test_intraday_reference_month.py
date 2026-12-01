@@ -37,3 +37,23 @@ def test_symbol_and_price_guards(tmp_path, monkeypatch):
         check.evaluate(archive, official, '2024-04', '2303')
     with pytest.raises(ValueError, match='checksum'):
         check.evaluate(archive, official, '2024-04', '2330')
+
+
+def test_daily_report_includes_accepted_sessions_without_trades(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta
+
+    symbol = '2002'
+    archive = tmp_path / 'stock.csv'
+    start = datetime.fromisoformat('2024-04-01T09:00:00+08:00')
+    rows = [f'{start + i * timedelta(minutes=5)},25,25,25,25,100' for i in range(53)]
+    archive.write_text('Datetime,Open,High,Low,Close,Volume\n' + '\n'.join(rows))
+    monkeypatch.setitem(check.ARCHIVE_SHA256, symbol, hashlib.sha256(archive.read_bytes()).hexdigest())
+    official = tmp_path / 'twse.json'
+    official.write_text(json.dumps(dict(stat='OK', title='2002 中鋼', date='20240401',
+                                        fields=['日期', '開盤價', '最低價', '最高價'],
+                                        data=[['113/04/01', '25', '25', '25'],
+                                              ['113/04/02', '25', '25', '25']])))
+    report = check.evaluate(archive, official, '2024-04', symbol, daily=True)
+    days = report.pop('accepted_days')
+    assert list(days) == ['2024-04-01'] and days['2024-04-01']['trades'] == []
+    assert report == check.evaluate(archive, official, '2024-04', symbol)

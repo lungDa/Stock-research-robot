@@ -13,6 +13,7 @@ from app.day_trader.signals import Bar, analyze
 from app.services.freshness import TAIPEI
 
 ARCHIVE_SHA256 = {
+    '2002': 'c41299eb8864eec5a2cf50e5ac474159025fff28fec832b94003ad3f334088a2',
     '2330': '1c5096469616f42522e22e4993a5630c06b8221dbdc96dbc25c455a97d363ba7',
     '2303': '659747466b9235be7509241ce135d70574bc8f7f2207d472e33c31ea351d6fe6',
 }
@@ -25,7 +26,7 @@ def archive_price(raw):
     return cents if abs(value - cents) <= 0.00001 else value
 
 
-def evaluate(archive, official, month="2024-03", symbol="2330"):
+def evaluate(archive, official, month="2024-03", symbol="2330", *, daily=False):
     if symbol not in ARCHIVE_SHA256:
         raise ValueError('unsupported archive symbol')
     target = datetime.strptime(month, "%Y-%m").date()
@@ -45,6 +46,7 @@ def evaluate(archive, official, month="2024-03", symbol="2330"):
             if (start.year, start.month) == (target.year, target.month):
                 days[start.date()].append(Bar(start + timedelta(minutes=5),
                     *(archive_price(row[k]) for k in ('Open', 'High', 'Low', 'Close')), float(row['Volume'])))
+    accepted = {}
     rejected = {}
     sessions = pending = trades = bar_count = 0
     totals = {key: Decimal(0) for key in ('0', '5', '10')}
@@ -75,6 +77,8 @@ def evaluate(archive, official, month="2024-03", symbol="2330"):
             continue
         analyze(symbol + '.TW', sample)  # validate every bar, including the last execution interval
         result = breakout_outcomes(symbol + '.TW', sample)
+        if daily:
+            accepted[start.date().isoformat()] = result
         sessions += 1
         bar_count += len(sample)
         pending += result['pending_next_bar']
@@ -84,9 +88,12 @@ def evaluate(archive, official, month="2024-03", symbol="2330"):
             for key, value in {'0': trade['net_twd'], **trade['net_twd_by_slippage_bps_per_side']}.items():
                 totals[key] += Decimal(value)
                 wins[key] += int(Decimal(value) > 0)
-    return dict(reference_sessions=len(source['data']), sessions=sessions, bars=bar_count,
+    report = dict(reference_sessions=len(source['data']), sessions=sessions, bars=bar_count,
                 rejected=rejected, trades=trades, pending=pending, gross_twd=str(gross),
                 net_twd={k: str(v) for k, v in totals.items()}, wins=wins)
+    if daily:
+        report['accepted_days'] = accepted
+    return report
 
 
 if __name__ == '__main__':
@@ -95,5 +102,6 @@ if __name__ == '__main__':
     parser.add_argument('official', type=Path)
     parser.add_argument('--month', default='2024-03', help='reference year and month (YYYY-MM)')
     parser.add_argument('--symbol', choices=sorted(ARCHIVE_SHA256), default='2330')
+    parser.add_argument('--daily', action='store_true', help='include accepted sessions and simulated trades')
     args = parser.parse_args()
-    print(json.dumps(evaluate(args.archive, args.official, args.month, args.symbol), ensure_ascii=False, indent=2))
+    print(json.dumps(evaluate(args.archive, args.official, args.month, args.symbol, daily=args.daily), ensure_ascii=False, indent=2))

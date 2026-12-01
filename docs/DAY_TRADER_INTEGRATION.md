@@ -108,3 +108,27 @@ TWSE response SHA-256 (April through June):
 - `f447982e2f559dcc51aa4a23dc189851f89caa55e76303814d738b73589ab827`
 - `c2f6e52d4df22bfe4245b47a7d63e02e1dde537b01f56a7fd753791dbb5819e8`
 - `8235f24ec3b6e7d4fb797d02f8bbf10b13f44bc8af89369439133ee428114b99`
+
+### Cross-industry check (China Steel, 2024 Q2)
+
+Run the same three reference months with `--symbol 2002 --daily`, the
+[pinned China Steel archive](https://raw.githubusercontent.com/voidful/tw_stocker/facb2be933a312204f059428e4b7f6ed0a2aa822/data/2002.csv),
+and TWSE STOCK_DAY responses for stockNo=2002. The optional accepted_days
+output includes sessions without signals. Intersecting accepted dates across
+2002, 2303 and 2330 gives 55 common sessions, with the same six April gaps.
+
+| Symbol | Round trips | Total entry notional TWD | Gross TWD | Net TWD (0 bps) | Net / entry notional |
+|---|---:|---:|---:|---:|---:|
+| 2002 | 21 | 511,700 | 50 | -2,943 | -0.5751% |
+| 2303 | 33 | 1,759,850 | 500 | -9,800 | -0.5569% |
+| 2330 | 40 | 34,446,000 | 4,000 | -197,529 | -0.5734% |
+
+Entry notional sums all simulated purchases and can count reused capital.
+This ratio is a turnover-normalized result, not a portfolio holding-period
+return. At 5 and 10 bps per side China Steel's net TWD was -3,454.725 and
+-3,965.45. Two final-bar signals lacked a following execution interval.
+TWSE reference SHA-256 (April, May, June):
+
+- `e974987458be872fa74f63f1b40f1d6b91a0051df51c984c1a7feb92727a8a9f`
+- `da740df2fc21fd0241a4a3d5ba0e91b09bb319e678cfc23e47c9352942ea05f2`
+- `ddd1e49d2496a621ce2f668593e1e5987157ad61847b968914eda89d391d673a`
