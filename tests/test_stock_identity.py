@@ -27,3 +27,43 @@ def test_catalog_validation():
         for m in CATALOGS}
     assert resolve_stock('6488.TW', load_catalogs(lambda keys: records, 101)) == '6488.TWO'
     assert resolve_stock('6488.TW', load_catalogs(lambda keys: records, 9999999)) == '6488.TW'
+
+
+def test_research_routes_before_cache_lookup(monkeypatch):
+    from app.services import research as service
+    from unittest.mock import Mock
+    monkeypatch.setattr(service, 'load_catalogs', lambda read: CATALOGS)
+    monkeypatch.setattr(service, 'shared_us_quote', lambda symbol: None)
+    read = Mock(return_value=None)
+    monkeypatch.setattr(service, 'get', read)
+    monkeypatch.setattr(service, 'prefer_tw_backup', lambda symbol, cached: {'symbol': symbol})
+    assert service.research('6488.TW')['symbol'] == '6488.TWO'
+    read.assert_called_once_with('quote:6488.TWO')
+
+
+def test_batch_quotes_resolve_and_deduplicate(monkeypatch):
+    from app.services import research as service
+    from unittest.mock import Mock
+    catalogs = Mock(return_value=CATALOGS)
+    monkeypatch.setattr(service, 'load_catalogs', catalogs)
+    read = Mock(return_value={'quote:6488.TWO': {'symbol': '6488.TWO'}})
+    monkeypatch.setattr(service, 'get_many', read)
+    monkeypatch.setattr(service, 'prefer_tw_backup', lambda symbol, quote, reader: quote)
+    monkeypatch.setattr(service, 'mark_cached', lambda quote: quote)
+    assert service.quotes_for(['6488', '6488.TW', '6488.TWO']) == [{'symbol': '6488.TWO'}]
+    catalogs.assert_called_once()
+    assert read.call_args.args[0].count('quote:6488.TWO') == 1
+    assert 'quote:6488.TW' not in read.call_args.args[0]
+
+
+def test_cached_quote_routes_before_read(monkeypatch):
+    from app.services import research as service
+    from unittest.mock import Mock
+    monkeypatch.setattr(service, 'load_catalogs', lambda read: CATALOGS)
+    monkeypatch.setattr(service, 'shared_us_quote', lambda symbol: None)
+    read = Mock(return_value=None)
+    monkeypatch.setattr(service, 'get', read)
+    monkeypatch.setattr(service, 'prefer_tw_backup', lambda symbol, cached: cached)
+    monkeypatch.setattr(service, 'mark_cached', lambda quote: quote)
+    assert service.cached_quote('6488.TW') is None
+    read.assert_called_once_with('quote:6488.TWO')
