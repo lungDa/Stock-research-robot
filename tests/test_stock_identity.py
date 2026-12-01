@@ -67,3 +67,21 @@ def test_cached_quote_routes_before_read(monkeypatch):
     monkeypatch.setattr(service, 'mark_cached', lambda quote: quote)
     assert service.cached_quote('6488.TW') is None
     read.assert_called_once_with('quote:6488.TWO')
+
+
+def test_watchlist_legacy_aliases_and_user_isolation(monkeypatch):
+    from app.services import watchlist as service
+    from app.db import Session, Watch
+    monkeypatch.setattr(service, 'load_catalogs', lambda read: CATALOGS)
+    with Session.begin() as session:
+        session.add_all([Watch(user='identity_alice', symbol='6488.TW'),
+                         Watch(user='identity_alice', symbol='6488.TWO'),
+                         Watch(user='identity_bob', symbol='6488.TW')])
+    assert service.watches('identity_alice') == ['6488.TWO']
+    assert service.add('identity_alice', '6488') == '6488.TWO'
+    assert len(service.raw_watches('identity_alice')) == 2
+    service.remove('identity_alice', '6488')
+    assert service.raw_watches('identity_alice') == []
+    assert service.raw_watches('identity_bob') == ['6488.TW']
+    assert service.add('identity_alice', '6488.TW') == '6488.TWO'
+    assert service.raw_watches('identity_alice') == ['6488.TWO']
