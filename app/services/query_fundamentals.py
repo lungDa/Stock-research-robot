@@ -86,28 +86,28 @@ def request_download(symbol):
     from app.services.data_queue import enqueue
     symbol=canonical_symbol(symbol);now=time.time()
     with leased('annual:enqueue_symbol:'+symbol,15) as owned:
-        if not owned:return {**status(symbol),'state':'queued','message':'此標的正在安排更新。'}
+        if not owned:return {**_status(symbol),'state':'queued','message':'此標的正在安排更新。'}
         old=get('annual:query_result:'+symbol,{})
         if now-old.get('at',0)<300:
-            return {**status(symbol),'state':old.get('state','cached'),
+            return {**_status(symbol),'state':old.get('state','cached'),
                     'message':old.get('message','此標的剛已處理，未重複下載。')}
         tw=symbol.endswith(('.TW','.TWO'))
         eps_supported=bool(re.fullmatch(r'\d{4}\.(TW|TWO)',symbol)) and get('quote:'+symbol,{}).get('kind')!='ETF'
         configured=bool(os.getenv('FINMIND_TOKEN','').strip()) if tw else bool(
             re.search(r'[^\s@]+@[^\s@]+\.[^\s@]+',os.getenv('SEC_USER_AGENT','')))
         if not tw and ('.' in symbol or get('quote:'+symbol,{}).get('kind')=='ETF'):
-            return {**status(symbol),'state':'unsupported','message':'此標的財報來源尚未支援，保留已有行情。'}
+            return {**_status(symbol),'state':'unsupported','message':'此標的財報來源尚未支援，保留已有行情。'}
         if not configured and not eps_supported:
-            return {**status(symbol),'state':'not_configured','message':'伺服器尚未設定適用的資料來源，本次未下載。'}
+            return {**_status(symbol),'state':'not_configured','message':'伺服器尚未設定適用的資料來源，本次未下載。'}
         # Capacity controls immediate work, not durable replenishment requests.
-        if not enqueue(symbol):return {**status(symbol),'state':'limited','message':'待補清單暫滿，請稍後重試。'}
+        if not enqueue(symbol):return {**_status(symbol),'state':'limited','message':'待補清單暫滿，請稍後重試。'}
         minute=str(int(now//60));day=str(local_now().date())
         if not any(claim('annual:query_minute:'+minute+':'+str(i),{'at':now}) for i in range(2)) or not any(
             claim('annual:query_day:'+day+':'+str(i),{'at':now}) for i in range(30)):
-            result={**status(symbol),'at':now,'state':'limited','queued_for_schedule':True,'message':'即時下載額度暫滿；已加入排程續補，先保留已有資料。'}
+            result={**_status(symbol),'at':now,'state':'limited','queued_for_schedule':True,'message':'即時下載額度暫滿；已加入排程續補，先保留已有資料。'}
             put('annual:query_result:'+symbol,result)
             return result
-        result={**status(symbol),'at':now,'state':'queued','message':'已安排背景補資料，可先查看行情；完成後會在此頁提醒。'}
+        result={**_status(symbol),'at':now,'state':'queued','message':'已安排背景補資料，可先查看行情；完成後會在此頁提醒。'}
         put('annual:query_result:'+symbol,result)
         return result
 
@@ -152,7 +152,10 @@ def process_download(symbol):
 
 
 def status(symbol):
-    symbol=canonical_symbol(symbol)
+    return _status(canonical_symbol(symbol))
+
+
+def _status(symbol):
     last=get('annual:query_result:'+symbol,{})
     if last.get('state') in ('running','queued') and time.time()-last.get('at',0)>300:
         last={**last,'state':'partial','message':'即時批次未確認完成；待補需求仍保留，由排程續補。'}

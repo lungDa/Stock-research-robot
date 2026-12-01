@@ -45,7 +45,7 @@ def test_batch_quotes_resolve_and_deduplicate(monkeypatch):
     from app.services import research as service
     from unittest.mock import Mock
     catalogs = Mock(return_value=CATALOGS)
-    monkeypatch.setattr(service, 'load_catalogs', catalogs)
+    monkeypatch.setattr('app.services.stock_identity.load_catalogs', catalogs)
     read = Mock(return_value={'quote:6488.TWO': {'symbol': '6488.TWO'}})
     monkeypatch.setattr(service, 'get_many', read)
     monkeypatch.setattr(service, 'prefer_tw_backup', lambda symbol, quote, reader: quote)

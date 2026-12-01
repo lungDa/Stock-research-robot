@@ -57,8 +57,14 @@ def resolve_input(value):
     raise ValueError('尚無法確認這個名稱，請提供股票代號，例如2330或6488.TWO。')
 
 
+def canonical_symbols(values, catalogs=None):
+    symbols = [resolve_input(value) for value in values]
+    if catalogs is None:
+        needs_catalog = any(symbol.endswith(('.TW', '.TWO')) and len(symbol.partition('.')[0]) == 4
+                            for symbol in symbols)
+        catalogs = load_catalogs(get_many) if needs_catalog else {}
+    return list(dict.fromkeys(resolve_stock(symbol, catalogs) for symbol in symbols))
+
+
 def canonical_symbol(value):
-    symbol = resolve_input(value)
-    if symbol.endswith(('.TW', '.TWO')) and len(symbol.partition('.')[0]) == 4:
-        return resolve_stock(symbol, load_catalogs(get_many))
-    return symbol
+    return canonical_symbols([value])[0]

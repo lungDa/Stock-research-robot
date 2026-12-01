@@ -4,6 +4,7 @@ from fastapi import APIRouter,HTTPException,BackgroundTasks
 from app.db import get,claim
 from app.services.freshness import local_now,quote_due,mark_cached
 from app.services.research import cached_quote,research
+from app.services.stock_identity import resolve_input
 from app.services.multifactor import rated,rated_many
 router=APIRouter(prefix='/public')
 from app.api.limits import quote_lock as lock
@@ -16,6 +17,7 @@ def reserve_refresh():
 @router.get('/quote/{symbol}')
 async def quote(symbol:str):
     try:
+        symbol = await asyncio.to_thread(resolve_input, symbol)
         async with lock:
             data=await asyncio.to_thread(cached_quote,symbol)
             if quote_due(data):
