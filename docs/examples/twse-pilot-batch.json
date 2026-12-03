@@ -1,0 +1,30 @@
+[
+  {
+    "file": "2002-2024-05.csv",
+    "symbol": "2002",
+    "period": "2024-05",
+    "source_url": "https://www.twse.com.tw/rwd/zh/afterTrading/STOCK_DAY?date=20240501&stockNo=2002&response=csv",
+    "format": "csv"
+  },
+  {
+    "file": "2002-2024-06.csv",
+    "symbol": "2002",
+    "period": "2024-06",
+    "source_url": "https://www.twse.com.tw/rwd/zh/afterTrading/STOCK_DAY?date=20240601&stockNo=2002&response=csv",
+    "format": "csv"
+  },
+  {
+    "file": "2303-2024-05.csv",
+    "symbol": "2303",
+    "period": "2024-05",
+    "source_url": "https://www.twse.com.tw/rwd/zh/afterTrading/STOCK_DAY?date=20240501&stockNo=2303&response=csv",
+    "format": "csv"
+  },
+  {
+    "file": "2303-2024-06.csv",
+    "symbol": "2303",
+    "period": "2024-06",
+    "source_url": "https://www.twse.com.tw/rwd/zh/afterTrading/STOCK_DAY?date=20240601&stockNo=2303&response=csv",
+    "format": "csv"
+  }
+]

@@ -464,3 +464,28 @@ reporting gates, not statistical confidence thresholds, profitability
 requirements, deployment approval or permission to trade. Choose and record
 thresholds before looking at results. The existing low-level walk-forward
 command remains available for exploratory research and is unchanged.
+
+### Import TWSE CSV downloads and backfill a batch (phase 12)
+
+Open [TWSE Individual Stock Daily Transactions](https://www.twse.com.tw/zh/trading/historical/stock-day.html)
+and export the requested stock/month as CSV. For the 2024 pilot, copy
+[the four-report manifest](examples/twse-pilot-batch.json) into a folder,
+save the 2002 / 2303 May and June reports next to it using the filenames
+in the manifest, and run:
+
+```sh
+python -m scripts.prepare_twse_replay_inputs import-batch ./downloads/twse-pilot-batch.json ./data-dir
+python -m scripts.report_cross_symbol_evidence ./data-dir \
+  --symbols 2002 2303 2330 --months 2024-05 2024-06 > evidence-report.json
+```
+
+Import the original CSV rather than opening and resaving it in a
+spreadsheet. The importer supports UTF-8 (including BOM) and CP950.
+It verifies the title, dates, prices and declared TWSE source URL,
+then records the exact original file hash. The batch accepts CSV,
+JSON, HTML and copied tables. It checks every input and existing-output
+conflict before writing, refuses to overwrite differing outputs, and
+can be rerun with the same original bytes. Imports do not fetch the
+declared URL or prove the original file's authenticity. Successful
+import is not a successful replay: the existing evidence report
+still verifies the pinned archives, common dates and test coverage.
