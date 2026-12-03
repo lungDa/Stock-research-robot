@@ -591,3 +591,26 @@ provenance. The workflow does not overwrite prior runs or change the
 active replay data. The stage covers only the repair and does not
 authenticate the source or run a backtest. Review the results and use
 a fresh guarded evidence run with the full archive and reference set.
+
+### Test a staged backfill without changing active data (phase 17)
+
+```sh
+python -m scripts.verify_staged_twse_backfill ./blocked-evidence.json \
+  ./data-dir ./staging/twse-backfill-EXAMPLE \
+  --existing-originals ./retained-originals/batch.json > repaired-evidence.json
+```
+
+Use the same blocked evidence report that produced the staged bundle.
+The active data must still match that report's input fingerprints.
+The existing-originals manifest must cover exactly the stock/months
+not being repaired; omit it only when the bundle covers the full
+original scope. Keep each original beside its manifest.
+
+The command freezes active inputs, reimports staged originals into the
+private copy, compares them with the staged reference files, combines
+the original manifests, and runs strict evidence verification with the
+original window and coverage settings. It neither promotes files nor
+changes the original data or bundle. The output links both evidence
+runs and uses the standard evidence exit codes. Stale inputs, a failed
+raw audit, missing dates, or insufficient sample coverage are never
+silently promoted to a successful research result.

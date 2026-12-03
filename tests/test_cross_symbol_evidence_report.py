@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta
 import hashlib
 import json
+from pathlib import Path
 
 import pytest
 
@@ -264,3 +265,79 @@ def test_matching_raw_hash_cannot_hide_month_row_lost_from_both_files(evidence, 
             "dates": ["2024-04-02"]} in r["preflight"]["blockers"]
     assert [x["symbol"] for x in r["reference_requests"]] == ["2303"]
     assert "out_of_sample" not in r
+
+
+@pytest.fixture
+def staged_repair(evidence, tmp_path):
+    from scripts.stage_twse_backfill import stage_backfill
+    keep = _manifest(evidence, symbols=["2330"])
+    for suffix in (".json", ".provenance.json"):
+        (evidence / f"2303-2024-04{suffix}").unlink()
+    previous = gate.report(evidence, SYMBOLS, MONTHS, **WINDOW)
+    staging = tmp_path / "stage"
+    staging.mkdir()
+    csv = tmp_path / "uploaded-original.csv"
+    csv.write_text("113年04月 2303 聯電 各日成交資訊\n"
+                   "日期,開盤價,最高價,最低價\n"
+                   + "".join(f"113/04/{day:02d},100,103,99\n" for day in range(1, 5)), encoding="cp950")
+    stage = stage_backfill(previous, [csv], staging)
+    assert previous["status"] == "input_blocked"
+    return previous, evidence, Path(stage["bundle"]), keep
+
+
+def test_staged_repair_reruns_same_gates_without_promoting(staged_repair, capsys):
+    from scripts import verify_staged_twse_backfill as tool
+    previous, active, stage, keep = staged_repair
+    command_input = active / "prior-evidence.json"
+    command_input.write_text(json.dumps(previous, ensure_ascii=False), encoding="utf-8")
+    untouched = {f.name: hashlib.sha256(f.read_bytes()).hexdigest() for f in active.iterdir() if f.is_file()}
+    assert tool.main([str(command_input), str(active), str(stage), "--existing-originals", str(keep)]) == 0
+    r = json.loads(capsys.readouterr().out)
+    assert r["status"] == "descriptive_report_ready" and not r["tradable"]
+    assert r["evidence"]["recipe"] == previous["evidence"]["recipe"]
+    assert r["backfill_verification"]["previous_evidence_id"] == previous["evidence"]["id"]
+    assert r["backfill_verification"]["repaired"] == [{"symbol": "2303", "month": "2024-04"}]
+    assert len(r["test_coverage_by_symbol"]) == 2
+    assert r["raw_reference_audit"]["blockers"] == []
+    assert tool.verify_backfill(previous, active, stage, existing_originals=keep) == r
+    assert untouched == {f.name: hashlib.sha256(f.read_bytes()).hexdigest() for f in active.iterdir() if f.is_file()}
+
+
+@pytest.mark.parametrize("reason,pattern", [
+    ("stale_active", "active inputs changed"),
+    ("changed_staged_copy", "staged reference disagrees"),
+    ("missing_staged_raw", "expected a regular file"),
+    ("incomplete_existing_manifest", "existing manifest"),
+    ("wrong_scope", "staged manifest"),
+])
+def test_staged_repair_rejects_inconsistent_inputs(staged_repair, reason, pattern):
+    from scripts import verify_staged_twse_backfill as tool
+    previous, active, stage, keep = staged_repair
+    if reason == "stale_active":
+        path = active / "2330.csv"
+        path.write_bytes(path.read_bytes() + b"\n")
+    elif reason == "changed_staged_copy":
+        path = stage / "references" / "2303-2024-04.json"
+        path.write_bytes(path.read_bytes() + b"\n")
+    elif reason == "missing_staged_raw":
+        (stage / "originals" / "2303-2024-04.csv").unlink()
+    elif reason == "incomplete_existing_manifest":
+        keep = None
+    else:
+        manifest = stage / "originals" / "batch.json"
+        data = json.loads(manifest.read_bytes())
+        data[0]["symbol"] = "2330"
+        data[0]["source_url"] = data[0]["source_url"].replace("2303", "2330")
+        manifest.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(ValueError, match=pattern):
+        tool.verify_backfill(previous, active, stage, existing_originals=keep)
+    assert not (active / "2303-2024-04.json").exists()
+
+
+def test_staged_repairs_do_not_bypass_sample_gate(staged_repair):
+    from scripts import verify_staged_twse_backfill as tool
+    previous, active, stage, keep = staged_repair
+    prior = gate.report(active, SYMBOLS, MONTHS, **{**WINDOW, "min_test_trades": 4})
+    r = tool.verify_backfill(prior, active, stage, existing_originals=keep)
+    assert r["status"] == "insufficient_oos_coverage" and "out_of_sample" not in r
+    assert r["evidence"]["recipe"] == prior["evidence"]["recipe"]
