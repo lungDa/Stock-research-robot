@@ -1,0 +1,371 @@
+"""Import and preflight local TWSE replay inputs; never downloads data."""
+import argparse
+import hashlib
+import json
+import re
+from datetime import date
+from decimal import Decimal
+from html.parser import HTMLParser
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+from scripts.check_intraday_slippage import ARCHIVE_SHA256, validated_sessions
+
+FIELDS = ("日期", "開盤價", "最高價", "最低價")
+HOSTS = {"www.twse.com.tw", "twse.com.tw"}
+PATHS = {"/exchangeReport/STOCK_DAY", "/rwd/zh/afterTrading/STOCK_DAY"}
+SOURCE_TYPES = ("json", "html", "table")
+MAX_REPORT_BYTES = 2 * 1024 * 1024
+MONTH = re.compile(r"[0-9]{4}-(?:0[1-9]|1[0-2])\Z")
+TITLE = re.compile(r"(?<![0-9])([0-9]{2,3})年\s*([0-9]{1,2})月\s+([0-9]{4})(?![0-9])")
+NUMBER = re.compile(r"(?:[0-9]{1,12}|[0-9]{1,3}(?:,[0-9]{3}){1,3})(?:\.[0-9]{1,6})?\Z")
+SHA256 = re.compile(r"[0-9a-f]{64}\Z")
+
+
+def _month(value):
+    if not MONTH.fullmatch(value):
+        raise ValueError("expected YYYY-MM")
+    return date.fromisoformat(value + "-01")
+
+
+def _check_symbol(symbol):
+    if symbol not in ARCHIVE_SHA256:
+        raise ValueError("unsupported pinned archive symbol")
+
+
+def _tuple(symbol, month):
+    return month.year - 1911, month.month, symbol
+
+
+def _identity(title, symbol, month):
+    labels = TITLE.findall(title) if isinstance(title, str) else []
+    found = {(int(year), int(m), code) for year, m, code in labels}
+    if found != {_tuple(symbol, month)}:
+        raise ValueError("TWSE report title has the wrong stock code or month")
+
+
+def _source_url(url, symbol, month):
+    parsed = urlsplit(url)
+    if (parsed.scheme != "https" or parsed.netloc not in HOSTS
+            or parsed.path not in PATHS or parsed.fragment):
+        raise ValueError("expected an HTTPS TWSE STOCK_DAY source URL")
+    args = parse_qs(parsed.query, keep_blank_values=True)
+    if args.get("stockNo") != [symbol] or len(args.get("date", ())) != 1:
+        raise ValueError("source URL has the wrong code or no unique date")
+    day = args["date"][0]
+    if not re.fullmatch(r"[0-9]{8}", day):
+        raise ValueError("expected a YYYYMMDD date in source URL")
+    source_month = date.fromisoformat(f"{day[:4]}-{day[4:6]}-{day[6:]}").replace(day=1)
+    if source_month != month:
+        raise ValueError("source URL has the wrong month")
+
+
+def _read_report(path):
+    with path.open("rb") as stream:
+        raw = stream.read(MAX_REPORT_BYTES + 1)
+    if not raw or len(raw) > MAX_REPORT_BYTES:
+        raise ValueError("empty or oversized monthly reference")
+    return raw
+
+
+def _price(value):
+    if not isinstance(value, str) or not NUMBER.fullmatch(value.strip()):
+        raise ValueError("invalid TWSE daily price")
+    price = Decimal(value.strip().replace(",", ""))
+    if price <= 0:
+        raise ValueError("nonpositive TWSE daily price")
+    return price
+
+
+def _rows(fields, records, month):
+    if not isinstance(fields, list) or any(fields.count(key) != 1 for key in FIELDS):
+        raise ValueError("missing or repeated required TWSE columns")
+    if not isinstance(records, list) or not 1 <= len(records) <= 31:
+        raise ValueError("empty or invalid number of daily data rows")
+    slots = [fields.index(key) for key in FIELDS]
+    normalized = {}
+    for row in records:
+        if not isinstance(row, list) or len(row) <= max(slots):
+            raise ValueError("incomplete daily data row")
+        stamp, open_, high, low = (row[index] for index in slots)
+        if not isinstance(stamp, str) or not re.fullmatch(r"[0-9]{2,3}/[0-9]{2}/[0-9]{2}", stamp.strip()):
+            raise ValueError("invalid ROC daily date")
+        roc, m, d = map(int, stamp.strip().split("/"))
+        day = date(roc + 1911, m, d)
+        if day.replace(day=1) != month or day in normalized:
+            raise ValueError("duplicate or out-of-month TWSE day")
+        o, h, l = map(_price, (open_, high, low))
+        if not l <= o <= h:
+            raise ValueError("daily open falls outside reported high/low")
+        normalized[day] = [f"{roc:03d}/{m:02d}/{d:02d}", format(o, "f"), format(h, "f"), format(l, "f")]
+    return [normalized[day] for day in sorted(normalized)]
+
+
+def _json_report(raw, symbol, month):
+    try:
+        source = json.loads(raw)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("expected a TWSE JSON response, not an HTML error page") from exc
+    if (not isinstance(source, dict) or source.get("stat") != "OK"
+            or source.get("date") != month.strftime("%Y%m%d")):
+        raise ValueError("wrong TWSE JSON status or month")
+    _identity(source.get("title"), symbol, month)
+    records = source.get("data")
+    if "total" in source and (not isinstance(records, list) or source["total"] != len(records)):
+        raise ValueError("TWSE total does not match the daily row count")
+    return _rows(source.get("fields"), records, month)
+
+
+class _Tables(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.depth = 0
+        self.ignore = 0
+        self.rows = None
+        self.row = None
+        self.cell = None
+        self.tables = []
+        self.text = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag in {"script", "style"}:
+            self.ignore += 1
+        if self.ignore:
+            return
+        if tag == "table":
+            self.depth += 1
+            if self.depth == 1:
+                self.rows = []
+        if self.depth != 1:
+            return
+        if tag == "tr":
+            self.row = []
+        elif tag in {"td", "th"} and self.row is not None:
+            self.cell = []
+
+    def handle_endtag(self, tag):
+        if tag in {"script", "style"} and self.ignore:
+            self.ignore -= 1
+            return
+        if self.ignore:
+            return
+        if self.depth == 1:
+            if tag in {"td", "th"} and self.cell is not None:
+                self.row.append(" ".join("".join(self.cell).split()))
+                self.cell = None
+            elif tag == "tr" and self.row is not None:
+                self.rows.append(self.row)
+                self.row = None
+            elif tag == "table":
+                self.tables.append(self.rows)
+                self.row = self.cell = self.rows = None
+        if tag == "table" and self.depth:
+            self.depth -= 1
+
+    def handle_data(self, text):
+        if self.ignore:
+            return
+        if text.strip():
+            self.text.append(text.strip())
+        if self.depth == 1 and self.cell is not None:
+            self.cell.append(text)
+
+
+def _table_rows(raw, kind, symbol, month):
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise ValueError("expected UTF-8 TWSE report") from exc
+    if kind == "html":
+        parser = _Tables()
+        parser.feed(text)
+        parser.close()
+        _identity(" ".join(parser.text), symbol, month)
+        tables = parser.tables
+    else:
+        lines = [line.strip() for line in text.splitlines() if line.strip()]
+        if len(lines) < 3:
+            raise ValueError("expected title, column headings and daily rows")
+        _identity(lines[0], symbol, month)
+        separator = "\t" if "\t" in lines[1] else "|"
+        tables = [[[cell.strip() for cell in line.strip("|").split(separator)]
+                   for line in lines[1:] if not re.fullmatch(r"[-:\s|]+", line)]]
+    candidates = [(row, table[i + 1:]) for table in tables for i, row in enumerate(table)
+                  if all(field in row for field in FIELDS)]
+    if len(candidates) != 1:
+        raise ValueError("expected exactly one TWSE daily-price table")
+    return _rows(*candidates[0], month)
+
+
+def _bytes(value):
+    return (json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + "\n").encode()
+
+
+def _hash(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def _archive_hash(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _paths(root, symbol, month):
+    stem = f"{symbol}-{month:%Y-%m}"
+    return root / (stem + ".json"), root / (stem + ".provenance.json")
+
+
+def import_reference(input_path, root, *, symbol, period, source, kind):
+    """Import validated local bytes and record the exact input/output digests."""
+    _check_symbol(symbol)
+    month = _month(period)
+    _source_url(source, symbol, month)
+    if kind not in SOURCE_TYPES:
+        raise ValueError("unsupported reference format")
+    raw = _read_report(input_path)
+    rows = _json_report(raw, symbol, month) if kind == "json" else _table_rows(raw, kind, symbol, month)
+    roc, m, _ = _tuple(symbol, month)
+    converted = _bytes({
+        "stat": "OK", "date": month.strftime("%Y%m%d"), "title": f"{roc}年{m:02d}月 {symbol} 各日成交資訊",
+        "fields": FIELDS, "data": rows, "total": len(rows),
+    })
+    manifest = {
+        "schema_version": 1, "symbol": symbol, "period": period, "source_url": source,
+        "source_format": kind, "raw_sha256": _hash(raw), "reference_sha256": _hash(converted),
+        "rows": len(rows),
+    }
+    ref, sidecar = _paths(root, symbol, month)
+    targets = [(ref, converted), (sidecar, _bytes(manifest))]
+    for path, content in targets:
+        if path.exists() and _read_report(path) != content:
+            raise ValueError(f"refusing to overwrite different file: {path.name}")
+    root.mkdir(parents=True, exist_ok=True)
+    for path, content in targets:
+        if not path.exists():
+            with path.open("xb") as stream:
+                stream.write(content)
+    return manifest
+
+
+def _provenance(path, raw, symbol, month, count):
+    if not path.exists():
+        return "not_recorded"
+    try:
+        m = json.loads(_read_report(path))
+        if (not isinstance(m, dict) or m.get("schema_version") != 1 or m.get("symbol") != symbol
+                or m.get("period") != month.strftime("%Y-%m") or m.get("rows") != count
+                or m.get("reference_sha256") != _hash(raw) or m.get("source_format") not in SOURCE_TYPES
+                or not SHA256.fullmatch(m.get("raw_sha256", ""))):
+            return "invalid"
+        _source_url(m.get("source_url", ""), symbol, month)
+        return "recorded_hash_matches"
+    except (ValueError, OSError, TypeError):
+        return "invalid"
+
+
+def preflight(root, symbols, periods, *, min_common_sessions=25, require_provenance=False):
+    """Inspect every requested stock/month and report blockers together."""
+    if not symbols or len(set(symbols)) != len(symbols):
+        raise ValueError("choose distinct pinned archive symbols")
+    if type(min_common_sessions) is not int or min_common_sessions < 1:
+        raise ValueError("minimum common sessions must be positive")
+    if not periods:
+        raise ValueError("choose consecutive reference months")
+    months = [_month(value) for value in periods]
+    offsets = [day.year * 12 + day.month for day in months]
+    if any(b != a + 1 for a, b in zip(offsets, offsets[1:])):
+        raise ValueError("choose consecutive ascending reference months")
+    blockers = []
+    warnings = []
+    panel = {}
+    valid_days = {}
+    for symbol in sorted(symbols):
+        _check_symbol(symbol)
+        archive = root / f"{symbol}.csv"
+        archive_status = "missing"
+        if archive.exists():
+            try:
+                archive_status = "verified" if _archive_hash(archive) == ARCHIVE_SHA256[symbol] else "checksum_mismatch"
+            except OSError:
+                archive_status = "unreadable"
+        if archive_status != "verified":
+            blockers.append({"symbol": symbol, "file": archive.name, "issue": archive_status})
+        by_month = {}
+        days = set()
+        for month in months:
+            ref, sidecar = _paths(root, symbol, month)
+            check = {"file": ref.name, "status": "missing"}
+            by_month[month.strftime("%Y-%m")] = check
+            if not ref.is_file():
+                blockers.append({"symbol": symbol, "file": ref.name, "issue": "missing_reference"})
+                continue
+            try:
+                raw = _read_report(ref)
+                rows = _json_report(raw, symbol, month)
+            except (OSError, ValueError, TypeError) as exc:
+                check.update(status="invalid", reason=str(exc))
+                blockers.append({"symbol": symbol, "file": ref.name, "issue": "invalid_reference"})
+                continue
+            provenance = _provenance(sidecar, raw, symbol, month, len(rows))
+            check.update(status="valid", daily_rows=len(rows), provenance=provenance)
+            if provenance == "invalid" or (require_provenance and provenance == "not_recorded"):
+                blockers.append({"symbol": symbol, "file": sidecar.name, "issue": "provenance_" + provenance})
+            elif provenance == "not_recorded":
+                warnings.append({"symbol": symbol, "file": sidecar.name, "issue": "provenance_not_recorded"})
+            if archive_status == "verified":
+                try:
+                    accepted, invalid, _ = validated_sessions(archive, ref, month.strftime("%Y-%m"), symbol)
+                    days.update(accepted)
+                    check.update(accepted_sessions=len(accepted), rejected_sessions=invalid)
+                except (OSError, ValueError, TypeError, KeyError, ArithmeticError) as exc:
+                    check.update(status="replay_validation_failed", reason=str(exc))
+                    blockers.append({"symbol": symbol, "file": ref.name, "issue": "replay_validation_failed"})
+        panel[symbol] = {"archive": archive_status, "months": by_month}
+        valid_days[symbol] = days
+    common = set.intersection(*valid_days.values())
+    if len(common) < min_common_sessions:
+        blockers.append({"issue": "insufficient_common_sessions", "have": len(common), "need": min_common_sessions})
+    return {
+        "scope": "twse_replay_input_preflight", "tradable": False,
+        "ready_for_replay": not blockers, "symbols": panel,
+        "common_dates_taipei": [day.isoformat() for day in sorted(common)],
+        "blockers": blockers, "warnings": warnings,
+    }
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+    inp = sub.add_parser("import", help="convert a local monthly report")
+    inp.add_argument("report", type=Path)
+    inp.add_argument("output", type=Path)
+    inp.add_argument("--symbol", required=True, choices=sorted(ARCHIVE_SHA256))
+    inp.add_argument("--month", required=True)
+    inp.add_argument("--source-url", required=True)
+    inp.add_argument("--format", required=True, choices=SOURCE_TYPES)
+    audit = sub.add_parser("preflight", help="check the complete stock/month matrix")
+    audit.add_argument("inputs", type=Path)
+    audit.add_argument("--symbols", nargs="+", choices=sorted(ARCHIVE_SHA256), required=True)
+    audit.add_argument("--months", nargs="+", required=True)
+    audit.add_argument("--min-common-sessions", type=int, default=25)
+    audit.add_argument("--require-provenance", action="store_true")
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "import":
+            result = import_reference(args.report, args.output, symbol=args.symbol, period=args.month,
+                                      source=args.source_url, kind=args.format)
+        else:
+            result = preflight(args.inputs, args.symbols, args.months,
+                               min_common_sessions=args.min_common_sessions,
+                               require_provenance=args.require_provenance)
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        parser.error(str(exc))
+    print(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False))
+    return 2 if args.command == "preflight" and not result["ready_for_replay"] else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
