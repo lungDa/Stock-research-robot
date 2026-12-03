@@ -63,6 +63,17 @@ def _rows_for(days, daily, strategy):
     return [row for day in days for row in daily[day][strategy]]
 
 
+def _validate_windows(train_sessions, test_sessions, min_train_trades):
+    for size in (train_sessions, test_sessions, min_train_trades):
+        if type(size) is not int or size < 1:
+            raise ValueError("window sizes and training trade minimum must be positive integers")
+
+
+def _fold_dates(days, train_sessions, test_sessions):
+    for start in range(train_sessions, len(days) - test_sessions + 1, test_sessions):
+        yield days[start - train_sessions:start], days[start:start + test_sessions]
+
+
 def walk_forward(symbol, sessions, *, train_sessions=DEFAULT_TRAIN_SESSIONS,
                  test_sessions=DEFAULT_TEST_SESSIONS, min_train_trades=DEFAULT_MIN_TRAIN_TRADES):
     """Rank prior sessions only; lock one strategy per disjoint test fold.
@@ -70,9 +81,7 @@ def walk_forward(symbol, sessions, *, train_sessions=DEFAULT_TRAIN_SESSIONS,
     The caller supplies date-keyed ordinary-stock sessions that have already
     passed provenance checks. A session never spans train and test windows.
     """
-    for size in (train_sessions, test_sessions, min_train_trades):
-        if type(size) is not int or size < 1:
-            raise ValueError("window sizes and training trade minimum must be positive integers")
+    _validate_windows(train_sessions, test_sessions, min_train_trades)
     days = sorted(sessions)
     cached = {}
     daily_cohorts = {}
@@ -80,9 +89,7 @@ def walk_forward(symbol, sessions, *, train_sessions=DEFAULT_TRAIN_SESSIONS,
         daily_cohorts[day], cached[day] = _daily_strategies(symbol, day, sessions[day])
     folds = []
     pooled_model, pooled_baseline = [], []
-    for start in range(train_sessions, len(days) - test_sessions + 1, test_sessions):
-        train_days = days[start - train_sessions:start]
-        test_days = days[start:start + test_sessions]
+    for train_days, test_days in _fold_dates(days, train_sessions, test_sessions):
         train = {strategy: _rows_for(train_days, cached, strategy) for strategy in cached[train_days[0]]}
         chosen = _choose(train, min_train_trades)
         fold = {

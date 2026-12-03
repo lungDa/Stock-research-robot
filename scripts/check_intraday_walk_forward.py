@@ -14,7 +14,8 @@ from app.day_trader.walk_forward import (
 from scripts.check_intraday_slippage import ARCHIVE_SHA256, validated_sessions
 
 
-def evaluate(inputs, symbol, months, **window):
+def load_reference_sessions(inputs, symbol, months):
+    """Load consecutive, individually checked TWSE reference months."""
     if not months or any(not re.fullmatch(r"[0-9]{4}-(?:0[1-9]|1[0-2])", m) for m in months):
         raise ValueError("provide reference months in YYYY-MM format")
     firsts = [date.fromisoformat(m + "-01") for m in months]
@@ -31,9 +32,16 @@ def evaluate(inputs, symbol, months, **window):
         sessions.update(accepted)
         rejected.update(invalid)
         reference_count += count
-    result = walk_forward(f"{symbol}.TW", sessions, **window)
-    return {**result, "reference_months": list(months), "reference_sessions": reference_count,
-            "rejected_sessions": rejected}
+    return sessions, {
+        "reference_months": list(months),
+        "reference_sessions": reference_count,
+        "rejected_sessions": rejected,
+    }
+
+
+def evaluate(inputs, symbol, months, **window):
+    sessions, coverage = load_reference_sessions(inputs, symbol, months)
+    return {**walk_forward(f"{symbol}.TW", sessions, **window), **coverage}
 
 
 if __name__ == "__main__":

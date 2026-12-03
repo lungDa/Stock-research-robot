@@ -363,3 +363,35 @@ Release checklist:
 
 Passing this gate validates software integration, not profitability,
 live order readiness, or real-world data availability.
+
+### Cross-symbol out-of-sample validation (phase 09)
+
+```sh
+python -m scripts.check_cross_symbol_walk_forward ./data-dir 2024-05 2024-06 --symbols 2002 2303 2330
+```
+
+The offline runner requires at least two different pinned ordinary-stock
+archives and the existing official daily reference JSON for **each** stock
+and month. Windows use only dates accepted for every requested stock.
+Rejected and valid-but-noncommon dates are listed separately. Missing or
+non-JSON reference files fail the run rather than permitting unverified
+inputs or screening out an entire stock silently.
+
+For each non-overlapping five-session test window, hold out each stock
+entirely and choose among the same 23 exit variants using the previous
+20 common sessions of the **other** stocks only. Training uses the
+standard-tax, 10 bps per-side tick-cost scenario. The ranking averages net
+bps per trade over tick-rounded entry notional within each peer and weights
+peers equally, so a high-priced stock or a stock with more signals does
+not dominate. At least five matched trades are required from every peer;
+otherwise that holdout/fold abstains. Ties prefer the fixed 60-minute
+baseline, then lexical strategy ID. The held-out stock's previous and
+current outcomes never select its strategy.
+
+Report selected and fixed 60-minute outcomes on the same held-out
+signals for 0/5/10 bps per side, with per-stock pooled test results. No
+aggregate across distinct stocks is presented as a portfolio return.
+Report the sample counts, exclusions and abstentions alongside results;
+common-date selection and a small number of trades limit generalization.
+Neither this test nor passing CI establishes profitability. The runner
+does not use an API, activate research flags, or connect to a broker.
