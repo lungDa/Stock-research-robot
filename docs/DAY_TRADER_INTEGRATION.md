@@ -269,3 +269,97 @@ grouped before calculating drawdown from a zero starting cumulative P&L.
 This drawdown does not measure intratrade peaks or portfolio risk; trades
 can overlap and are not constrained by capital. These are in-sample
 research statistics, not evidence of future performance.
+
+### Walk-forward exit validation (phase 06)
+
+Run offline with a pinned ordinary-stock archive and consecutive TWSE
+reference months in the usual `SYMBOL.csv` and `SYMBOL-YYYY-MM.json` files:
+
+```sh
+python -m scripts.check_intraday_walk_forward ./data-dir 2330 2024-04 2024-05 2024-06
+```
+
+The script reuses the archive-checksum, daily OHLC and interval validation.
+These checks do not authenticate each intraday trade or volume print. By
+default, each fold uses the previous 20 accepted sessions to choose one
+of 23 fixed exit variants by net TWD at 10 bps per side, before moving on
+to the next five accepted sessions. The tested strategy is frozen for the
+entire test fold. A tie prefers fixed 60 minutes, then lexical strategy ID;
+fewer than five shared training trades abstains. Windows count accepted
+sessions, not calendar days; rejected sessions are listed and incomplete
+trailing folds are not scored. Test windows do not overlap, and all signal
+and exit data are confined to their trading day.
+
+The report pairs every selected exit with a fixed 60-minute exit on the
+same tick-modeled, standard-tax test cohort at 0/5/10 bps. Fold and pooled
+figures do not mix in training outcomes. Prior test sessions may enter
+training in later folds only after their test window ends. See the report
+for sample counts, actual dates, abstentions, and net difference versus the
+baseline. Do not select new parameters from this report and claim the same
+test windows are still untouched. This is descriptive research, with no
+portfolio constraints, no live orders, and no assurance of profitability.
+
+### Cross-system regression gate (phase 07)
+
+The existing GitHub Actions pytest job now exercises
+`tests/test_v3_shadow_regression.py`: authenticated shadow research through
+the real worker, strict projection of its replay summary, unwritable research
+state, and shared instrument identity across the existing FastAPI, Streamlit,
+and LINE entry points. SQLite, synthetic identities, outbound network
+denials, and stubbed LINE sends keep the regression isolated. Signed LINE
+redelivery must not repeat a reply or alter a different user's watchlist.
+
+The opted-in admin API returns a bounded replay summary (signal, timestamp,
+sample count, and aggregate cost-adjusted metrics) instead of the raw
+snapshot, source URL, or individual fills. It never grants execution. The
+admin Streamlit form accepts an optional five-minute JSON snapshot and
+shows the returned 23-strategy table by slippage assumption. Changing the
+display scenario does not rerun the worker. The standalone walk-forward
+CLI remains offline; no production schedule,
+push notification, or broker integration is activated by this change.
+
+To run only the cross-system regression:
+`python -m pytest -q tests/test_v3_shadow_regression.py`.
+
+### Release-candidate acceptance (phase 08)
+
+From a clean checkout of the candidate commit, install the development
+requirements and run:
+
+```sh
+python -m pytest -q tests/test_v3_release_acceptance.py tests/test_v3_shadow_regression.py tests/test_walk_forward.py
+python -m pytest -q
+```
+
+The release test starts the same ASGI app/lifespan as the deployment in fresh
+Uvicorn processes bound only to loopback. It uses temporary SQLite data and
+synthetic users from an explicit environment with no production credentials.
+The matrix verifies health/readiness/version, default-off and individual
+opt-in flags, denial for unauthorized callers, the real shadow worker,
+bounded performance results, and a restart with the feature off. Watchlist
+data remains intact and paper account, order and execution counts never
+change. The cross-system suite covers Streamlit and signed LINE behavior
+without a real LINE send. The offline suite covers calendar, matched cohort,
+and walk-forward train/test separation.
+
+To test backend startup with production-only dependencies, build a separate
+virtual environment with `requirements.txt` and provide the path to that
+environment's Python via `V3_ACCEPTANCE_API_PYTHON` when running the gate from
+the development environment.
+
+Release checklist:
+
+1. Require the candidate PR CI and the isolated release gate to pass.
+2. Review changes to startup flags and data requirements. The new research
+   UI remains opt-in; merging does not enable the API or UI flags. Do not
+   change production flags as part of the acceptance run.
+3. With separate authorization to merge and deploy, verify the deployed
+   commit and read-only `/health`, `/ready`, and `/version`. Do not use an
+   actual LINE send or broker order as a health check.
+4. If the feature must be withdrawn after release, keep Shadow Mode off
+   via approved feature configuration or revert the affected release; verify
+   both readiness and retained state. The local off-restart test is not a
+   test of a production rollback or a live market connection.
+
+Passing this gate validates software integration, not profitability,
+live order readiness, or real-world data availability.

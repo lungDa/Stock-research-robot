@@ -18,7 +18,14 @@ def safe_report(value, field=None):
     # Allowlisted structural keys; omit arbitrary text, URLs, user IDs and receipts.
     keys=set("mode status execution_allowed executed report snapshot_digest observed_at rows history plans findings code severity symbol scope category action id evidence_version approval_state weights cash_weight risk_grade portfolio_metrics samples annualized_volatility annual_volatility tail_samples max_drawdown var95_daily cvar95_daily confidence factors score coverage complete_items expected_items quality_score counts checks conflicts invalid stale_sources unknown_sources duplicate_retry_keys duplicate_risk receipt_uncertain pending partial possible_missing expired_or_unknown api_accepted_only research_version input_digest component_confidence market financial_audit positions warnings blocked_by_dependency approval_required events event plan operation at date slot accepted_messages retry circuit state delay_seconds source root_cause verification verified delivery_verified".split())
     if isinstance(value,dict):
-        return {k:safe_report(v,k) for k,v in value.items() if k in keys or re.fullmatch(r"[0-9]{4,6}\.TW[O]?",k)}
+        clean = {k:safe_report(v,k) for k,v in value.items() if k in keys or re.fullmatch(r"[0-9]{4,6}\.TW[O]?",k)}
+        if (field == "report" and value.get("mode") == "shadow"
+                and value.get("status") == "research_only" and "intraday_replay" in value):
+            from app.day_trader.report_projection import project_shadow_replay
+            replay = project_shadow_replay(value["intraday_replay"])
+            if replay is not None:
+                clean["intraday_replay"] = replay
+        return clean
     if isinstance(value,list):return [safe_report(v,field) for v in value[:500]]
     if isinstance(value,str):
         if field in _DIGEST_FIELDS and re.fullmatch(r"[a-f0-9]{64}",value):return value

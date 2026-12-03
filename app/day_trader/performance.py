@@ -35,7 +35,8 @@ def _rounded(value):
     return format(value.quantize(METRIC_PRECISION, rounding=ROUND_HALF_UP), "f")
 
 
-def _metrics(rows, bps):
+def metrics_for_rows(rows, bps):
+    """Summarize already matched, modeled round trips at standard stock tax."""
     by_exit = defaultdict(Decimal)
     gains = losses = Decimal(0)
     wins = losing = flat = 0
@@ -82,13 +83,8 @@ def _metrics(rows, bps):
     }
 
 
-def summarize_exit_performance(next_bar, holding, fixed_atr, trailing_atr):
-    """Compare a single common cohort across every exit and slippage assumption.
-
-    Compare only modeled tick-rounded results using the ordinary-tax scenario.
-    Group same-time exits before measuring realized P&L drawdown. Historical
-    trades may overlap, so this is not a capital-constrained portfolio curve.
-    """
+def matched_exit_rows(next_bar, holding, fixed_atr, trailing_atr):
+    """Return the common modeled cohort and its per-strategy round trips."""
     strategy_rows = {"next_bar": next_bar["trades"]}
     strategy_rows.update({f"fixed_{minutes}m": rows for minutes, rows in holding["horizons"].items()})
     strategy_rows.update({f"atr_fixed_{key}": rows for key, rows in fixed_atr["variants"].items()})
@@ -99,19 +95,30 @@ def summarize_exit_performance(next_bar, holding, fixed_atr, trailing_atr):
     shared = set.intersection(*candidate_sets)
     matched = sorted(at for at in shared if all(_is_modeled(rows[at]) for rows in index.values()))
     matched_rows = {strategy: [rows[at] for at in matched] for strategy, rows in index.items()}
+    cohort = {
+        "candidate_signals": len(candidates),
+        "missing_strategy": len(candidates) - len(shared),
+        "unmodeled_costs": len(shared) - len(matched),
+        "matched_signals": len(matched),
+        "signal_ends_utc": [at.isoformat() for at in matched],
+    }
+    return cohort, matched_rows
+
+
+def summarize_exit_performance(next_bar, holding, fixed_atr, trailing_atr):
+    """Compare every exit and slip scenario on the same modeled cohort.
+
+    Group same-time exits before measuring realized P&L drawdown. Historical
+    trades may overlap, so this is not a capital-constrained portfolio curve.
+    """
+    cohort, matched_rows = matched_exit_rows(next_bar, holding, fixed_atr, trailing_atr)
     return {
         "scope": "matched_tick_adjusted_exit_performance",
         "tradable": False,
         "tax_scenario": "standard_stock",
-        "cohort": {
-            "candidate_signals": len(candidates),
-            "missing_strategy": len(candidates) - len(shared),
-            "unmodeled_costs": len(shared) - len(matched),
-            "matched_signals": len(matched),
-            "signal_ends_utc": [at.isoformat() for at in matched],
-        },
+        "cohort": cohort,
         "by_slippage_bps_per_side": {
-            bps: {strategy: _metrics(rows, bps) for strategy, rows in matched_rows.items()}
+            bps: {strategy: metrics_for_rows(rows, bps) for strategy, rows in matched_rows.items()}
             for bps in BPS_KEYS
         },
     }

@@ -26,15 +26,20 @@ def archive_price(raw):
     return cents if abs(value - cents) <= 0.00001 else value
 
 
-def evaluate(archive, official, month="2024-03", symbol="2330", *, daily=False, include_intervals=False):
+def validated_sessions(archive, official, month="2024-03", symbol="2330"):
+    """Read only pinned archives and sessions passing TWSE daily-reference checks."""
     if symbol not in ARCHIVE_SHA256:
         raise ValueError('unsupported archive symbol')
     target = datetime.strptime(month, "%Y-%m").date()
     if hashlib.sha256(archive.read_bytes()).hexdigest() != ARCHIVE_SHA256[symbol]:
         raise ValueError('intraday archive checksum mismatch')
-    source = json.loads(official.read_bytes())
-    if (source['stat'] != 'OK' or symbol not in source['title'].split()
-            or source['date'] != target.strftime('%Y%m%d') or not source['data']):
+    try:
+        source = json.loads(official.read_bytes())
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise ValueError("incorrect TWSE daily reference: expected JSON, not an HTML or error page") from exc
+    if (not isinstance(source, dict) or source.get('stat') != 'OK'
+            or not isinstance(source.get('title'), str) or symbol not in source['title'].split()
+            or source.get('date') != target.strftime('%Y%m%d') or not source.get('data')):
         raise ValueError('incorrect TWSE daily reference')
     days = defaultdict(list)
     with archive.open(newline='') as stream:
@@ -48,10 +53,6 @@ def evaluate(archive, official, month="2024-03", symbol="2330", *, daily=False, 
                     *(archive_price(row[k]) for k in ('Open', 'High', 'Low', 'Close')), float(row['Volume'])))
     accepted = {}
     rejected = {}
-    sessions = pending = trades = bar_count = 0
-    totals = {key: Decimal(0) for key in ('0', '5', '10')}
-    wins = dict.fromkeys(totals, 0)
-    gross = Decimal(0)
     seen = set()
     for record in source['data']:
         fields = dict(zip(source['fields'], record))
@@ -76,12 +77,24 @@ def evaluate(archive, official, month="2024-03", symbol="2330", *, daily=False, 
             rejected[str(start.date())] = 'nonpositive intraday volume'
             continue
         analyze(symbol + '.TW', sample)  # validate every bar, including the last execution interval
+        accepted[start.date()] = sample
+    return accepted, rejected, len(source['data'])
+
+
+def evaluate(archive, official, month="2024-03", symbol="2330", *, daily=False, include_intervals=False):
+    samples, rejected, reference_count = validated_sessions(archive, official, month, symbol)
+    accepted = {}
+    sessions = pending = trades = bar_count = 0
+    totals = {key: Decimal(0) for key in ('0', '5', '10')}
+    wins = dict.fromkeys(totals, 0)
+    gross = Decimal(0)
+    for day, sample in samples.items():
         result = breakout_outcomes(symbol + '.TW', sample)
         if daily and include_intervals:
             result['execution_intervals'] = [(bar.timestamp.isoformat(), bar.open, bar.close)
                                              for bar in sample[21:]]
         if daily:
-            accepted[start.date().isoformat()] = result
+            accepted[day.isoformat()] = result
         sessions += 1
         bar_count += len(sample)
         pending += result['pending_next_bar']
@@ -91,7 +104,7 @@ def evaluate(archive, official, month="2024-03", symbol="2330", *, daily=False, 
             for key, value in {'0': trade['net_twd'], **trade['net_twd_by_slippage_bps_per_side']}.items():
                 totals[key] += Decimal(value)
                 wins[key] += int(Decimal(value) > 0)
-    report = dict(reference_sessions=len(source['data']), sessions=sessions, bars=bar_count,
+    report = dict(reference_sessions=reference_count, sessions=sessions, bars=bar_count,
                 rejected=rejected, trades=trades, pending=pending, gross_twd=str(gross),
                 net_twd={k: str(v) for k, v in totals.items()}, wins=wins)
     if daily:

@@ -1,5 +1,7 @@
 # 股海燈塔：台股個股財務補強（嚴格核對）
 
+Day Trader 的隔離整合驗收與發版檢查：[Phase 08 驗收程序](docs/DAY_TRADER_INTEGRATION.md#release-candidate-acceptance-phase-08)。
+
 台股行情改按最近應有收盤日核對，技術均線採公司行動核對後的最新價格基準還原；免費事件來源、首次續補及缺資料行為見 [行情有效性與還原價格](docs/PRICE_INTEGRITY.md)。
 
 LINE 無回覆與免費後端休眠改善：新增獨立每 10 分鐘的 Render 健康檢查；設定、驗證與排程限制見 [LINE 回覆可用性](docs/LINE_AVAILABILITY.md)。
