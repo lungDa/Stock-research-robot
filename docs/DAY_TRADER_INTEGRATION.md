@@ -245,3 +245,27 @@ ATR reports include the paired tick-adjusted 60-minute result; trailing
 also links the matching fixed ATR result by scenario. These are research
 stress prices, not observed or guaranteed fills. The replay does not model
 daily price limits, market depth, payment settlement, or order execution.
+
+### Matched after-cost performance (exit phase 05)
+
+The ordinary-stock shadow replay adds `exit_performance`: the next-bar
+benchmark, four fixed holding periods, nine fixed ATR pairs and nine
+trailing ATR pairs (23 exits). All modes and all 0/5/10 bps scenarios use
+the same subset of breakout signals with modeled tick-adjusted costs.
+Candidate IDs are the union of trade rows from the 23 exits. A candidate
+missing any exit row, or missing a modeled fill for any exit/slippage
+pair, is excluded from the common cohort and counted separately. Earlier
+trade/exclusion reports remain available; pending signals that produced
+no trade rows are not candidates in this comparison.
+
+Metrics use the ordinary stock sell-tax scenario and report wins, losses,
+breakevens, net TWD, win rate (wins divided by all matched trades,
+including breakevens), mean net P&L per trade, profit factor (sum of
+positive P&L divided by the absolute sum of negative P&L), and maximum
+realized drawdown in TWD. Ratio/mean outputs are decimal strings rounded
+to six places; unavailable statistics are null, with an explicit reason
+for profit factor. Exits are ordered by exit bar end and same-time P&L is
+grouped before calculating drawdown from a zero starting cumulative P&L.
+This drawdown does not measure intratrade peaks or portfolio risk; trades
+can overlap and are not constrained by capital. These are in-sample
+research statistics, not evidence of future performance.

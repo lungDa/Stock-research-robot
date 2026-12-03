@@ -5,6 +5,8 @@ from math import isfinite
 
 from app.agents.audit_policy import origin
 from app.day_trader.atr_exits import compare_atr_exit_modes
+from app.day_trader.holding_periods import compare_holding_periods
+from app.day_trader.performance import summarize_exit_performance
 from app.day_trader.signals import Bar, analyze
 from app.day_trader.tick_costs import round_trip_tick_costs
 from app.services.freshness import TAIPEI
@@ -91,5 +93,9 @@ def replay(symbol, snapshot, now, read, *, asset_type=None):
     if asset_type == 'STOCK':
         signal['backtest'] = breakout_outcomes(symbol, bars)
         signal['atr_exits'], signal['atr_trailing_exits'] = compare_atr_exit_modes(symbol, bars)
+        signal['exit_performance'] = summarize_exit_performance(
+            signal['backtest'], compare_holding_periods(symbol, bars),
+            signal['atr_exits'], signal['atr_trailing_exits'],
+        )
     return {**signal, 'scope': 'historical_5m_replay', 'as_of': end.isoformat(),
             'source_url': snapshot['source_url'], 'samples': len(bars)}
