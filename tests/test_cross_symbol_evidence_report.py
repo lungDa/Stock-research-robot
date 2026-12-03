@@ -15,8 +15,8 @@ WINDOW = {"train_sessions": 1, "test_sessions": 1, "min_train_trades": 1,
 
 @pytest.fixture
 def evidence(tmp_path, monkeypatch):
-    src = tmp_path / "local-source.json"
     for symbol in SYMBOLS:
+        src = tmp_path / f"original-{symbol}.json"
         lines = ["Datetime,Open,High,Low,Close,Volume"]
         rows = []
         for day in range(1, 5):
@@ -118,3 +118,149 @@ def test_cli_distinguishes_input_blocked_sample_shortage_and_descriptive_report(
     (evidence / "2303.csv").unlink()
     assert gate.main(base) == 2
     assert json.loads(capsys.readouterr().out)["status"] == "input_blocked"
+
+
+def _manifest(evidence, symbols=SYMBOLS):
+    batch = evidence / "batch.json"
+    entries = []
+    for symbol in symbols:
+        sidecar = json.loads((evidence / f"{symbol}-2024-04.provenance.json").read_bytes())
+        entries.append(dict(file=f"original-{symbol}.json", symbol=symbol, period="2024-04",
+                            source_url=sidecar["source_url"], format="json"))
+    batch.write_text(json.dumps(entries), encoding="utf-8")
+    return batch
+
+
+def test_strict_raw_manifest_checks_every_file_and_binds_evidence_id(evidence, capsys):
+    manifest = _manifest(evidence)
+    args = [str(evidence), "--symbols", *SYMBOLS, "--months", *MONTHS,
+            "--train-sessions", "1", "--test-sessions", "1", "--min-train-trades", "1",
+            "--min-test-trades", "3", "--raw-manifest", str(manifest)]
+    assert gate.main(args) == 0
+    r = json.loads(capsys.readouterr().out)
+    assert r == gate.report(evidence, list(reversed(SYMBOLS)), MONTHS, raw_manifest=manifest, **WINDOW)
+    assert r["status"] == "descriptive_report_ready"
+    assert r["raw_reference_audit"]["blockers"] == []
+    for symbol in SYMBOLS:
+        key = f"{symbol}-2024-04"
+        digest = hashlib.sha256((evidence / f"original-{symbol}.json").read_bytes()).hexdigest()
+        assert r["raw_reference_audit"]["references"][key] == {"sha256": digest, "status": "verified"}
+        assert r["evidence"]["raw_inputs"]["sha256_by_reference"][key] == digest
+    normal = gate.report(evidence, SYMBOLS, MONTHS, **WINDOW)
+    assert normal["out_of_sample"] == r["out_of_sample"]
+    assert normal["evidence"]["id"] != r["evidence"]["id"]
+    assert str(evidence) not in json.dumps(r)
+
+
+@pytest.mark.parametrize("action,issue", [
+    ("changed_raw_bytes", "raw_hash_mismatch"),
+    ("forged_reference_and_digest", "raw_reference_mismatch"),
+    ("swapped_reports", "raw_report_invalid"),
+    ("missing_file", "raw_file_unavailable"),
+    ("symlink", "raw_file_unavailable"),
+    ("over_limit", "raw_file_unavailable"),
+    ("partial_manifest", "raw_entry_missing"),
+    ("extra_entry", "raw_entry_outside_scope"),
+    ("wrong_source", "raw_provenance_mismatch"),
+    ("duplicate", "raw_manifest_invalid"),
+    ("traversal", "raw_manifest_invalid"),
+    ("missing_manifest", "raw_manifest_invalid"),
+])
+def test_raw_failures_stop_evaluation(evidence, monkeypatch, action, issue):
+    manifest = _manifest(evidence)
+    entries = json.loads(manifest.read_bytes())
+    src = evidence / "original-2303.json"
+    ref = evidence / "2303-2024-04.json"
+    if action == "changed_raw_bytes":
+        src.write_bytes(src.read_bytes() + b"\n")
+    elif action == "forged_reference_and_digest":
+        changed = json.loads(ref.read_bytes())
+        changed["data"][0][2] = "104"
+        ref.write_text(json.dumps(changed), encoding="utf-8")
+        sidecar = evidence / "2303-2024-04.provenance.json"
+        metadata = json.loads(sidecar.read_bytes())
+        metadata["reference_sha256"] = hashlib.sha256(ref.read_bytes()).hexdigest()
+        sidecar.write_text(json.dumps(metadata), encoding="utf-8")
+        assert gate.report(evidence, SYMBOLS, MONTHS, **WINDOW)["preflight"]["ready_for_replay"]
+    elif action == "swapped_reports":
+        src.write_bytes((evidence / "original-2330.json").read_bytes())
+    elif action in {"missing_file", "symlink"}:
+        src.unlink()
+        if action == "symlink":
+            src.symlink_to(evidence / "original-2330.json")
+    elif action == "over_limit":
+        src.write_bytes(b"x" * (prepare.MAX_REPORT_BYTES + 1))
+    elif action == "partial_manifest":
+        _manifest(evidence, symbols=["2330"])
+    elif action == "extra_entry":
+        entries.append({**entries[0], "symbol": "2002",
+                        "source_url": entries[0]["source_url"].replace("2330", "2002")})
+    elif action == "wrong_source":
+        entries[1]["source_url"] += "&response=json"
+    elif action == "duplicate":
+        entries.append(entries[0])
+    elif action == "traversal":
+        entries[0]["file"] = "../original.json"
+    elif action == "missing_manifest":
+        manifest.unlink()
+    if action in {"extra_entry", "wrong_source", "duplicate", "traversal"}:
+        manifest.write_text(json.dumps(entries), encoding="utf-8")
+    def unexpected(*args, **kwargs):
+        pytest.fail("strict report must never evaluate unverified originals")
+    monkeypatch.setattr(gate, "evaluate", unexpected)
+    r = gate.report(evidence, SYMBOLS, MONTHS, raw_manifest=manifest, **WINDOW)
+    assert r["status"] == "input_blocked"
+    assert issue in {row["issue"] for row in r["raw_reference_audit"]["blockers"]}
+    assert "out_of_sample" not in r and "net_twd" not in json.dumps(r)
+
+
+def test_strict_cli_replays_phase12_cp950_batch(evidence, capsys):
+    manifest = _manifest(evidence)
+    entries = json.loads(manifest.read_bytes())
+    for entry in entries:
+        symbol = entry["symbol"]
+        for suffix in (".json", ".provenance.json"):
+            (evidence / f"{symbol}-2024-04{suffix}").unlink()
+        entry.update(file=f"{symbol}-twse.csv", format="csv")
+        daily = ['"日期","開盤價","最高價","最低價"']
+        daily.extend(f'"113/04/{d:02d}","100","103","99"' for d in range(1, 5))
+        (evidence / entry["file"]).write_text(f'"113年04月 {symbol} 各日成交資訊"\n' + "\n".join(daily) + "\n",
+                                             encoding="cp950")
+    manifest.write_text(json.dumps(entries), encoding="utf-8")
+    prepare.import_batch(manifest, evidence)
+    args = [str(evidence), "--symbols", *SYMBOLS, "--months", *MONTHS, "--raw-manifest", str(manifest),
+            "--train-sessions", "1", "--test-sessions", "1", "--min-train-trades", "1"]
+    assert gate.main(args) == 3
+    r = json.loads(capsys.readouterr().out)
+    assert r["raw_reference_audit"]["blockers"] == []
+    assert r["status"] == "insufficient_oos_coverage"
+    assert "out_of_sample" not in r
+    (evidence / entries[0]["file"]).unlink()
+    assert gate.main(args) == 2
+    assert json.loads(capsys.readouterr().out)["status"] == "input_blocked"
+
+
+def test_matching_raw_hash_cannot_hide_month_row_lost_from_both_files(evidence, monkeypatch):
+    src = evidence / "original-2303.json"
+    values = json.loads(src.read_bytes())
+    values["data"].pop(1)
+    src.write_text(json.dumps(values, ensure_ascii=False), encoding="utf-8")
+    ref = evidence / "2303-2024-04.json"
+    ref.unlink()
+    sidecar = evidence / "2303-2024-04.provenance.json"
+    source_url = json.loads(sidecar.read_bytes())["source_url"]
+    sidecar.unlink()
+    prepare.import_reference(src, evidence, symbol="2303", period="2024-04", source=source_url, kind="json")
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("a matching raw file with missing reference dates must not run the evaluator")
+
+    monkeypatch.setattr(gate, "evaluate", unexpected)
+    r = gate.report(evidence, SYMBOLS, MONTHS, raw_manifest=_manifest(evidence), **WINDOW)
+    assert r["status"] == "input_blocked"
+    assert r["raw_reference_audit"]["references"]["2303-2024-04"]["status"] == "verified"
+    assert r["preflight"]["common_dates_taipei"] == ["2024-04-01", "2024-04-03", "2024-04-04"]
+    assert {"symbol": "2303", "file": "2303-2024-04.json", "issue": "intraday_dates_missing_from_reference",
+            "dates": ["2024-04-02"]} in r["preflight"]["blockers"]
+    assert [x["symbol"] for x in r["reference_requests"]] == ["2303"]
+    assert "out_of_sample" not in r

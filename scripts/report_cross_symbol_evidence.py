@@ -11,6 +11,7 @@ from app.day_trader.walk_forward import (
 )
 from scripts.check_cross_symbol_walk_forward import evaluate
 from scripts.prepare_twse_replay_inputs import ARCHIVE_SHA256, _month, preflight
+from scripts.verify_twse_raw_references import verify_raw_references
 
 DEFAULT_MIN_TEST_FOLDS = 3
 DEFAULT_MIN_TEST_TRADES = 20
@@ -110,7 +111,8 @@ def _test_coverage(result):
 
 def report(inputs, symbols, months, *, train_sessions=DEFAULT_TRAIN_SESSIONS,
            test_sessions=DEFAULT_TEST_SESSIONS, min_train_trades=DEFAULT_MIN_TRAIN_TRADES,
-           min_test_folds=DEFAULT_MIN_TEST_FOLDS, min_test_trades=DEFAULT_MIN_TEST_TRADES):
+           min_test_folds=DEFAULT_MIN_TEST_FOLDS, min_test_trades=DEFAULT_MIN_TEST_TRADES,
+           raw_manifest=None):
     limits = {"train_sessions": train_sessions, "test_sessions": test_sessions,
               "min_train_trades": min_train_trades, "min_test_folds": min_test_folds,
               "min_test_trades": min_test_trades}
@@ -121,6 +123,14 @@ def report(inputs, symbols, months, *, train_sessions=DEFAULT_TRAIN_SESSIONS,
         frozen = Path(work)
         hashes, snapshot_errors = _freeze(inputs, frozen, symbols, months)
         evidence = {"schema_version": 1, "recipe": recipe, "sha256_by_file": hashes}
+        raw_audit = None
+        if raw_manifest is not None:
+            raw_audit = verify_raw_references(raw_manifest, frozen, symbols, months)
+            evidence["raw_inputs"] = {
+                "manifest_sha256": raw_audit["manifest_sha256"],
+                "sha256_by_reference": {stem: row["sha256"] for stem, row in raw_audit["references"].items()},
+            }
+            snapshot_errors.extend(raw_audit["blockers"])
         evidence_id = hashlib.sha256(json.dumps(evidence, sort_keys=True,
                                                 separators=(",", ":")).encode()).hexdigest()
         checked = preflight(frozen, symbols, months, min_common_sessions=train_sessions + test_sessions,
@@ -130,6 +140,8 @@ def report(inputs, symbols, months, *, train_sessions=DEFAULT_TRAIN_SESSIONS,
             checked["ready_for_replay"] = False
         result = {"scope": "cross_symbol_evidence_report", "tradable": False,
                   "evidence": {**evidence, "id": evidence_id}, "preflight": checked}
+        if raw_audit is not None:
+            result["raw_reference_audit"] = raw_audit
         if not checked["ready_for_replay"]:
             return {**result, "status": "input_blocked",
                     "reference_requests": _reference_requests(checked, symbols, months)}
@@ -166,11 +178,13 @@ def main(argv=None):
     parser.add_argument("--min-train-trades", type=int, default=DEFAULT_MIN_TRAIN_TRADES)
     parser.add_argument("--min-test-folds", type=int, default=DEFAULT_MIN_TEST_FOLDS)
     parser.add_argument("--min-test-trades", type=int, default=DEFAULT_MIN_TEST_TRADES)
+    parser.add_argument("--raw-manifest", type=Path, help="require and verify originals for every stock/month")
     args = parser.parse_args(argv)
     try:
         result = report(args.inputs, args.symbols, args.months, train_sessions=args.train_sessions,
                         test_sessions=args.test_sessions, min_train_trades=args.min_train_trades,
-                        min_test_folds=args.min_test_folds, min_test_trades=args.min_test_trades)
+                        min_test_folds=args.min_test_folds, min_test_trades=args.min_test_trades,
+                        raw_manifest=args.raw_manifest)
     except ValueError as exc:
         parser.error(str(exc))
     print(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False))

@@ -209,3 +209,49 @@ def test_batch_refuses_to_write_first_report_when_second_fails(tmp_path, issue, 
         tool.import_batch(manifest, root)
     assert not (root / "2330-2024-04.json").exists()
     assert not (root / "2330-2024-04.provenance.json").exists()
+
+
+def test_preflight_blocks_partial_reference_even_with_enough_overlap(tmp_path, monkeypatch):
+    _archive(tmp_path, monkeypatch, "2330", ("01", "02", "03"))
+    _archive(tmp_path, monkeypatch, "2303", ("01", "02", "03"))
+    for symbol, listed in (("2330", ("01", "03")), ("2303", ("01", "02", "03"))):
+        src = _json_input(tmp_path / f"original-{symbol}.json", symbol=symbol, days=listed)
+        tool.import_reference(src, tmp_path, symbol=symbol, period="2024-04", source=_source(symbol), kind="json")
+    result = tool.preflight(tmp_path, ["2330", "2303"], ["2024-04"], min_common_sessions=2,
+                            require_provenance=True)
+    assert result["common_dates_taipei"] == ["2024-04-01", "2024-04-03"]
+    assert not result["ready_for_replay"]
+    assert result["blockers"] == [{"symbol": "2330", "file": "2330-2024-04.json",
+                                   "issue": "intraday_dates_missing_from_reference", "dates": ["2024-04-02"]}]
+    check = result["symbols"]["2330"]["months"]["2024-04"]
+    assert check["status"] == "incomplete_reference" and check["intraday_without_reference"] == ["2024-04-02"]
+
+
+def test_preflight_uses_taipei_regular_grid_and_reports_reference_only_dates(tmp_path, monkeypatch):
+    archive = _archive(tmp_path, monkeypatch, "2330", ("01",))
+    with archive.open("a", encoding="utf-8") as stream:
+        # UTC timestamps: 04/02 09:00 is on grid, 04/03 16:00 and 04/04 09:01 are not.
+        stream.write("2024-04-02T01:00:00+00:00,100,101,99,100,100\n"
+                     "2024-04-03T08:00:00+00:00,100,101,99,100,100\n"
+                     "2024-04-04T01:01:00+00:00,100,101,99,100,100\n"
+                     "2024-05-01T01:00:00+00:00,100,101,99,100,100\n")
+    monkeypatch.setitem(tool.ARCHIVE_SHA256, "2330", hashlib.sha256(archive.read_bytes()).hexdigest())
+    src = _json_input(tmp_path / "source.json", days=("01", "05"))
+    tool.import_reference(src, tmp_path, symbol="2330", period="2024-04", source=_source(), kind="json")
+    result = tool.preflight(tmp_path, ["2330"], ["2024-04"], min_common_sessions=1, require_provenance=True)
+    check = result["symbols"]["2330"]["months"]["2024-04"]
+    assert check["intraday_without_reference"] == ["2024-04-02"]
+    assert check["reference_without_intraday"] == ["2024-04-05"]
+    assert check["rejected_sessions"] == {"2024-04-05": "missing or duplicate five-minute interval"}
+    assert result["common_dates_taipei"] == ["2024-04-01"]
+
+
+def test_reference_only_date_remains_diagnostic_if_other_days_suffice(tmp_path, monkeypatch):
+    _archive(tmp_path, monkeypatch, "2330", ("01",))
+    src = _json_input(tmp_path / "source.json", days=("01", "02"))
+    tool.import_reference(src, tmp_path, symbol="2330", period="2024-04", source=_source(), kind="json")
+    result = tool.preflight(tmp_path, ["2330"], ["2024-04"], min_common_sessions=1, require_provenance=True)
+    assert result["ready_for_replay"]
+    check = result["symbols"]["2330"]["months"]["2024-04"]
+    assert check["reference_without_intraday"] == ["2024-04-02"]
+    assert check["intraday_without_reference"] == []

@@ -489,3 +489,47 @@ can be rerun with the same original bytes. Imports do not fetch the
 declared URL or prove the original file's authenticity. Successful
 import is not a successful replay: the existing evidence report
 still verifies the pinned archives, common dates and test coverage.
+
+### Verify original TWSE reports before replay (phase 13)
+
+```sh
+python -m scripts.report_cross_symbol_evidence ./data-dir \
+  --symbols 2002 2303 2330 --months 2024-05 2024-06 \
+  --raw-manifest ./downloads/all-originals.json > evidence-report.json
+```
+
+Use the phase 12 batch manifest format. For strict verification, list
+exactly one original report per requested stock and month: the three
+stocks and two months above need six entries, including both 2330
+originals in addition to the four in the phase 12 backfill example.
+Keep the original files next to the manifest. The tool reads but does
+not change or download them. CSV, JSON, HTML and copied tables are
+supported; declare the format and original source URL recorded at import.
+
+The report hashes each bounded original and reproduces the normalized
+reference from the same bytes. It compares the hash, normalized file and
+provenance against the frozen snapshot used for replay. Missing, changed
+or mismatched originals stop evaluation with `input_blocked` (2) and
+appear in `raw_reference_audit`. The strict evidence ID also binds the
+manifest and per-report hashes. This proves local consistency, not that
+the exchange published a given file. Existing commands without
+`--raw-manifest` still check the normalized snapshots and recorded
+provenance only, and retain the previous evidence ID format.
+
+### Detect partial monthly reports (phase 14)
+
+A matching original and monthly reference can both omit rows, so
+provenance alone is not a completeness check. Preflight reconciles
+the month with each stock's own pinned intraday archive, using Taipei
+dates and timestamps on the existing regular five-minute replay grid.
+If the archive has an on-grid bar for a date not in the monthly
+reference, `intraday_dates_missing_from_reference` lists the dates and
+blocks evaluation even when the remaining dates meet the overlap gate.
+The evidence report lists the affected stock/month for re-download.
+This applies with or without `--raw-manifest`.
+
+The reverse case is recorded as `reference_without_intraday` and
+remains an excluded session, subject to the existing overlap and
+sample gates. Dates absent from both inputs cannot be detected by this
+comparison. It is not an official trading-calendar or full-feed audit,
+does not infer missing prices, and adds no data download.
