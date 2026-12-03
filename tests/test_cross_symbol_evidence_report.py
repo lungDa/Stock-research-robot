@@ -238,3 +238,29 @@ def test_strict_cli_replays_phase12_cp950_batch(evidence, capsys):
     (evidence / entries[0]["file"]).unlink()
     assert gate.main(args) == 2
     assert json.loads(capsys.readouterr().out)["status"] == "input_blocked"
+
+
+def test_matching_raw_hash_cannot_hide_month_row_lost_from_both_files(evidence, monkeypatch):
+    src = evidence / "original-2303.json"
+    values = json.loads(src.read_bytes())
+    values["data"].pop(1)
+    src.write_text(json.dumps(values, ensure_ascii=False), encoding="utf-8")
+    ref = evidence / "2303-2024-04.json"
+    ref.unlink()
+    sidecar = evidence / "2303-2024-04.provenance.json"
+    source_url = json.loads(sidecar.read_bytes())["source_url"]
+    sidecar.unlink()
+    prepare.import_reference(src, evidence, symbol="2303", period="2024-04", source=source_url, kind="json")
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("a matching raw file with missing reference dates must not run the evaluator")
+
+    monkeypatch.setattr(gate, "evaluate", unexpected)
+    r = gate.report(evidence, SYMBOLS, MONTHS, raw_manifest=_manifest(evidence), **WINDOW)
+    assert r["status"] == "input_blocked"
+    assert r["raw_reference_audit"]["references"]["2303-2024-04"]["status"] == "verified"
+    assert r["preflight"]["common_dates_taipei"] == ["2024-04-01", "2024-04-03", "2024-04-04"]
+    assert {"symbol": "2303", "file": "2303-2024-04.json", "issue": "intraday_dates_missing_from_reference",
+            "dates": ["2024-04-02"]} in r["preflight"]["blockers"]
+    assert [x["symbol"] for x in r["reference_requests"]] == ["2303"]
+    assert "out_of_sample" not in r

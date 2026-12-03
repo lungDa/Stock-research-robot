@@ -11,7 +11,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from scripts.check_intraday_slippage import ARCHIVE_SHA256, validated_sessions
+from scripts.check_intraday_slippage import ARCHIVE_SHA256, inspect_sessions
 
 FIELDS = ("日期", "開盤價", "最高價", "最低價")
 HOSTS = {"www.twse.com.tw", "twse.com.tw"}
@@ -429,9 +429,19 @@ def preflight(root, symbols, periods, *, min_common_sessions=25, require_provena
                 warnings.append({"symbol": symbol, "file": sidecar.name, "issue": "provenance_not_recorded"})
             if archive_status == "verified":
                 try:
-                    accepted, invalid, _ = validated_sessions(archive, ref, month.strftime("%Y-%m"), symbol)
-                    days.update(accepted)
-                    check.update(accepted_sessions=len(accepted), rejected_sessions=invalid)
+                    coverage = inspect_sessions(archive, ref, month.strftime("%Y-%m"), symbol)
+                    days.update(coverage.accepted)
+                    check.update(
+                        accepted_sessions=len(coverage.accepted),
+                        rejected_sessions=coverage.rejected,
+                        intraday_without_reference=coverage.intraday_without_reference,
+                        reference_without_intraday=coverage.reference_without_intraday,
+                    )
+                    if coverage.intraday_without_reference:
+                        check["status"] = "incomplete_reference"
+                        blockers.append({"symbol": symbol, "file": ref.name,
+                                         "issue": "intraday_dates_missing_from_reference",
+                                         "dates": coverage.intraday_without_reference})
                 except (OSError, ValueError, TypeError, KeyError, ArithmeticError) as exc:
                     check.update(status="replay_validation_failed", reason=str(exc))
                     blockers.append({"symbol": symbol, "file": ref.name, "issue": "replay_validation_failed"})

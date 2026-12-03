@@ -4,7 +4,8 @@ import csv
 import hashlib
 import json
 from collections import defaultdict
-from datetime import datetime, time, timedelta
+from dataclasses import dataclass
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from pathlib import Path
 
@@ -19,6 +20,22 @@ ARCHIVE_SHA256 = {
 }
 
 
+SESSION_OPEN = time(9)
+BAR_LENGTH = timedelta(minutes=5)
+REGULAR_BAR_STARTS = frozenset(
+    (datetime.combine(date.min, SESSION_OPEN) + i * BAR_LENGTH).time() for i in range(53)
+)
+
+
+@dataclass
+class SessionInspection:
+    accepted: dict[date, list[Bar]]
+    rejected: dict[str, str]
+    reference_count: int
+    intraday_without_reference: list[str]
+    reference_without_intraday: list[str]
+
+
 def archive_price(raw):
     value = float(raw)
     cents = round(value, 2)
@@ -26,8 +43,8 @@ def archive_price(raw):
     return cents if abs(value - cents) <= 0.00001 else value
 
 
-def validated_sessions(archive, official, month="2024-03", symbol="2330"):
-    """Read only pinned archives and sessions passing TWSE daily-reference checks."""
+def inspect_sessions(archive, official, month="2024-03", symbol="2330"):
+    """Validate pinned archive sessions and reconcile stock-local date coverage."""
     if symbol not in ARCHIVE_SHA256:
         raise ValueError('unsupported archive symbol')
     target = datetime.strptime(month, "%Y-%m").date()
@@ -42,6 +59,7 @@ def validated_sessions(archive, official, month="2024-03", symbol="2330"):
             or source.get('date') != target.strftime('%Y%m%d') or not source.get('data')):
         raise ValueError('incorrect TWSE daily reference')
     days = defaultdict(list)
+    observed = set()
     with archive.open(newline='') as stream:
         for row in csv.DictReader(stream):
             stamp = datetime.fromisoformat(row['Datetime'])
@@ -49,7 +67,9 @@ def validated_sessions(archive, official, month="2024-03", symbol="2330"):
                 raise ValueError('timezone missing')
             start = stamp.astimezone(TAIPEI)
             if (start.year, start.month) == (target.year, target.month):
-                days[start.date()].append(Bar(start + timedelta(minutes=5),
+                if start.time() in REGULAR_BAR_STARTS:
+                    observed.add(start.date())
+                days[start.date()].append(Bar(start + BAR_LENGTH,
                     *(archive_price(row[k]) for k in ('Open', 'High', 'Low', 'Close')), float(row['Volume'])))
     accepted = {}
     rejected = {}
@@ -57,12 +77,12 @@ def validated_sessions(archive, official, month="2024-03", symbol="2330"):
     for record in source['data']:
         fields = dict(zip(source['fields'], record))
         year, month, day = map(int, fields['日期'].split('/'))
-        start = datetime.combine(datetime(year + 1911, month, day).date(), time(9), TAIPEI)
+        start = datetime.combine(datetime(year + 1911, month, day).date(), SESSION_OPEN, TAIPEI)
         if start.date().replace(day=1) != target or start.date() in seen:
             raise ValueError('duplicate or out-of-month TWSE session')
         seen.add(start.date())
         rows = days.get(start.date(), [])
-        expected = [start + timedelta(minutes=5*i) for i in range(1, 54)]
+        expected = [start + i * BAR_LENGTH for i in range(1, len(REGULAR_BAR_STARTS) + 1)]
         sample = [bar for bar in rows if start < bar.timestamp <= expected[-1]]
         if [bar.timestamp for bar in sample] != expected:
             rejected[str(start.date())] = 'missing or duplicate five-minute interval'
@@ -78,7 +98,17 @@ def validated_sessions(archive, official, month="2024-03", symbol="2330"):
             continue
         analyze(symbol + '.TW', sample)  # validate every bar, including the last execution interval
         accepted[start.date()] = sample
-    return accepted, rejected, len(source['data'])
+    return SessionInspection(
+        accepted, rejected, len(source['data']),
+        sorted(day.isoformat() for day in observed - seen),
+        sorted(day.isoformat() for day in seen - observed),
+    )
+
+
+def validated_sessions(archive, official, month="2024-03", symbol="2330"):
+    """Keep the single-stock replay interface for callers using accepted sessions."""
+    check = inspect_sessions(archive, official, month, symbol)
+    return check.accepted, check.rejected, check.reference_count
 
 
 def evaluate(archive, official, month="2024-03", symbol="2330", *, daily=False, include_intervals=False):
