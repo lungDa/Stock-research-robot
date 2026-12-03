@@ -395,3 +395,39 @@ Report the sample counts, exclusions and abstentions alongside results;
 common-date selection and a small number of trades limit generalization.
 Neither this test nor passing CI establishes profitability. The runner
 does not use an API, activate research flags, or connect to a broker.
+
+### Replay input preparation and coverage check (phase 10)
+
+Save the TWSE monthly daily-price report locally as its original JSON or HTML,
+or copy its title, headers and daily rows to a UTF-8 tab- or pipe-separated
+text file (omit the footnotes). Use the public STOCK_DAY URL for that stock
+and month. No network call is made by the importer. For an example source,
+see the [TWSE May 2024 report for 2330](https://www.twse.com.tw/rwd/zh/afterTrading/STOCK_DAY?date=20240530&response=html&stockNo=2330).
+
+```sh
+python -m scripts.prepare_twse_replay_inputs import ./twse-2330-may.txt ./data-dir \
+  --format table --symbol 2330 --month 2024-05 \
+  --source-url 'https://www.twse.com.tw/rwd/zh/afterTrading/STOCK_DAY?date=20240530&response=html&stockNo=2330'
+python -m scripts.prepare_twse_replay_inputs preflight ./data-dir \
+  --symbols 2002 2303 2330 --months 2024-05 2024-06 --require-provenance
+```
+
+The importer checks the report title, date and requested stock, then rejects
+duplicate days, values outside the month's scope, malformed prices and access
+error pages. It creates the usual SYMBOL-YYYY-MM.json plus a provenance
+sidecar recording the supplied source URL, format, and SHA-256 of both input
+and normalized bytes. It never overwrites different existing files. Preserve
+the original export alongside, especially when the source is a copied table.
+A matching checksum proves file identity, not source authenticity or that a
+manually copied table contains every exchange session.
+
+Preflight lists missing archive/reference files, archive hash mismatches,
+unusable references, provenance issues and common usable dates across the
+requested stocks. Where an archive is valid and its reference is present,
+it runs the existing daily OHLC and interval check; it does not invent any
+missing dates. The gate exits 2 when blocked. Default minimum common sessions
+is 25 (the default 20-session training window plus one five-session test
+window); it does not require a profitable result or enough training signals.
+Without --require-provenance, legacy valid references remain usable with a
+warning; malformed or mismatched sidecars always block. This preparation
+tool changes no production settings and makes no exchange requests.
