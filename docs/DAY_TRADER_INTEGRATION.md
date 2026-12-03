@@ -320,3 +320,46 @@ push notification, or broker integration is activated by this change.
 
 To run only the cross-system regression:
 `python -m pytest -q tests/test_v3_shadow_regression.py`.
+
+### Release-candidate acceptance (phase 08)
+
+From a clean checkout of the candidate commit, install the development
+requirements and run:
+
+```sh
+python -m pytest -q tests/test_v3_release_acceptance.py tests/test_v3_shadow_regression.py tests/test_walk_forward.py
+python -m pytest -q
+```
+
+The release test starts the same ASGI app/lifespan as the deployment in fresh
+Uvicorn processes bound only to loopback. It uses temporary SQLite data and
+synthetic users from an explicit environment with no production credentials.
+The matrix verifies health/readiness/version, default-off and individual
+opt-in flags, denial for unauthorized callers, the real shadow worker,
+bounded performance results, and a restart with the feature off. Watchlist
+data remains intact and paper account, order and execution counts never
+change. The cross-system suite covers Streamlit and signed LINE behavior
+without a real LINE send. The offline suite covers calendar, matched cohort,
+and walk-forward train/test separation.
+
+To test backend startup with production-only dependencies, build a separate
+virtual environment with `requirements.txt` and provide the path to that
+environment's Python via `V3_ACCEPTANCE_API_PYTHON` when running the gate from
+the development environment.
+
+Release checklist:
+
+1. Require the candidate PR CI and the isolated release gate to pass.
+2. Review changes to startup flags and data requirements. The new research
+   UI remains opt-in; merging does not enable the API or UI flags. Do not
+   change production flags as part of the acceptance run.
+3. With separate authorization to merge and deploy, verify the deployed
+   commit and read-only `/health`, `/ready`, and `/version`. Do not use an
+   actual LINE send or broker order as a health check.
+4. If the feature must be withdrawn after release, keep Shadow Mode off
+   via approved feature configuration or revert the affected release; verify
+   both readiness and retained state. The local off-restart test is not a
+   test of a production rollback or a live market connection.
+
+Passing this gate validates software integration, not profitability,
+live order readiness, or real-world data availability.
