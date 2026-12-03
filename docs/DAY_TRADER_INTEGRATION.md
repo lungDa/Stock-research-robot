@@ -312,7 +312,10 @@ redelivery must not repeat a reply or alter a different user's watchlist.
 The opted-in admin API returns a bounded replay summary (signal, timestamp,
 sample count, and aggregate cost-adjusted metrics) instead of the raw
 snapshot, source URL, or individual fills. It never grants execution. The
-standalone walk-forward CLI remains offline; no production schedule,
+admin Streamlit form accepts an optional five-minute JSON snapshot and
+shows the returned 23-strategy table by slippage assumption. Changing the
+display scenario does not rerun the worker. The standalone walk-forward
+CLI remains offline; no production schedule,
 push notification, or broker integration is activated by this change.
 
 To run only the cross-system regression:

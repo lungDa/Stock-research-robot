@@ -113,6 +113,38 @@ def test_shadow_worker_summary_reaches_authorized_api_without_execution(monkeypa
         baseline = client.post(path, headers=A, json=bare_payload).json()["report"]
         assert "intraday_replay" not in baseline and baseline["factors"] == report["factors"]
         assert baseline["input_digest"] != report["input_digest"]
+
+        monkeypatch.setenv("AGENT_MANAGER_UI_ENABLED", "1")
+        posts = []
+        def adapter(method, route, **kwargs):
+            if method == "POST":
+                posts.append(route)
+            response = client.request(method, route, headers=A, **kwargs)
+            assert response.status_code == 200
+            return response.json()
+        ui = AppTest.from_string(
+            "import streamlit as st\n"
+            "from app.ui.agent_manager import render\n"
+            "render(st.session_state['fixture_api'], True, True)\n",
+            default_timeout=20,
+        )
+        ui.session_state["fixture_api"] = adapter
+        ui.session_state["token"] = "fixture-session"
+        ui.run()
+        ui.button(key="agent_manager_overview").click().run()
+        ui.text_input(key="agent_manager_symbol").set_value(SYMBOL)
+        ui.text_area(key="agent_manager_quote").set_value(json.dumps(payload["quote"]))
+        ui.text_area(key="agent_manager_research_docs").set_value(json.dumps(payload["documents"]))
+        ui.text_area(key="agent_manager_intraday_replay").set_value(json.dumps(payload["intraday_replay"]))
+        ui.checkbox(key="agent_manager_enable_research").check().run()
+        ui.button(key="agent_manager_run").click().run()
+        assert not ui.exception
+        assert any(h.value == "五分鐘回測摘要" for h in ui.subheader)
+        assert len(ui.dataframe[-1].value) == 23
+        assert "出場策略" in ui.dataframe[-1].value.columns
+        ui.selectbox(key="agent_manager_replay_cost").select("5").run()
+        assert not ui.exception and posts == [path]
+
         payload["intraday_replay"]["bars"][0]["completed"] = False
         invalid = client.post(path, headers=A, json=payload).json()["report"]["intraday_replay"]
         assert invalid == {"scope": "historical_5m_replay", "signal": "INSUFFICIENT_DATA", "tradable": False}
