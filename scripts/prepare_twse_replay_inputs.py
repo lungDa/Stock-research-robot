@@ -200,7 +200,7 @@ def _table_rows(raw, kind, symbol, month):
     return _rows(*candidates[0], month)
 
 
-def _csv_report(raw, symbol, month):
+def _csv_records(raw):
     for encoding in ("utf-8-sig", "cp950"):
         try:
             value = raw.decode(encoding)
@@ -216,10 +216,28 @@ def _csv_report(raw, symbol, month):
     records = [row for row in records if any(row)]
     if len(records) < 3 or sum(bool(cell) for cell in records[0]) != 1:
         raise ValueError("expected a TWSE CSV title, header and daily data")
-    _identity(next(cell for cell in records[0] if cell), symbol, month)
+    return next(cell for cell in records[0] if cell), records[1], records[2:]
+
+
+def csv_reference_identity(raw):
+    """Find the stock and YYYY-MM from the CSV's title, never its filename."""
+    title, _, _ = _csv_records(raw)
+    matches = TITLE.findall(title)
+    if len(matches) != 1:
+        raise ValueError("expected one stock and month in the TWSE CSV title")
+    roc, month, symbol = matches[0]
+    _check_symbol(symbol)
+    period = f"{int(roc) + 1911:04d}-{int(month):02d}"
+    _month(period)
+    return symbol, period
+
+
+def _csv_report(raw, symbol, month):
+    title, fields, rows = _csv_records(raw)
+    _identity(title, symbol, month)
     days = []
     footer = False
-    for row in records[2:]:
+    for row in rows:
         first = next(cell for cell in row if cell)
         if sum(bool(cell) for cell in row) == 1:
             if first.startswith(("說明", "備註", "註：", "註:")):
@@ -230,7 +248,7 @@ def _csv_report(raw, symbol, month):
         if footer:
             raise ValueError("unexpected content after TWSE CSV footnotes")
         days.append(row)
-    return _rows(records[1], days, month)
+    return _rows(fields, days, month)
 
 
 def _bytes(value):

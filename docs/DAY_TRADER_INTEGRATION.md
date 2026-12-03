@@ -566,3 +566,28 @@ repairs only. Import into a staging directory if files would conflict;
 the importer will not overwrite them. A successful import still needs
 a fresh guarded evidence run. For strict raw verification, combine the
 repair and existing originals into one manifest covering the full replay.
+
+### Stage original CSVs without renaming them (phase 16)
+
+```sh
+mkdir -p ./staging
+python -m scripts.stage_twse_backfill ./evidence-report.json ./staging \
+  --csv './downloads/download.csv' './downloads/download (1).csv' \
+        './downloads/download (2).csv' './downloads/download (3).csv'
+```
+
+Pass the exact original CSVs as individual paths, in any order. The
+report title identifies the stock and month; the source filename does
+not. Each requested slot must match exactly one valid original, and
+unexpected, missing, duplicate or malformed inputs stop the whole batch
+before any output is created. Input files are unchanged and never read
+from a folder scan. The staged originals use canonical filenames and
+retain the exact input bytes.
+
+Every successful run creates a new isolated folder with `originals/`
+and `references/`. The first contains the copied CSVs and batch
+manifest; the second contains the normalized references and their
+provenance. The workflow does not overwrite prior runs or change the
+active replay data. The stage covers only the repair and does not
+authenticate the source or run a backtest. Review the results and use
+a fresh guarded evidence run with the full archive and reference set.

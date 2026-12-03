@@ -14,7 +14,7 @@ TWSE_QUERY = "https://www.twse.com.tw/zh/trading/historical/stock-day.html"
 TWSE_REPORT = "https://www.twse.com.tw/rwd/zh/afterTrading/STOCK_DAY"
 
 
-def _requested_pairs(evidence):
+def requested_pairs(evidence):
     if not isinstance(evidence, dict) or evidence.get("scope") != "cross_symbol_evidence_report":
         raise ValueError("expected a guarded cross-stock evidence report")
     requests = evidence.get("reference_requests", [])
@@ -36,13 +36,19 @@ def _requested_pairs(evidence):
     return sorted(seen)
 
 
+def csv_batch_entry(symbol, period):
+    name = f"{symbol}-{period}.csv"
+    query = urlencode({"date": period.replace("-", "") + "01", "stockNo": symbol, "response": "csv"})
+    return {"file": name, "symbol": symbol, "period": period,
+            "source_url": f"{TWSE_REPORT}?{query}", "format": "csv"}
+
+
 def plan_backfill(evidence, downloads):
     """Only inspect expected local names; plan without fetching or writing files."""
     slots, batch = [], []
-    for symbol, period in _requested_pairs(evidence):
-        name = f"{symbol}-{period}.csv"
-        query = urlencode({"date": period.replace("-", "") + "01", "stockNo": symbol, "response": "csv"})
-        source = f"{TWSE_REPORT}?{query}"
+    for symbol, period in requested_pairs(evidence):
+        entry = csv_batch_entry(symbol, period)
+        name, source = entry["file"], entry["source_url"]
         original = downloads / name
         slot = {"symbol": symbol, "month": period, "expected_csv": name, "twse_csv_url": source}
         if not original.exists() and not original.is_symlink():
@@ -55,7 +61,7 @@ def plan_backfill(evidence, downloads):
                 slot["status"] = "invalid"
             else:
                 slot.update(status="validated_csv", rows=manifest["rows"], sha256=manifest["raw_sha256"])
-                batch.append({"file": name, "symbol": symbol, "period": period, "source_url": source, "format": "csv"})
+                batch.append(entry)
         slots.append(slot)
     ready = bool(slots) and len(batch) == len(slots)
     status = "ready_for_import" if ready else "input_blocked" if slots else "no_reference_requests"
