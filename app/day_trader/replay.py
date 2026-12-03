@@ -6,6 +6,7 @@ from math import isfinite
 from app.agents.audit_policy import origin
 from app.day_trader.atr_exits import compare_atr_exit_modes
 from app.day_trader.signals import Bar, analyze
+from app.day_trader.tick_costs import round_trip_tick_costs
 from app.services.freshness import TAIPEI
 from app.services.trading_calendar import session
 from app.trading.fee_model import fee_breakdown
@@ -35,7 +36,7 @@ def breakout_outcomes(symbol, bars):
             entry_cash = fee_breakdown(entry, 1000, 'BUY', 'STOCK')['net_cash']
             exit_cash = fee_breakdown(exit_price, 1000, 'SELL', 'STOCK')['net_cash']
             sensitivity[str(bps)] = str(entry_cash + exit_cash)
-        trades.append({
+        trade = {
             'net_twd_by_slippage_bps_per_side': sensitivity,
             'signal_end': bars[index].timestamp.isoformat(),
             'exit_end': following.timestamp.isoformat(),
@@ -44,7 +45,11 @@ def breakout_outcomes(symbol, bars):
             'broker_fees_twd': str(buy['broker_fee'] + sell['broker_fee']),
             'sell_tax_twd': str(sell['transaction_tax']),
             'net_twd': str(sell['net_cash'] + buy['net_cash']),
-        })
+        }
+        costs = round_trip_tick_costs(symbol, following.timestamp, following.open, following.close, 1000)
+        if costs is not None:
+            trade['tick_costs_by_slippage_bps'] = costs
+        trades.append(trade)
     return {'model': 'long_breakout_next_bar_open_to_close', 'shares': 1000,
             'cost_model': 'paper_standard_stock', 'slippage_bps': 0,
             'pending_next_bar': pending, 'skipped_zero_volume': no_volume,
