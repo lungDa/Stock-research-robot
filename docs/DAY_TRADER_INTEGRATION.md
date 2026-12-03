@@ -431,3 +431,36 @@ window); it does not require a profitable result or enough training signals.
 Without --require-provenance, legacy valid references remain usable with a
 warning; malformed or mismatched sidecars always block. This preparation
 tool changes no production settings and makes no exchange requests.
+
+### Guarded cross-stock evidence report (phase 11)
+
+```sh
+python -m scripts.report_cross_symbol_evidence ./data-dir \
+  --symbols 2002 2303 2330 --months 2024-05 2024-06 > evidence-report.json
+```
+
+This optional offline entry point copies only the requested archive,
+reference and provenance files into a private temporary snapshot before
+preflight and evaluation. The output records SHA-256 for those exact
+bytes, all window and coverage parameters, and a deterministic evidence ID.
+Record the running Git commit separately. The ID proves reproducibility
+of these inputs and settings, not source authenticity. Symlinks and files
+over 32 MiB fail input validation. No source file is overwritten and no
+reference URL is fetched.
+
+The JSON status and process exit code distinguish four outcomes:
+
+| Status | Exit | Contents |
+| --- | --- | --- |
+| input_blocked | 2 | Input blockers and official report request links for repair. No walk-forward evaluation or performance. |
+| insufficient_oos_coverage | 3 | Validated inputs and test coverage counts, but no performance or selected-strategy output. |
+| evaluation_blocked | 4 | The replay failed or its common dates/cohort were inconsistent with preflight. No performance. |
+| descriptive_report_ready | 0 | Full per-stock held-out comparisons under the configured evidence thresholds. |
+
+The default reporting thresholds are three evaluated folds and 20 matched
+out-of-sample trades **per held-out stock**. Each of its training peers
+must still meet the existing minimum-trades rule. These are pragmatic
+reporting gates, not statistical confidence thresholds, profitability
+requirements, deployment approval or permission to trade. Choose and record
+thresholds before looking at results. The existing low-level walk-forward
+command remains available for exploratory research and is unchanged.
