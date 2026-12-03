@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 import pytest
 from app.day_trader.signals import Bar, analyze
 
@@ -101,9 +102,16 @@ def test_stock_replay_integrates_atr_without_enabling_execution():
     stock = replay(Q["symbol"], snapshot, NOW, DOC.get, asset_type="STOCK")
     assert stock["tradable"] is stock["atr_exits"]["tradable"] is False
     assert all(len(trades) == 1 for trades in stock["atr_exits"]["variants"].values())
-    assert "backtest" in stock
+    next_bar, = stock["backtest"]["trades"]
+    assert next_bar["tick_costs_by_slippage_bps"]["0"]["status"] == "modeled"
     trailing = stock["atr_trailing_exits"]
     assert trailing["tradable"] is False
     assert all(len(trades) == 1 for trades in trailing["variants"].values())
     etf = replay(Q["symbol"], snapshot, NOW, DOC.get, asset_type="ETF")
-    assert "atr_exits" not in etf and "atr_trailing_exits" not in etf
+    metrics = stock["exit_performance"]
+    assert metrics["tradable"] is False
+    assert metrics["cohort"]["matched_signals"] == 1
+    assert all(len(panel) == 23 for panel in metrics["by_slippage_bps_per_side"].values())
+    summary = metrics["by_slippage_bps_per_side"]["0"]["next_bar"]
+    assert Decimal(summary["net_twd"]) == Decimal(next_bar["tick_costs_by_slippage_bps"]["0"]["net_twd"])
+    assert not {"backtest", "atr_exits", "atr_trailing_exits", "exit_performance"} & etf.keys()

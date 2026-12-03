@@ -3,6 +3,7 @@ from datetime import timedelta
 from decimal import Decimal
 
 from app.day_trader.signals import analyze
+from app.day_trader.tick_costs import SLIPPAGE_BPS, round_trip_tick_costs
 from app.services.freshness import TAIPEI
 from app.trading.fee_model import fee_breakdown
 
@@ -10,7 +11,6 @@ HORIZONS = (5, 15, 30, 60)
 
 
 SHARES = 1000
-SLIPPAGE_BPS = (0, 5, 10)
 WINDOW_BARS = max(HORIZONS) // 5
 
 
@@ -64,9 +64,13 @@ def compare_holding_periods(symbol, bars):
             continue
         for h in HORIZONS:
             end = window[h // 5 - 1]
-            results[str(h)].append({
+            row = {
                 "signal_end": bars[i].timestamp.isoformat(),
                 "exit_end": end.timestamp.isoformat(),
                 "net_twd": _net_by_slippage(window[0].open, end.close),
-            })
+            }
+            costs = round_trip_tick_costs(symbol, end.timestamp, window[0].open, end.close, SHARES)
+            if costs is not None:
+                row["tick_costs_by_slippage_bps"] = costs
+            results[str(h)].append(row)
     return {"tradable": False, "shares": SHARES, **excluded, "horizons": results}

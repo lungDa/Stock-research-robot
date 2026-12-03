@@ -2,6 +2,7 @@
 from decimal import Decimal
 
 from app.day_trader.holding_periods import SHARES, _breakout_windows, _net_by_slippage
+from app.day_trader.tick_costs import round_trip_tick_costs, tick_net_by_slippage
 
 ATR_PERIOD = 14
 STOP_MULTIPLIERS = tuple(map(Decimal, ("1", "1.5", "2")))
@@ -52,9 +53,9 @@ def _exit_fill(window, initial_stop, target, *, trail_distance=None):
             stop = max(stop, high - trail_distance)
 
 
-def _trade_row(signal_bar, window, entry, atr, target, outcome, baseline):
+def _trade_row(symbol, signal_bar, window, entry, atr, target, outcome, baseline, tick_baseline):
     bar, fill, exit_reason, active_stop = outcome
-    return {
+    row = {
         "signal_end": signal_bar.timestamp.isoformat(),
         "entry_bar_end": window[0].timestamp.isoformat(),
         "exit_end": bar.timestamp.isoformat(),
@@ -67,6 +68,11 @@ def _trade_row(signal_bar, window, entry, atr, target, outcome, baseline):
         "net_twd": _net_by_slippage(entry, fill),
         "baseline_60m_net_twd": baseline.copy(),
     }
+    costs = round_trip_tick_costs(symbol, bar.timestamp, entry, fill, SHARES)
+    if costs is not None:
+        row["tick_costs_by_slippage_bps"] = costs
+        row["baseline_60m_tick_net_twd"] = tick_baseline.copy()
+    return row
 
 
 def _compare_modes(symbol, bars, *, include_trailing):
@@ -88,20 +94,25 @@ def _compare_modes(symbol, bars, *, include_trailing):
             excluded["unusable_atr"] += 1
             continue
 
-        baseline = _net_by_slippage(entry, window[-1].close)
+        last = window[-1]
+        baseline = _net_by_slippage(entry, last.close)
+        baseline_costs = round_trip_tick_costs(symbol, last.timestamp, entry, last.close, SHARES)
+        tick_baseline = tick_net_by_slippage(baseline_costs) if baseline_costs is not None else None
         for stop_mult, target_mult in combinations:
             key = f"{stop_mult}/{target_mult}"
             distance = atr * stop_mult
             stop, target = entry - distance, entry + atr * target_mult
-            fixed = _trade_row(bars[i], window, entry, atr, target,
-                               _exit_fill(window, stop, target), baseline)
+            fixed = _trade_row(symbol, bars[i], window, entry, atr, target,
+                               _exit_fill(window, stop, target), baseline, tick_baseline)
             variants[key].append(fixed)
             if trailing is not None:
-                trail = _trade_row(bars[i], window, entry, atr, target,
+                trail = _trade_row(symbol, bars[i], window, entry, atr, target,
                                    _exit_fill(window, stop, target, trail_distance=distance),
-                                   baseline)
+                                   baseline, tick_baseline)
                 trail["initial_stop_price"] = str(stop)
                 trail["fixed_atr_net_twd"] = fixed["net_twd"].copy()
+                if "tick_costs_by_slippage_bps" in fixed:
+                    trail["fixed_atr_tick_net_twd"] = tick_net_by_slippage(fixed["tick_costs_by_slippage_bps"])
                 trailing[key].append(trail)
 
     common = {"tradable": False, "shares": SHARES, "atr_period": ATR_PERIOD, **excluded}

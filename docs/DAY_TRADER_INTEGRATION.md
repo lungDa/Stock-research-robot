@@ -213,3 +213,59 @@ the worse open. An ambiguous dual touch still gives priority to the stop.
 Each trailing result reports its initial and final active stop, and the
 net P&L for the paired fixed ATR exit under the same slippage assumptions.
 This is OHLC research only, without tick rounding or live orders.
+
+### Taiwan price-grid and execution-cost comparison (exit phase 04)
+
+On ordinary listed and OTC stock trades with a canonical `.TW` or `.TWO`
+symbol, the historical next-bar, fixed-horizon, fixed ATR, and trailing ATR
+models add `tick_costs_by_slippage_bps`. Legacy continuous-price fields and
+signal/exit selection are unchanged. For each 0/5/10 bps per-side scenario,
+move the modeled entry up and exit down by the specified stress, then round
+buys up and sells down to the price grid. A price too low for an adverse sell
+tick leaves that scenario unavailable instead of assuming a better fill.
+Fees and tax are calculated on the rounded prices; gross, commission, tax,
+and net TWD are separately visible. The existing paper model assumes a
+0.1425% commission per side, a TWD 20 minimum, and half-up TWD rounding.
+Actual commissions, discounts, and broker statement rounding can differ.
+
+The six historical tiers at NT$10, 50, 100, 500, and 1,000 use steps of
+0.01, 0.05, 0.10, 0.50, 1, and 5 TWD. From 2027-07-05 (Taiwan trade date),
+both exchanges use a 1 TWD step at 1,000 and above. Sources:
+[TWSE Article 62](https://twse-regulation.twse.com.tw/TW/law/DOC01.aspx?FLCODE=FL007304&FLNO=62),
+[TPEx current trading rules](https://www.tpex.org.tw/zh-tw/mainboard/trading/rules/system.html),
+[TPEx amendment notice](https://www.selaw.com.tw/Chinese/AdministrativeOrderResult?guid=90c35f23-c230-415d-87b2-f977eea6bc03).
+
+The default sell-tax scenario remains 0.3%. From 2017-04-28 through
+2027-12-31 a separate 0.15% what-if is shown only as conditional on cash
+day-trade eligibility; the backtest cannot establish actual eligibility.
+Dates before 2017-04-28 are outside this model's coverage.
+[Tax statute, Articles 2 and 2-2](https://law.moj.gov.tw/LawClass/LawAll.aspx?pcode=G0340078).
+
+ATR reports include the paired tick-adjusted 60-minute result; trailing
+also links the matching fixed ATR result by scenario. These are research
+stress prices, not observed or guaranteed fills. The replay does not model
+daily price limits, market depth, payment settlement, or order execution.
+
+### Matched after-cost performance (exit phase 05)
+
+The ordinary-stock shadow replay adds `exit_performance`: the next-bar
+benchmark, four fixed holding periods, nine fixed ATR pairs and nine
+trailing ATR pairs (23 exits). All modes and all 0/5/10 bps scenarios use
+the same subset of breakout signals with modeled tick-adjusted costs.
+Candidate IDs are the union of trade rows from the 23 exits. A candidate
+missing any exit row, or missing a modeled fill for any exit/slippage
+pair, is excluded from the common cohort and counted separately. Earlier
+trade/exclusion reports remain available; pending signals that produced
+no trade rows are not candidates in this comparison.
+
+Metrics use the ordinary stock sell-tax scenario and report wins, losses,
+breakevens, net TWD, win rate (wins divided by all matched trades,
+including breakevens), mean net P&L per trade, profit factor (sum of
+positive P&L divided by the absolute sum of negative P&L), and maximum
+realized drawdown in TWD. Ratio/mean outputs are decimal strings rounded
+to six places; unavailable statistics are null, with an explicit reason
+for profit factor. Exits are ordered by exit bar end and same-time P&L is
+grouped before calculating drawdown from a zero starting cumulative P&L.
+This drawdown does not measure intratrade peaks or portfolio risk; trades
+can overlap and are not constrained by capital. These are in-sample
+research statistics, not evidence of future performance.
