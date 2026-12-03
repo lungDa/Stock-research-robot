@@ -1,0 +1,181 @@
+"""Offline cross-stock report gate: frozen inputs, provenance, and coverage."""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from urllib.parse import urlencode
+
+from app.day_trader.walk_forward import (
+    DEFAULT_MIN_TRAIN_TRADES, DEFAULT_TEST_SESSIONS, DEFAULT_TRAIN_SESSIONS,
+)
+from scripts.check_cross_symbol_walk_forward import evaluate
+from scripts.prepare_twse_replay_inputs import ARCHIVE_SHA256, _month, preflight
+
+DEFAULT_MIN_TEST_FOLDS = 3
+DEFAULT_MIN_TEST_TRADES = 20
+MAX_INPUT_BYTES = 32 * 1024 * 1024
+EXIT_CODES = {
+    "descriptive_report_ready": 0,
+    "input_blocked": 2,
+    "insufficient_oos_coverage": 3,
+    "evaluation_blocked": 4,
+}
+
+
+def _validate_request(symbols, months, limits):
+    if len(symbols) < 2 or len(set(symbols)) != len(symbols) or any(s not in ARCHIVE_SHA256 for s in symbols):
+        raise ValueError("choose at least two distinct pinned archive symbols")
+    if not months:
+        raise ValueError("choose consecutive reference months")
+    dates = [_month(month) for month in months]
+    ordinals = [day.year * 12 + day.month for day in dates]
+    if any(right != left + 1 for left, right in zip(ordinals, ordinals[1:])):
+        raise ValueError("choose consecutive ascending reference months")
+    if any(type(v) is not int or v < 1 for v in limits.values()):
+        raise ValueError("all window sizes and sample gates must be positive integers")
+
+
+def _input_names(symbols, months):
+    for symbol in symbols:
+        yield f"{symbol}.csv"
+        for month in months:
+            yield f"{symbol}-{month}.json"
+            yield f"{symbol}-{month}.provenance.json"
+
+
+def _copy_hash(source, target):
+    if source.is_symlink() or not source.is_file():
+        raise ValueError("expected a regular local input file")
+    digest = hashlib.sha256()
+    total = 0
+    with source.open("rb") as inp, target.open("xb") as out:
+        while chunk := inp.read(1024 * 1024):
+            total += len(chunk)
+            if total > MAX_INPUT_BYTES:
+                raise ValueError("input file exceeds 32 MiB")
+            digest.update(chunk)
+            out.write(chunk)
+    return digest.hexdigest()
+
+
+def _freeze(inputs, target, symbols, months):
+    hashes, problems = {}, []
+    for name in _input_names(symbols, months):
+        source = inputs / name
+        dest = target / name
+        # Let preflight group absent files with their related stock/month.
+        if not source.exists() and not source.is_symlink():
+            continue
+        try:
+            hashes[name] = _copy_hash(source, dest)
+        except (OSError, ValueError):
+            dest.unlink(missing_ok=True)
+            problems.append({"file": name, "issue": "input_snapshot_rejected"})
+    return hashes, problems
+
+
+def _reference_requests(precheck, symbols, months):
+    needed = {row.get("file") for row in precheck["blockers"]}
+    requests = []
+    for symbol in symbols:
+        for month in months:
+            stem = f"{symbol}-{month}"
+            if f"{stem}.json" not in needed and f"{stem}.provenance.json" not in needed:
+                continue
+            query = urlencode({"date": month.replace("-", "") + "01", "response": "html", "stockNo": symbol})
+            requests.append({"symbol": symbol, "month": month, "expected_reference": f"{stem}.json",
+                             "twse_request_url": "https://www.twse.com.tw/rwd/zh/afterTrading/STOCK_DAY?" + query})
+    return requests
+
+
+def _test_coverage(result):
+    summaries = {}
+    for symbol in result["symbols"]:
+        held = [fold["held_out_results"][symbol] for fold in result["folds"]]
+        completed = [fold for fold in held if fold["status"] == "evaluated"]
+        trades = sum(fold["test_matched_trades"] for fold in completed)
+        pooled = result["pooled_out_of_sample_by_symbol"][symbol]
+        for variant in ("selected", "baseline"):
+            if any(row["trades"] != trades for row in pooled[variant].values()):
+                raise ValueError("test cohort mismatch")
+        summaries[symbol] = {
+            "evaluated_folds": len(completed),
+            "abstained_folds": sum(fold["status"] == "insufficient_peer_training_trades" for fold in held),
+            "folds_without_matched_trades": sum(fold["status"] == "no_matched_test_trades" for fold in held),
+            "matched_test_trades": trades,
+        }
+    return summaries
+
+
+def report(inputs, symbols, months, *, train_sessions=DEFAULT_TRAIN_SESSIONS,
+           test_sessions=DEFAULT_TEST_SESSIONS, min_train_trades=DEFAULT_MIN_TRAIN_TRADES,
+           min_test_folds=DEFAULT_MIN_TEST_FOLDS, min_test_trades=DEFAULT_MIN_TEST_TRADES):
+    limits = {"train_sessions": train_sessions, "test_sessions": test_sessions,
+              "min_train_trades": min_train_trades, "min_test_folds": min_test_folds,
+              "min_test_trades": min_test_trades}
+    _validate_request(symbols, months, limits)
+    symbols = sorted(symbols)
+    recipe = {"symbols": symbols, "months": list(months), **limits}
+    with TemporaryDirectory(prefix="cross-symbol-evidence-") as work:
+        frozen = Path(work)
+        hashes, snapshot_errors = _freeze(inputs, frozen, symbols, months)
+        evidence = {"schema_version": 1, "recipe": recipe, "sha256_by_file": hashes}
+        evidence_id = hashlib.sha256(json.dumps(evidence, sort_keys=True,
+                                                separators=(",", ":")).encode()).hexdigest()
+        checked = preflight(frozen, symbols, months, min_common_sessions=train_sessions + test_sessions,
+                            require_provenance=True)
+        if snapshot_errors:
+            checked["blockers"].extend(snapshot_errors)
+            checked["ready_for_replay"] = False
+        result = {"scope": "cross_symbol_evidence_report", "tradable": False,
+                  "evidence": {**evidence, "id": evidence_id}, "preflight": checked}
+        if not checked["ready_for_replay"]:
+            return {**result, "status": "input_blocked",
+                    "reference_requests": _reference_requests(checked, symbols, months)}
+        try:
+            out = evaluate(frozen, symbols, months, train_sessions=train_sessions,
+                           test_sessions=test_sessions, min_train_trades=min_train_trades)
+            if (out["tradable"] is not False or out["symbols"] != [f"{symbol}.TW" for symbol in symbols]
+                    or out["common_dates_taipei"] != checked["common_dates_taipei"]):
+                raise ValueError("preflight and evaluator disagree on research scope or common dates")
+            summaries = _test_coverage(out)
+        except (OSError, ValueError, KeyError, TypeError, ArithmeticError):
+            return {**result, "status": "evaluation_blocked", "reason": "inconsistent_or_unusable_replay_result"}
+
+    shortages = {
+        symbol: [field for field, required in (("evaluated_folds", min_test_folds),
+                                               ("matched_test_trades", min_test_trades))
+                 if counts[field] < required]
+        for symbol, counts in summaries.items()
+    }
+    shortages = {symbol: fields for symbol, fields in shortages.items() if fields}
+    result["test_coverage_by_symbol"] = summaries
+    if shortages:
+        return {**result, "status": "insufficient_oos_coverage", "below_reporting_threshold": shortages}
+    return {**result, "status": "descriptive_report_ready", "out_of_sample": out}
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("inputs", type=Path)
+    parser.add_argument("--symbols", nargs="+", choices=sorted(ARCHIVE_SHA256), required=True)
+    parser.add_argument("--months", nargs="+", required=True)
+    parser.add_argument("--train-sessions", type=int, default=DEFAULT_TRAIN_SESSIONS)
+    parser.add_argument("--test-sessions", type=int, default=DEFAULT_TEST_SESSIONS)
+    parser.add_argument("--min-train-trades", type=int, default=DEFAULT_MIN_TRAIN_TRADES)
+    parser.add_argument("--min-test-folds", type=int, default=DEFAULT_MIN_TEST_FOLDS)
+    parser.add_argument("--min-test-trades", type=int, default=DEFAULT_MIN_TEST_TRADES)
+    args = parser.parse_args(argv)
+    try:
+        result = report(args.inputs, args.symbols, args.months, train_sessions=args.train_sessions,
+                        test_sessions=args.test_sessions, min_train_trades=args.min_train_trades,
+                        min_test_folds=args.min_test_folds, min_test_trades=args.min_test_trades)
+    except ValueError as exc:
+        parser.error(str(exc))
+    print(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False))
+    return EXIT_CODES[result["status"]]
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

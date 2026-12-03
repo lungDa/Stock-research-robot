@@ -135,3 +135,77 @@ def test_cli_returns_nonzero_and_reports_all_blockers_for_incomplete_bundle(tmp_
                            "--months", "2024-04", "2024-05"])
     report = json.loads(capsys.readouterr().out)
     assert exit_code == 2 and len(report["blockers"]) == 7
+
+
+def _csv_input(path, symbol="2330", month="04", encoding="utf-8-sig"):
+    path.write_text(
+        f'"113年{month}月 {symbol} 各日成交資訊",\n'
+        '"日期","成交股數","開盤價","最高價","最低價","收盤價",\n'
+        f'"113/{month}/02","2,345","100","101","99","100",\n'
+        f'"113/{month}/01","2,346","100","101","99","100",\n'
+        '\n"說明：測試用註記",\n"1. 測試說明",\n',
+        encoding=encoding,
+    )
+    return path
+
+
+@pytest.mark.parametrize("encoding", ["utf-8-sig", "cp950"])
+def test_batch_uses_exact_csv_bytes_and_passes_preflight(tmp_path, monkeypatch, capsys, encoding):
+    root = tmp_path / "inputs"
+    root.mkdir()
+    symbols = ["2330", "2303"]
+    entries = []
+    for symbol in symbols:
+        _archive(root, monkeypatch, symbol, ("01", "02"))
+        src = _csv_input(tmp_path / f"{symbol}-raw.csv", symbol=symbol, encoding=encoding)
+        entries.append(dict(file=src.name, symbol=symbol, period="2024-04",
+                            source_url=_source(symbol), format="csv"))
+
+    manifest = tmp_path / "batch.json"
+    manifest.write_text(json.dumps(entries), encoding="utf-8")
+    args = ["import-batch", str(manifest), str(root)]
+    assert tool.main(args) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["imported"] == 2
+    assert report["references"][1]["raw_sha256"] == hashlib.sha256(src.read_bytes()).hexdigest()
+    assert tool.main(args) == 0
+    assert json.loads(capsys.readouterr().out) == report
+    gate = tool.preflight(root, symbols, ["2024-04"], min_common_sessions=2, require_provenance=True)
+    assert gate["ready_for_replay"]
+    assert gate["common_dates_taipei"] == ["2024-04-01", "2024-04-02"]
+
+
+@pytest.mark.parametrize("issue, error", [
+    ("wrong_stock", "title"), ("wrong_month", "title"), ("missing_file", "regular report"),
+    ("symlink", "regular report"), ("unsafe_path", "simple filename"),
+    ("duplicate_entry", "duplicate stock/month"), ("existing_output", "overwrite"),
+    ("rows_after_footer", "after TWSE CSV footnotes"), ("malformed_csv", "malformed TWSE CSV"),
+])
+def test_batch_refuses_to_write_first_report_when_second_fails(tmp_path, issue, error):
+    root = tmp_path / "out"
+    first = _csv_input(tmp_path / "first.csv")
+    other = tmp_path / "other.csv"
+    if issue == "symlink":
+        other.symlink_to(first)
+    elif issue != "missing_file":
+        _csv_input(other, symbol="2002" if issue == "wrong_stock" else "2303",
+                   month="05" if issue == "wrong_month" else "04")
+    if issue in {"rows_after_footer", "malformed_csv"}:
+        with other.open("a", encoding="utf-8") as stream:
+            stream.write('"113/04/03","5","100","101","99","100",\n' if issue == "rows_after_footer" else '"')
+    entries = [
+        dict(file=first.name, symbol="2330", period="2024-04", source_url=_source(), format="csv"),
+        dict(file="../other.csv" if issue == "unsafe_path" else other.name,
+             symbol="2303", period="2024-04", source_url=_source("2303"), format="csv"),
+    ]
+    if issue == "duplicate_entry":
+        entries[1] = {**entries[0], "file": other.name}
+    if issue == "existing_output":
+        root.mkdir()
+        (root / "2303-2024-04.json").write_text("existing", encoding="utf-8")
+    manifest = tmp_path / "batch.json"
+    manifest.write_text(json.dumps(entries), encoding="utf-8")
+    with pytest.raises(ValueError, match=error):
+        tool.import_batch(manifest, root)
+    assert not (root / "2330-2024-04.json").exists()
+    assert not (root / "2330-2024-04.provenance.json").exists()

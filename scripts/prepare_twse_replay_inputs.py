@@ -1,5 +1,7 @@
 """Import and preflight local TWSE replay inputs; never downloads data."""
 import argparse
+import csv
+import io
 import hashlib
 import json
 import re
@@ -14,7 +16,8 @@ from scripts.check_intraday_slippage import ARCHIVE_SHA256, validated_sessions
 FIELDS = ("日期", "開盤價", "最高價", "最低價")
 HOSTS = {"www.twse.com.tw", "twse.com.tw"}
 PATHS = {"/exchangeReport/STOCK_DAY", "/rwd/zh/afterTrading/STOCK_DAY"}
-SOURCE_TYPES = ("json", "html", "table")
+SOURCE_TYPES = ("json", "html", "table", "csv")
+MAX_BATCH_REPORTS = 24
 MAX_REPORT_BYTES = 2 * 1024 * 1024
 MONTH = re.compile(r"[0-9]{4}-(?:0[1-9]|1[0-2])\Z")
 TITLE = re.compile(r"(?<![0-9])([0-9]{2,3})年\s*([0-9]{1,2})月\s+([0-9]{4})(?![0-9])")
@@ -197,6 +200,39 @@ def _table_rows(raw, kind, symbol, month):
     return _rows(*candidates[0], month)
 
 
+def _csv_report(raw, symbol, month):
+    for encoding in ("utf-8-sig", "cp950"):
+        try:
+            value = raw.decode(encoding)
+            break
+        except UnicodeDecodeError:
+            continue
+    else:
+        raise ValueError("expected UTF-8 or CP950 TWSE CSV")
+    try:
+        records = [[cell.strip() for cell in row] for row in csv.reader(io.StringIO(value), strict=True)]
+    except csv.Error as exc:
+        raise ValueError("malformed TWSE CSV") from exc
+    records = [row for row in records if any(row)]
+    if len(records) < 3 or sum(bool(cell) for cell in records[0]) != 1:
+        raise ValueError("expected a TWSE CSV title, header and daily data")
+    _identity(next(cell for cell in records[0] if cell), symbol, month)
+    days = []
+    footer = False
+    for row in records[2:]:
+        first = next(cell for cell in row if cell)
+        if sum(bool(cell) for cell in row) == 1:
+            if first.startswith(("說明", "備註", "註：", "註:")):
+                footer = True
+                continue
+            if footer and re.match(r"[0-9]{1,2}[.、．)]\s*\D", first):
+                continue
+        if footer:
+            raise ValueError("unexpected content after TWSE CSV footnotes")
+        days.append(row)
+    return _rows(records[1], days, month)
+
+
 def _bytes(value):
     return (json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + "\n").encode()
 
@@ -218,15 +254,19 @@ def _paths(root, symbol, month):
     return root / (stem + ".json"), root / (stem + ".provenance.json")
 
 
-def import_reference(input_path, root, *, symbol, period, source, kind):
-    """Import validated local bytes and record the exact input/output digests."""
+def _plan_reference(input_path, root, *, symbol, period, source, kind):
     _check_symbol(symbol)
     month = _month(period)
     _source_url(source, symbol, month)
     if kind not in SOURCE_TYPES:
         raise ValueError("unsupported reference format")
     raw = _read_report(input_path)
-    rows = _json_report(raw, symbol, month) if kind == "json" else _table_rows(raw, kind, symbol, month)
+    if kind == "json":
+        rows = _json_report(raw, symbol, month)
+    elif kind == "csv":
+        rows = _csv_report(raw, symbol, month)
+    else:
+        rows = _table_rows(raw, kind, symbol, month)
     roc, m, _ = _tuple(symbol, month)
     converted = _bytes({
         "stat": "OK", "date": month.strftime("%Y%m%d"), "title": f"{roc}年{m:02d}月 {symbol} 各日成交資訊",
@@ -238,8 +278,13 @@ def import_reference(input_path, root, *, symbol, period, source, kind):
         "rows": len(rows),
     }
     ref, sidecar = _paths(root, symbol, month)
-    targets = [(ref, converted), (sidecar, _bytes(manifest))]
+    return [(ref, converted), (sidecar, _bytes(manifest))], manifest
+
+
+def _write_references(root, targets):
     for path, content in targets:
+        if path.is_symlink():
+            raise ValueError(f"refusing symlink target: {path.name}")
         if path.exists() and _read_report(path) != content:
             raise ValueError(f"refusing to overwrite different file: {path.name}")
     root.mkdir(parents=True, exist_ok=True)
@@ -247,7 +292,48 @@ def import_reference(input_path, root, *, symbol, period, source, kind):
         if not path.exists():
             with path.open("xb") as stream:
                 stream.write(content)
+
+
+def import_reference(input_path, root, *, symbol, period, source, kind):
+    """Import validated local bytes and record the exact input/output digests."""
+    targets, manifest = _plan_reference(input_path, root, symbol=symbol, period=period,
+                                        source=source, kind=kind)
+    _write_references(root, targets)
     return manifest
+
+
+def import_batch(manifest_path, root):
+    """Validate every explicitly named input and output conflict before writing."""
+    entries = json.loads(_read_report(manifest_path))
+    if not isinstance(entries, list) or not 1 <= len(entries) <= MAX_BATCH_REPORTS:
+        raise ValueError(f"expected a JSON list with 1 to {MAX_BATCH_REPORTS} reports")
+    refs = []
+    targets = []
+    seen = set()
+    for number, entry in enumerate(entries, 1):
+        try:
+            if (not isinstance(entry, dict)
+                    or entry.keys() != {"file", "symbol", "period", "source_url", "format"}
+                    or any(not isinstance(value, str) for value in entry.values())):
+                raise ValueError("expected string fields file, symbol, period, source_url and format")
+            name = entry["file"]
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", name):
+                raise ValueError("report file must be a simple filename beside the batch manifest")
+            key = (entry["symbol"], entry["period"])
+            if key in seen:
+                raise ValueError("duplicate stock/month")
+            seen.add(key)
+            path = manifest_path.parent / name
+            if path.is_symlink() or not path.is_file():
+                raise ValueError(f"expected a local regular report file: {name}")
+            outputs, ref = _plan_reference(path, root, symbol=key[0], period=key[1],
+                                           source=entry["source_url"], kind=entry["format"])
+            refs.append(ref)
+            targets.extend(outputs)
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"batch entry {number}: {exc}") from exc
+    _write_references(root, targets)
+    return {"imported": len(refs), "references": refs}
 
 
 def _provenance(path, raw, symbol, month, count):
@@ -346,6 +432,9 @@ def main(argv=None):
     inp.add_argument("--month", required=True)
     inp.add_argument("--source-url", required=True)
     inp.add_argument("--format", required=True, choices=SOURCE_TYPES)
+    batch = sub.add_parser("import-batch", help="validate and import a local report manifest")
+    batch.add_argument("manifest", type=Path)
+    batch.add_argument("output", type=Path)
     audit = sub.add_parser("preflight", help="check the complete stock/month matrix")
     audit.add_argument("inputs", type=Path)
     audit.add_argument("--symbols", nargs="+", choices=sorted(ARCHIVE_SHA256), required=True)
@@ -357,6 +446,8 @@ def main(argv=None):
         if args.command == "import":
             result = import_reference(args.report, args.output, symbol=args.symbol, period=args.month,
                                       source=args.source_url, kind=args.format)
+        elif args.command == "import-batch":
+            result = import_batch(args.manifest, args.output)
         else:
             result = preflight(args.inputs, args.symbols, args.months,
                                min_common_sessions=args.min_common_sessions,
