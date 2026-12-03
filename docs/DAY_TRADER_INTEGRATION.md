@@ -17,3 +17,199 @@ not a drop-in import of the upstream US-market tools.
 - Add Taiwan-specific historical intraday feed, market calendar, backtest and
   fee-aware signal validation before enabling any paper order suggestion.
 - Existing LINE recommendations and fundamental filters remain unchanged.
+
+## V3 Shadow research snapshot
+
+The research agent accepts an optional `intraday_replay` object with a Taiwan
+symbol, source URL and 21–54 consecutive five-minute bars from one regular
+session. Each bar carries the same symbol, timezone-aware interval end,
+completed flag and OHLCV. The caller supplies the session calendar in the
+research documents. The result includes the last bar time and a historical
+replay label. Missing or inconsistent evidence produces INSUFFICIENT_DATA.
+The replay does not affect factor scores, recommendations or order eligibility.
+The source URL is a caller attribution. Live data ingestion and historical
+performance validation remain open.
+
+For ordinary stocks, the historical replay also evaluates each long breakout
+using the following five-minute bar's open and close as hypothetical fills
+for 1,000 shares. A final breakout awaits another completed bar. Zero-volume
+execution bars are skipped. Each outcome reports gross P&L, both commissions,
+sell tax and net TWD under the repository's standard stock paper-fee model.
+This benchmark assumes zero slippage and does not model queue priority, depth,
+day-trade tax discounts or actual fills. It does not open a paper account.
+
+### Historical slippage check
+
+The shadow report retains its zero-slippage result and reports net TWD at 5
+and 10 basis points per side for each identical signal. Buy prices move up and
+sell prices down. Fees and tax are recalculated at the stressed prices. These
+are continuous price stress scenarios, without tick rounding or market depth.
+
+The March 2024 TSMC check uses the [pinned 2330 five-minute archive](https://raw.githubusercontent.com/voidful/tw_stocker/facb2be933a312204f059428e4b7f6ed0a2aa822/data/2330.csv)
+and [TWSE March daily observations](https://www.twse.com.tw/rwd/zh/afterTrading/STOCK_DAY?date=20240301&stockNo=2330&response=json).
+Save both responses locally and run
+`python -m scripts.check_intraday_slippage 2330.csv twse_march.json`.
+The official reference response used here had SHA-256
+`c6e4ad324f3c87dfb4ec76059d09635fa9e38eb06b06cea61e85ecb6b1828de2`.
+The script verifies archive bytes, the opening price, daily price bounds and
+interval continuity. It uses 09:05–13:25 Taipei and excludes the opening bar
+and closing auction. Daily checks do not authenticate individual volume prints.
+
+18 of 21 sessions qualified (936 bars). March 14 and 28 failed the daily
+price check, and March 19 had an incomplete or duplicated interval. Fifteen
+completed simulated round trips produced gross TWD 3,000 and net TWD
+-63,890 / -75,312.50 / -86,727 at 0 / 5 / 10 bps per side, respectively.
+One signal lacked a following bar. This one-symbol sample is descriptive.
+
+### Forward-period validation (2024 Q2)
+
+Use the same archive and command with `--month 2024-04`, `2024-05` or
+`2024-06` and the corresponding TWSE STOCK_DAY response (date YYYYMM01,
+stockNo 2330). March remains the default. Signal rules, fees, holding period
+and session filters were frozen before running the three additional months.
+
+| Month | Accepted / reference sessions | Simulated round trips | Gross TWD | Net at 0 / 5 / 10 bps per side (TWD) |
+|---|---:|---:|---:|---:|
+| April | 14 / 20 | 7 | 2,000 | -30,237 / -35,740 / -41,243 |
+| May | 22 / 22 | 18 | 2,000 | -86,165 / -101,214 / -116,256 |
+| June | 19 / 19 | 15 | 0 | -81,127 / -94,981 / -108,820 |
+
+Six April sessions failed interval continuity. Two signals lacked an execution
+bar. No completed round trip was profitable after standard model costs.
+These results describe one stock and 55 accepted sessions. Independent rolling
+window calculations reproduced each month's trade count and net P&L.
+
+TWSE monthly response SHA-256 (April through June):
+
+- `9bee7d0f14b675c09d7fb576533ecc69d50d078f1717d330abe9d51a29196075`
+- `08d2f22ff583bdecef09bdb49aefd7d9363959790bcb50b9446d2a2eda0b80b3`
+- `9efaf6f6fb9962f5fa8d8aa3248dfb566df86089d9afff39b76084d715e47ace`
+
+### Cross-symbol check (UMC, 2024 Q2)
+
+Use `--symbol 2303` with the [pinned UMC archive](https://raw.githubusercontent.com/voidful/tw_stocker/facb2be933a312204f059428e4b7f6ed0a2aa822/data/2303.csv)
+and TWSE STOCK_DAY responses for stockNo=2303 and dates 20240401, 20240501,
+20240601. The input digest and TWSE title must match the selected stock.
+Binary float quotes within TWD 0.00001 of a cent are snapped to the cent
+before price comparisons. All Q2 TSMC results reproduced after this change.
+
+| Month | Accepted / reference | Round trips | Gross TWD | Net at 0 / 5 / 10 bps per side (TWD) |
+|---|---:|---:|---:|---:|
+| April | 14 / 20 | 7 | -100 | -2,157 / -2,506.30 / -2,857.60 |
+| May | 22 / 22 | 18 | 400 | -5,199 / -6,149.50 / -7,101 |
+| June | 19 / 19 | 8 | 200 | -2,444 / -2,896.30 / -3,347.60 |
+
+UMC passed the same 55 sessions as TSMC. One final-bar signal lacked a
+following bar. All 33 completed scenarios lost money after fees at zero
+slippage. The two stocks represent the same industry and quarter.
+
+TWSE response SHA-256 (April through June):
+
+- `f447982e2f559dcc51aa4a23dc189851f89caa55e76303814d738b73589ab827`
+- `c2f6e52d4df22bfe4245b47a7d63e02e1dde537b01f56a7fd753791dbb5819e8`
+- `8235f24ec3b6e7d4fb797d02f8bbf10b13f44bc8af89369439133ee428114b99`
+
+### Cross-industry check (China Steel, 2024 Q2)
+
+Run the same three reference months with `--symbol 2002 --daily`, the
+[pinned China Steel archive](https://raw.githubusercontent.com/voidful/tw_stocker/facb2be933a312204f059428e4b7f6ed0a2aa822/data/2002.csv),
+and TWSE STOCK_DAY responses for stockNo=2002. The optional accepted_days
+output includes sessions without signals. Intersecting accepted dates across
+2002, 2303 and 2330 gives 55 common sessions, with the same six April gaps.
+
+| Symbol | Round trips | Total entry notional TWD | Gross TWD | Net TWD (0 bps) | Net / entry notional |
+|---|---:|---:|---:|---:|---:|
+| 2002 | 21 | 511,700 | 50 | -2,943 | -0.5751% |
+| 2303 | 33 | 1,759,850 | 500 | -9,800 | -0.5569% |
+| 2330 | 40 | 34,446,000 | 4,000 | -197,529 | -0.5734% |
+
+Entry notional sums all simulated purchases and can count reused capital.
+This ratio is a turnover-normalized result, not a portfolio holding-period
+return. At 5 and 10 bps per side China Steel's net TWD was -3,454.725 and
+-3,965.45. Two final-bar signals lacked a following execution interval.
+TWSE reference SHA-256 (April, May, June):
+
+- `e974987458be872fa74f63f1b40f1d6b91a0051df51c984c1a7feb92727a8a9f`
+- `da740df2fc21fd0241a4a3d5ba0e91b09bb319e678cfc23e47c9352942ea05f2`
+- `ddd1e49d2496a621ce2f668593e1e5987157ad61847b968914eda89d391d673a`
+
+### Next-quarter validation (2024 Q3)
+
+Run `python -m scripts.check_intraday_quarter INPUT_DIR 2024 3` with the
+three pinned SYMBOL.csv archives and nine TWSE SYMBOL-YYYY-MM.json references
+(STOCK_DAY, stockNo=SYMBOL, date=YYYYMM01). Rules, 1,000-share size, fees
+and slippage assumptions are identical to Q2. All 63 reference sessions
+qualified for all three stocks. Four final-bar signals had no execution bar.
+
+| Stock | Round trips | Gross TWD | Net at 0 / 5 / 10 bps per side (TWD) |
+|---|---:|---:|---:|
+| 2002 | 19 | -250 | -2,732 / -3,157.725 / -3,581.45 |
+| 2303 | 16 | -450 | -5,454 / -6,304.825 / -7,159.65 |
+| 2330 | 50 | -12,000 | -291,624 / -339,368 / -387,077 |
+
+Gross totals were negative for every stock in Q3 before fees. None of the 85
+simulated round trips had positive net P&L even at zero slippage. These
+results apply to the selected stocks, dates and single-bar exit.
+
+TWSE input SHA-256 by stock (July, August, September respectively):
+
+- 2002 `602f24799dcf917b725bb506e9f0cf0a70e8a5148c4973fbb92e8d5b3834b144`, `63a744711455dc1ef072d00eeabafd72ac32ca7b31287073c142751af264708f`, `c48bb7f600d3635acc3eda9156f63f89653629e31e107ea7894d784ea4ea99ac`
+- 2303 `21cbdbddd6e8f9f45604ec7b7afd45395aa876938bf294c9f534bcc93281086e`, `ae1494ab91eb2fb49270f3eb4ee12aadb61281da5fbbf3cafbcd44cf9f4b3833`, `c83e810e5b9f001a7938fa84e1e229a79f0b697821dd85b107de87abd54a6578`
+- 2330 `2b72d3d0a42687e08ee2b99ce675f14986507990ec9662ebf2a6ae7428d512c7`, `9346ed87dbc4454bcaf0d416bccfe340c985e437210b80d0052752f88f2284c5`, `864c5ed47d1356a7c4c784a5dd6b4380e7f585e1b5f4ccd887f8812effbeff91`
+
+### Q4 prior-session, same-clock comparison
+
+Run `python -m scripts.check_intraday_quarter INPUT_DIR 2024 4 --matched`
+using the same archives and the nine October–December TWSE monthly responses.
+For each completed breakout trade, compute the mean five-minute open-to-close
+return of non-breakout intervals on *earlier* common dates in the same quarter,
+stock and clock slot. Give each signal and its reference mean equal weight.
+Net returns include standard model fees and sell tax with zero slippage.
+An empty reference pool yields an unmatched signal, excluded from both means.
+This is a descriptive comparison; reference intervals can be reused.
+
+| Stock | Matched trades | Gross signal / reference (bps) | Net signal / reference (bps) | Net TWD |
+|---|---:|---:|---:|---:|
+| 2002 | 18 | -2.24 / -2.48 | -60.72 / -60.97 | -2,444 |
+| 2303 | 28 | 3.91 / -0.57 | -54.57 / -59.08 | -6,909 |
+| 2330 | 11 | 4.68 / -1.21 | -53.84 / -59.71 | -62,679 |
+
+60 of 62 reference days qualified across all stocks. October 30 failed the
+daily OHLC check for all three, and December 31 failed it for 2303.
+All 57 completed signals had prior controls, two final-bar signals lacked an
+execution interval, and one completed trade was profitable after costs.
+
+### ATR stop/target research (exit phase 02)
+
+Ordinary-stock shadow replays now expose `atr_exits` separately from the
+existing next-bar benchmark. Wilder ATR(14) is seeded with the mean of the
+first 14 true ranges in the supplied session; it uses no bars after the
+signal. Each hypothetical long enters at the next five-minute open.
+Barriers use the signal ATR and entry price and remain fixed for that trade.
+The stop multiples (1, 1.5, 2) and target multiples (1.5, 2, 3) form nine
+combinations, each compared to the 60-minute exit on the identical sample.
+
+Stops gapping past the barrier fill at the worse open; targets gapping in
+the favorable direction get no improvement. If both barriers are touched
+within a bar after its open, the stop wins. Untriggered variants exit on
+the twelfth bar's close. Incomplete windows, zero-volume execution windows,
+and signals with an unusable ATR or a nonpositive stop in any variant are
+excluded from all nine combinations. Net P&L includes the existing standard
+fees, tax, and 0/5/10 bps per-side stress scenarios. Thresholds are continuous
+prices, not tick-rounded or adjusted by the stress scenarios. Hypothetical
+trades can overlap; these results are not portfolio returns. No order
+placement, live alert, or factor/ranking change is introduced.
+
+### ATR trailing stop research (exit phase 03)
+
+`atr_trailing_exits` is a sibling of the unchanged fixed `atr_exits` report.
+It uses the same nine stop/target pairs, signals, entry, ATR distance, target,
+time cap, sample exclusions, and trade costs. The initial stop is the fixed
+ATR stop. After an execution bar survives, the trailing stop is raised to
+the bar's high minus the original stop distance if that is higher than the
+current stop. The raised stop applies on the following bar only: a bar's own
+high cannot retroactively stop its low. A gap below the active stop fills at
+the worse open. An ambiguous dual touch still gives priority to the stop.
+Each trailing result reports its initial and final active stop, and the
+net P&L for the paired fixed ATR exit under the same slippage assumptions.
+This is OHLC research only, without tick rounding or live orders.

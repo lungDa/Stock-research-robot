@@ -9,6 +9,7 @@ from app.services.freshness import local_now
 from app.providers.market import normalize
 from app.providers.mopsfin import request,parse_catalog,parse_company,parse_annual,annual_fields
 from app.providers.source_errors import describe
+from app.services.stock_identity import load_catalogs, resolve_stock
 
 
 def failure_detail(exc,stage):
@@ -67,6 +68,9 @@ def run(symbols=None,max_requests=4,seconds=24):
                         symbols=cohort
                         market_batch=saved
         symbols=sorted({normalize(s) for s in symbols if s.strip()})
+        if not market_batch:
+            catalogs=load_catalogs(get_many,now)
+            symbols=sorted({resolve_stock(s,catalogs) for s in symbols})
         symbols=[s for s in symbols if re.fullmatch(r'\d{4}\.(TW|TWO)',s)]
         kinds={}
         for offset in range(0,len(symbols),80):

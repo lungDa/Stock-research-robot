@@ -101,3 +101,30 @@ def test_observed_average_legend_is_not_a_numeric_series(field):
     body['graphData'].append({'label': '公司平均數', 'data': [[2, 99]]})
     with pytest.raises(ValueError, match='Unexpected company or average series'):
         parse_annual(body, '6488.TWO', field, DISPLAY, TODAY)
+
+
+def test_worker_routes_mislabeled_stock_to_verified_market(monkeypatch):
+    import time
+    from app.services.market_coverage import REGISTRY_SOURCES
+    seed_metadata()
+    for market, code in [('TW', '2330'), ('TWO', '6488')]:
+        put('official:catalog:' + market, {
+            'source': REGISTRY_SOURCES[market],
+            'scope': 'OFFICIAL_COMPANY_REGISTRY',
+            'at': time.time(),
+            'data': {code: {'kind': 'STOCK', 'name': code}},
+        })
+    def download(path, **kwargs):
+        field = 'eps' if kwargs['form']['compareItem'] == 'EPS' else 'roe_pct'
+        body = payload(field)
+        body['displayCompanyId'] = ['6488 環球晶 (上櫃半導體業)']
+        return body
+    loader = Mock(side_effect=download)
+    monkeypatch.setattr(job, 'request', loader)
+    result = job.run(['6488', '6488.TW', '6488.TWO'], max_requests=2)
+    assert result['total_tasks'] == 2
+    assert result['failed_feeds'] == 0
+    assert loader.call_count == 2
+    row = get('financial:official:6488.TWO')['rows']['2025']
+    assert row['eps'] == row['roe_pct'] == 4.5
+    assert get('financial:official:6488.TW') is None

@@ -1,7 +1,7 @@
 """One verified TWSE company profile per run; no inferred quarterly EPS."""
 import os,time,re
 from datetime import datetime,timezone
-from app.db import init_db,get,put,leased
+from app.db import init_db,get,get_many,put,leased
 from app.services.data_queue import requested,source_slot
 from app.services.accounts import member_users
 from app.services.watchlist import watches
@@ -9,6 +9,7 @@ from app.services.freshness import local_now
 from app.providers.market import normalize
 from app.providers.twse_eps import fetch
 from app.providers.source_errors import describe
+from app.services.stock_identity import load_catalogs, resolve_stock
 POLICY_VERSION=2
 
 
@@ -23,7 +24,8 @@ def run(symbols=None):
         if symbols is None:
             symbols=list(requested())+[s for u in member_users() for s in watches(u)]
             symbols+=[s.strip() for s in os.getenv('ANNUAL_SYMBOLS','').split(',') if s.strip()]
-        symbols=sorted({normalize(s) for s in symbols if s.strip()})
+        catalogs=load_catalogs(get_many,now)
+        symbols=sorted({resolve_stock(normalize(s),catalogs) for s in symbols if s.strip()})
         symbols=[s for s in symbols if re.fullmatch(r'\d{4}\.TW',s) and get('quote:'+s,{}).get('kind')!='ETF']
         if not symbols:return {'eps_requests':0}
         cursor=get('eps:cursor',{'value':0})['value']%len(symbols)

@@ -8,7 +8,7 @@ from app.services import analysis, multifactor
 from app.services.freshness import TAIPEI
 from app.services.trading_calendar import status
 from app.services.v26_coverage_adapter import CODE
-from app.day_trader.technical import score
+from app.day_trader.replay import replay
 from app.agents.data_auditor import DataAuditor
 from app.agents.research_evidence import annual_evidence, technical_evidence, downside, historical_valuation, timestamp
 from app.agents.audit_policy import origin
@@ -17,7 +17,7 @@ def number(v):
     return type(v) in (int,float) and isfinite(v)
 
 class ResearchAgent:
-    def analyze(self, *, symbol, quote, documents, now, config=None, bars=None, defensive=None, valuation_inputs=None):
+    def analyze(self, *, symbol, quote, documents, now, config=None, bars=None, defensive=None, valuation_inputs=None, intraday_replay=None):
         if not isinstance(symbol,str) or not re.fullmatch(r"\d{4,6}[A-Z]?\.(TW|TWO)",symbol) or not isinstance(now,datetime) or now.utcoffset() is None:
             raise ValueError("invalid research scope")
         now=now.astimezone(TAIPEI)
@@ -32,6 +32,9 @@ class ResearchAgent:
             at=timestamp(meta.get("observed_at"))
             if meta.get("symbol")!=symbol or meta.get("kind")!=kind or origin(meta.get("source_url")) not in ("twse.com.tw","tpex.org.tw") or at is None or not 0<=(now-at).total_seconds()<=8*86400:raise ValueError("classification evidence")
         inputs=[symbol,quote,documents,c,bars,defensive,valuation_inputs]
+        if intraday_replay is not None:
+            intraday_replay = deepcopy(intraday_replay)
+            inputs.append(intraday_replay)
         input_digest=hashlib.sha256(json.dumps(inputs,sort_keys=True,allow_nan=False).encode()).hexdigest()
         version=hashlib.sha256(json.dumps(inputs+[now.isoformat()],sort_keys=True,allow_nan=False).encode()).hexdigest()
         def market(q,today=None):
@@ -60,7 +63,10 @@ class ResearchAgent:
         if audit and (audit["conflicts"] or audit["invalid"] or audit["stale_sources"]):
             confidence=0
         if factors["required_missing"]:confidence=0
-        return {"mode":"shadow","status":"research_only","symbol":symbol,"kind":kind,"schema_version":1,"evidence_version":version,"input_digest":input_digest,"as_of":now.isoformat(),
+        replay_fields = {}
+        if intraday_replay is not None:
+            replay_fields["intraday_replay"] = replay(symbol, intraday_replay, now, documents.get, asset_type=kind)
+        return {**replay_fields,"mode":"shadow","status":"research_only","symbol":symbol,"kind":kind,"schema_version":1,"evidence_version":version,"input_digest":input_digest,"as_of":now.isoformat(),
                 "execution_allowed":False,"verified":False,"confidence":confidence,
                 "confidence_basis":"provisional_rule_coverage_not_return_probability","classification_verified":False,"classification_scope":"caller_metadata_checked" if "classification" in quote else "stock_code_and_quote_only",
                 "financial_audit":audit,"annual_evidence":evidence,

@@ -2,15 +2,22 @@
 No access to personal watches; querying does not subscribe or add a watch.
 """
 import os,time,re
-from app.db import get,put,claim
-from app.providers.market import normalize
+from app.db import get,put,claim,get_many
+from app.services.stock_identity import canonical_symbol
 from app.providers.annual_free import TW_DATASETS,SEC_CONCEPTS
 from app.services.freshness import local_now
 
 
-def feed_status(symbol):
-    feeds=TW_DATASETS if symbol.endswith(('.TW','.TWO')) else SEC_CONCEPTS
-    states=[get('annual:feed:'+symbol+':'+feed,{}) for feed in feeds]
+def read_feeds(symbol):
+    feeds = TW_DATASETS if symbol.endswith(('.TW', '.TWO')) else SEC_CONCEPTS
+    keys = {feed: f'annual:feed:{symbol}:{feed}' for feed in feeds}
+    documents = get_many(keys.values())
+    return {feed: documents.get(key, {}) for feed, key in keys.items()}
+
+
+def feed_status(symbol, snapshot=None):
+    snapshot = read_feeds(symbol) if snapshot is None else snapshot
+    feeds, states = snapshot.keys(), snapshot.values()
     complete=sum(s.get('status')=='ok' and bool(s.get('records')) for s in states)
     return {'available_feeds':complete,'total_feeds':len(states),
             'feeds':[{'dataset':feed,'state':s.get('status','pending'),'reason':s.get('last_error',''),
@@ -21,8 +28,9 @@ def feed_status(symbol):
 
 
 def prepare(symbol):
-    symbol=normalize(symbol);now=time.time()
-    status=feed_status(symbol)
+    symbol=canonical_symbol(symbol);now=time.time()
+    snapshot = read_feeds(symbol)
+    status=feed_status(symbol, snapshot)
     base={'symbol':symbol,'annual_requests':0,'updated_symbols':0,'failed_feeds':0,**status}
     # No queueing until configured; never announce a download that did not start.
     tw=symbol.endswith(('.TW','.TWO'))
@@ -38,9 +46,8 @@ def prepare(symbol):
     last=get('annual:query_result:'+symbol,{})
     if now-last.get('at',0)<300:
         return {**base,'state':'cached','message':'此標的剛已處理，使用共用快取；未重複下載。'}
-    feeds=TW_DATASETS if tw else SEC_CONCEPTS
-    if all(get('annual:feed:'+symbol+':'+feed,{}).get('status')=='ok' and
-           now<get('annual:feed:'+symbol+':'+feed,{}).get('next_attempt',0) for feed in feeds):
+    if all(state.get('status') == 'ok' and now < state.get('next_attempt', 0)
+           for state in snapshot.values()):
         return {**base,'state':'cached','message':'資料集已在共用快取有效期間內，本次未重複下載。'}
     # Shared cap applies to private and public callers alike: 2/minute, 30/day.
     from app.services.data_queue import enqueue
@@ -77,30 +84,30 @@ def request_download(symbol):
     """Return immediately after a bounded durable enqueue, before any HTTP call."""
     from app.db import leased
     from app.services.data_queue import enqueue
-    symbol=normalize(symbol);now=time.time()
+    symbol=canonical_symbol(symbol);now=time.time()
     with leased('annual:enqueue_symbol:'+symbol,15) as owned:
-        if not owned:return {**status(symbol),'state':'queued','message':'此標的正在安排更新。'}
+        if not owned:return {**_status(symbol),'state':'queued','message':'此標的正在安排更新。'}
         old=get('annual:query_result:'+symbol,{})
         if now-old.get('at',0)<300:
-            return {**status(symbol),'state':old.get('state','cached'),
+            return {**_status(symbol),'state':old.get('state','cached'),
                     'message':old.get('message','此標的剛已處理，未重複下載。')}
         tw=symbol.endswith(('.TW','.TWO'))
         eps_supported=bool(re.fullmatch(r'\d{4}\.(TW|TWO)',symbol)) and get('quote:'+symbol,{}).get('kind')!='ETF'
         configured=bool(os.getenv('FINMIND_TOKEN','').strip()) if tw else bool(
             re.search(r'[^\s@]+@[^\s@]+\.[^\s@]+',os.getenv('SEC_USER_AGENT','')))
         if not tw and ('.' in symbol or get('quote:'+symbol,{}).get('kind')=='ETF'):
-            return {**status(symbol),'state':'unsupported','message':'此標的財報來源尚未支援，保留已有行情。'}
+            return {**_status(symbol),'state':'unsupported','message':'此標的財報來源尚未支援，保留已有行情。'}
         if not configured and not eps_supported:
-            return {**status(symbol),'state':'not_configured','message':'伺服器尚未設定適用的資料來源，本次未下載。'}
+            return {**_status(symbol),'state':'not_configured','message':'伺服器尚未設定適用的資料來源，本次未下載。'}
         # Capacity controls immediate work, not durable replenishment requests.
-        if not enqueue(symbol):return {**status(symbol),'state':'limited','message':'待補清單暫滿，請稍後重試。'}
+        if not enqueue(symbol):return {**_status(symbol),'state':'limited','message':'待補清單暫滿，請稍後重試。'}
         minute=str(int(now//60));day=str(local_now().date())
         if not any(claim('annual:query_minute:'+minute+':'+str(i),{'at':now}) for i in range(2)) or not any(
             claim('annual:query_day:'+day+':'+str(i),{'at':now}) for i in range(30)):
-            result={**status(symbol),'at':now,'state':'limited','queued_for_schedule':True,'message':'即時下載額度暫滿；已加入排程續補，先保留已有資料。'}
+            result={**_status(symbol),'at':now,'state':'limited','queued_for_schedule':True,'message':'即時下載額度暫滿；已加入排程續補，先保留已有資料。'}
             put('annual:query_result:'+symbol,result)
             return result
-        result={**status(symbol),'at':now,'state':'queued','message':'已安排背景補資料，可先查看行情；完成後會在此頁提醒。'}
+        result={**_status(symbol),'at':now,'state':'queued','message':'已安排背景補資料，可先查看行情；完成後會在此頁提醒。'}
         put('annual:query_result:'+symbol,result)
         return result
 
@@ -135,7 +142,8 @@ def process_download(symbol):
             summary=(run([symbol],max_requests=remaining,seconds=12,query=True) or {}) if remaining else {}
             result={**summary,'eps_requests':eps.get('eps_requests',0),'official_requests':official.get('official_requests',0),'tw_price_requests':prices.get('tw_price_requests',0),'cash_requests':cash.get('cash_requests',0)}
             failed=summary.get('failed_feeds',0)>0 or eps.get('state')=='failed' or official.get('failed_feeds',0)>0 or prices.get('failed_feeds',0)>0 or cash.get('failed_feeds',0)>0
-            state='partial' if failed or feed_status(symbol)['available_feeds']<feed_status(symbol)['total_feeds'] else 'updated'
+            coverage = feed_status(symbol)
+            state='partial' if failed or coverage['available_feeds'] < coverage['total_feeds'] else 'updated'
             if summary.get('state')=='busy':state='partial'
             result.update(at=started,state=state,message='本批背景處理已結束；'+('仍有缺項，待排程續補，請查看各欄原因。' if state=='partial' else '請核對各欄期間與來源，資料集齊全不代表每個欄位都有值。'))
         except Exception:
@@ -144,7 +152,10 @@ def process_download(symbol):
 
 
 def status(symbol):
-    symbol=normalize(symbol)
+    return _status(canonical_symbol(symbol))
+
+
+def _status(symbol):
     last=get('annual:query_result:'+symbol,{})
     if last.get('state') in ('running','queued') and time.time()-last.get('at',0)>300:
         last={**last,'state':'partial','message':'即時批次未確認完成；待補需求仍保留，由排程續補。'}

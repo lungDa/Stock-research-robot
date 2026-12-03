@@ -1,6 +1,6 @@
 """常用中文問法＋精確別名，不臆測股票、不在Webhook下載行情。"""
 import re,unicodedata
-from app.providers.market import normalize
+from app.services.stock_identity import ALIASES, resolve_input as resolve
 from app.services.watchlist import add,remove,watches,toggle,subscribed
 from app.services.research import cached_quote
 from app.services.accounts import can_use_personal
@@ -10,23 +10,7 @@ from app.db import get
 from app.services.freshness import format_updated_at,quote_note
 from app.channels.assistant_menu import menu,quick_reply,app_url
 HELP='排名通知開啟／排名通知關閉／排名通知狀態；完整功能：查詢股票、追蹤/取消追蹤、我的清單、我的分級、今日重點、存股選股、波段選股、資料狀態、通知設定/開關、盤後摘要開關、只看重要訊號、LINE綁定、個人規則、修改密碼、匯入年度資料。輸入「功能選單」可用按鈕操作。'
-ALIASES={'台積電':'2330.TW','中華電':'2412.TW','中華電信':'2412.TW','鴻海':'2317.TW','台達電':'2308.TW','聯發科':'2454.TW','元大台灣50':'0050.TW','元大台灣五十':'0050.TW','元大高股息':'0056.TW','國泰永續高股息':'00878.TW','富邦台50':'006208.TW'}
 PRIVATE={'排名通知開啟','排名通知關閉','排名通知狀態','追蹤','取消追蹤','我的清單','我的分級','通知開啟','通知關閉','通知設定','盤後摘要開啟','盤後摘要關閉','只看重要訊號'}
-
-
-def resolve(value):
-    value=unicodedata.normalize('NFKC',value).strip().replace('臺','台')
-    if re.fullmatch(r'(?:\d{4,6}[A-Z]?(?:\.(?:TW|TWO))?|[A-Za-z][A-Za-z.\-]{0,14})',value,re.I):return value.upper()
-    if value in ALIASES:return ALIASES[value]
-    matches=set()
-    for market in ('TW','TWO'):
-        for key in ('official:catalog:','official:snapshot:','fundamentals:index:'):
-            record=get(key+market,{})
-            for code,row in record.get('data',record).items():
-                if isinstance(row,dict) and str(row.get('name','')).replace('臺','台')==value and code!='_meta':matches.add(code+'.'+market)
-    if len(matches)==1:return next(iter(matches))
-    if len(matches)>1:raise ValueError('名稱對應多個標的，請指定代號：'+'、'.join(sorted(matches)))
-    raise ValueError('尚無法確認這個名稱，請提供股票代號，例如2330或6488.TWO。')
 
 
 def parse(text):
@@ -88,7 +72,8 @@ def handle(user,text):
         if not arg:return '請說「幫我追蹤台積電」或「取消追蹤2330」。新增追蹤不會自動開啟通知。'
         symbol=resolve(arg)
         if command=='追蹤':symbol=add(user,symbol);return '已追蹤 '+assistant.display_symbol(symbol)+'。下一次排程會輪流檢查；可說「我的清單」或「通知開啟」。'
-        remove(user,symbol);return '已取消追蹤 '+assistant.display_symbol(normalize(symbol))
+        target, removed = remove(user, symbol)
+        return ('已取消追蹤 ' if removed else '追蹤清單中沒有 ') + assistant.display_symbol(target)
     if command=='我的清單':
         rows=watches(user)
         return '我的追蹤清單：\n'+'\n'.join(assistant.display_symbol(x) for x in rows)+'\n可說「我的分級」查看。' if rows else '你的清單還是空的。先說「幫我追蹤台積電」或「追蹤00878」，再設定個人條件。'

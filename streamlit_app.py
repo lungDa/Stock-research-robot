@@ -186,7 +186,7 @@ with query:
             st.session_state.result=api('GET','/quote/'+requested_symbol)
             result=api('POST','/fundamentals/request/'+requested_symbol)
         st.session_state.download_result=result
-        st.session_state.download_symbol=requested_symbol
+        st.session_state.download_symbol=(result or {}).get('symbol') or requested_symbol
         st.session_state.download_pending=bool(result and result.get('state') in ('queued','running'))
         if result:
             st.info(result['message'])
