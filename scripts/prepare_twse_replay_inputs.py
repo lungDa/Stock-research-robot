@@ -254,13 +254,20 @@ def _paths(root, symbol, month):
     return root / (stem + ".json"), root / (stem + ".provenance.json")
 
 
-def _plan_reference(input_path, root, *, symbol, period, source, kind):
+def _validate_reference_request(symbol, period, source, kind):
     _check_symbol(symbol)
     month = _month(period)
     _source_url(source, symbol, month)
     if kind not in SOURCE_TYPES:
         raise ValueError("unsupported reference format")
-    raw = _read_report(input_path)
+    return month
+
+
+def normalize_reference(raw, *, symbol, period, source, kind):
+    """Return deterministic normalized bytes and provenance from a single snapshot."""
+    month = _validate_reference_request(symbol, period, source, kind)
+    if not raw or len(raw) > MAX_REPORT_BYTES:
+        raise ValueError("empty or oversized monthly reference")
     if kind == "json":
         rows = _json_report(raw, symbol, month)
     elif kind == "csv":
@@ -277,7 +284,14 @@ def _plan_reference(input_path, root, *, symbol, period, source, kind):
         "source_format": kind, "raw_sha256": _hash(raw), "reference_sha256": _hash(converted),
         "rows": len(rows),
     }
-    ref, sidecar = _paths(root, symbol, month)
+    return converted, manifest
+
+
+def _plan_reference(input_path, root, *, symbol, period, source, kind):
+    _validate_reference_request(symbol, period, source, kind)
+    converted, manifest = normalize_reference(_read_report(input_path), symbol=symbol,
+                                              period=period, source=source, kind=kind)
+    ref, sidecar = _paths(root, symbol, _month(period))
     return [(ref, converted), (sidecar, _bytes(manifest))], manifest
 
 
@@ -302,13 +316,13 @@ def import_reference(input_path, root, *, symbol, period, source, kind):
     return manifest
 
 
-def import_batch(manifest_path, root):
-    """Validate every explicitly named input and output conflict before writing."""
-    entries = json.loads(_read_report(manifest_path))
+def parse_batch_manifest(raw):
+    """Parse the bounded batch input format without opening the named files."""
+    if not raw or len(raw) > MAX_REPORT_BYTES:
+        raise ValueError("empty or oversized batch manifest")
+    entries = json.loads(raw)
     if not isinstance(entries, list) or not 1 <= len(entries) <= MAX_BATCH_REPORTS:
         raise ValueError(f"expected a JSON list with 1 to {MAX_BATCH_REPORTS} reports")
-    refs = []
-    targets = []
     seen = set()
     for number, entry in enumerate(entries, 1):
         try:
@@ -316,17 +330,29 @@ def import_batch(manifest_path, root):
                     or entry.keys() != {"file", "symbol", "period", "source_url", "format"}
                     or any(not isinstance(value, str) for value in entry.values())):
                 raise ValueError("expected string fields file, symbol, period, source_url and format")
-            name = entry["file"]
-            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", name):
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", entry["file"]):
                 raise ValueError("report file must be a simple filename beside the batch manifest")
             key = (entry["symbol"], entry["period"])
             if key in seen:
                 raise ValueError("duplicate stock/month")
             seen.add(key)
-            path = manifest_path.parent / name
+            _validate_reference_request(*key, entry["source_url"], entry["format"])
+        except ValueError as exc:
+            raise ValueError(f"batch entry {number}: {exc}") from exc
+    return entries
+
+
+def import_batch(manifest_path, root):
+    """Validate every explicitly named input and output conflict before writing."""
+    entries = parse_batch_manifest(_read_report(manifest_path))
+    refs = []
+    targets = []
+    for number, entry in enumerate(entries, 1):
+        path = manifest_path.parent / entry["file"]
+        try:
             if path.is_symlink() or not path.is_file():
-                raise ValueError(f"expected a local regular report file: {name}")
-            outputs, ref = _plan_reference(path, root, symbol=key[0], period=key[1],
+                raise ValueError(f"expected a local regular report file: {path.name}")
+            outputs, ref = _plan_reference(path, root, symbol=entry["symbol"], period=entry["period"],
                                            source=entry["source_url"], kind=entry["format"])
             refs.append(ref)
             targets.extend(outputs)
