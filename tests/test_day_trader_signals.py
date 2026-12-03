@@ -79,3 +79,27 @@ def test_historical_breakout_costs_and_execution_bar():
     illiquid = run(rows[:-1] + [{**rows[-1], 'volume': 0}])['backtest']
     assert illiquid['skipped_zero_volume'] == 1 and illiquid['trades'] == []
     assert 'backtest' not in run(rows, 'ETF')
+
+
+def test_stock_replay_integrates_atr_without_enabling_execution():
+    from app.day_trader.replay import replay
+    from tests.test_agent_research import DOC, NOW, Q
+    from tests.test_holding_periods import sample
+
+    rows = [
+        {"symbol": Q["symbol"], "completed": True,
+         "end": NOW.replace(hour=1, minute=10, second=0, microsecond=0)
+         + timedelta(minutes=5 * i),
+         "open": bar.open, "high": bar.high, "low": bar.low,
+         "close": bar.close, "volume": bar.volume}
+        for i, bar in enumerate(sample())
+    ]
+    for row in rows:
+        row["end"] = row["end"].isoformat()
+    snapshot = {"symbol": Q["symbol"], "source_url": "https://www.twse.com.tw/fixture",
+                "bars": rows}
+    stock = replay(Q["symbol"], snapshot, NOW, DOC.get, asset_type="STOCK")
+    assert stock["tradable"] is stock["atr_exits"]["tradable"] is False
+    assert all(len(trades) == 1 for trades in stock["atr_exits"]["variants"].values())
+    assert "backtest" in stock
+    assert "atr_exits" not in replay(Q["symbol"], snapshot, NOW, DOC.get, asset_type="ETF")

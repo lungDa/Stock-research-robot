@@ -4,6 +4,7 @@ from datetime import datetime, time, timedelta
 from math import isfinite
 
 from app.agents.audit_policy import origin
+from app.day_trader.atr_exits import compare_atr_exits
 from app.day_trader.signals import Bar, analyze
 from app.services.freshness import TAIPEI
 from app.services.trading_calendar import session
@@ -84,5 +85,6 @@ def replay(symbol, snapshot, now, read, *, asset_type=None):
         return missing
     if asset_type == 'STOCK':
         signal['backtest'] = breakout_outcomes(symbol, bars)
+        signal['atr_exits'] = compare_atr_exits(symbol, bars)
     return {**signal, 'scope': 'historical_5m_replay', 'as_of': end.isoformat(),
             'source_url': snapshot['source_url'], 'samples': len(bars)}

@@ -178,3 +178,24 @@ This is a descriptive comparison; reference intervals can be reused.
 daily OHLC check for all three, and December 31 failed it for 2303.
 All 57 completed signals had prior controls, two final-bar signals lacked an
 execution interval, and one completed trade was profitable after costs.
+
+### ATR stop/target research (exit phase 02)
+
+Ordinary-stock shadow replays now expose `atr_exits` separately from the
+existing next-bar benchmark. Wilder ATR(14) is seeded with the mean of the
+first 14 true ranges in the supplied session; it uses no bars after the
+signal. Each hypothetical long enters at the next five-minute open.
+Barriers use the signal ATR and entry price and remain fixed for that trade.
+The stop multiples (1, 1.5, 2) and target multiples (1.5, 2, 3) form nine
+combinations, each compared to the 60-minute exit on the identical sample.
+
+Stops gapping past the barrier fill at the worse open; targets gapping in
+the favorable direction get no improvement. If both barriers are touched
+within a bar after its open, the stop wins. Untriggered variants exit on
+the twelfth bar's close. Incomplete windows, zero-volume execution windows,
+and signals with an unusable ATR or a nonpositive stop in any variant are
+excluded from all nine combinations. Net P&L includes the existing standard
+fees, tax, and 0/5/10 bps per-side stress scenarios. Thresholds are continuous
+prices, not tick-rounded or adjusted by the stress scenarios. Hypothetical
+trades can overlap; these results are not portfolio returns. No order
+placement, live alert, or factor/ranking change is introduced.

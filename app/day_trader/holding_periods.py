@@ -9,42 +9,64 @@ from app.trading.fee_model import fee_breakdown
 HORIZONS = (5, 15, 30, 60)
 
 
+SHARES = 1000
+SLIPPAGE_BPS = (0, 5, 10)
+WINDOW_BARS = max(HORIZONS) // 5
+
+
+def _breakout_windows(symbol, bars):
+    """Yield (signal index, window, exclusion reason) for matched research."""
+    if not isinstance(symbol, str) or not symbol.strip():
+        raise ValueError("symbol required")
+    for i, bar in enumerate(bars):
+        if bar.timestamp.utcoffset() is None:
+            raise ValueError("expected timezone-aware bar timestamps")
+        if i:
+            prior = bars[i - 1].timestamp
+            if (bar.timestamp - prior != timedelta(minutes=5)
+                    or bar.timestamp.astimezone(TAIPEI).date() != prior.astimezone(TAIPEI).date()):
+                raise ValueError("expected consecutive bars within one session")
+    analyze(symbol, bars)
+    for i in range(20, len(bars)):
+        if analyze(symbol, bars[i-20:i+1])["signal"] != "BREAKOUT_WATCH":
+            continue
+        window = bars[i+1:i+1+WINDOW_BARS]
+        if len(window) != WINDOW_BARS:
+            yield i, window, "incomplete"
+        elif any(bar.volume <= 0 for bar in window):
+            yield i, window, "illiquid"
+        else:
+            yield i, window, None
+
+
+def _net_by_slippage(entry, exit_price):
+    entry, exit_price = Decimal(str(entry)), Decimal(str(exit_price))
+    net = {}
+    for bps in SLIPPAGE_BPS:
+        stress = Decimal(bps) / 10000
+        buy = fee_breakdown(entry * (1 + stress), SHARES, "BUY", "STOCK")
+        sell = fee_breakdown(exit_price * (1 - stress), SHARES, "SELL", "STOCK")
+        net[str(bps)] = str(buy["net_cash"] + sell["net_cash"])
+    return net
+
+
 def compare_holding_periods(symbol, bars):
     """Compare identical signals with a complete 60-minute execution window.
 
     Independent hypothetical trades may overlap; totals are not portfolio returns.
     All horizons use the next bar open and the horizon's final bar close.
     """
-    analyze(symbol, bars)
-    for left, right in zip(bars, bars[1:]):
-        if (right.timestamp - left.timestamp != timedelta(minutes=5)
-                or right.timestamp.astimezone(TAIPEI).date()
-                != left.timestamp.astimezone(TAIPEI).date()):
-            raise ValueError('expected consecutive bars within one session')
     results = {str(h): [] for h in HORIZONS}
-    incomplete = illiquid = 0
-    for i in range(20, len(bars)):
-        if analyze(symbol, bars[i-20:i+1])['signal'] != 'BREAKOUT_WATCH':
-            continue
-        window = bars[i+1:i+13]
-        if len(window) != 12:
-            incomplete += 1
-            continue
-        if any(bar.volume <= 0 for bar in window):
-            illiquid += 1
+    excluded = {"incomplete": 0, "illiquid": 0}
+    for i, window, reason in _breakout_windows(symbol, bars):
+        if reason:
+            excluded[reason] += 1
             continue
         for h in HORIZONS:
-            end = window[h//5-1]
-            net = {}
-            for bps in (0, 5, 10):
-                stress = Decimal(bps) / 10000
-                entry = Decimal(str(window[0].open)) * (1 + stress)
-                exit_price = Decimal(str(end.close)) * (1 - stress)
-                buy = fee_breakdown(entry, 1000, 'BUY', 'STOCK')
-                sell = fee_breakdown(exit_price, 1000, 'SELL', 'STOCK')
-                net[str(bps)] = str(buy['net_cash'] + sell['net_cash'])
-            results[str(h)].append({'signal_end': bars[i].timestamp.isoformat(),
-                                    'exit_end': end.timestamp.isoformat(),
-                                    'net_twd': net})
-    return {'tradable': False, 'shares': 1000, 'incomplete': incomplete,
-            'illiquid': illiquid, 'horizons': results}
+            end = window[h // 5 - 1]
+            results[str(h)].append({
+                "signal_end": bars[i].timestamp.isoformat(),
+                "exit_end": end.timestamp.isoformat(),
+                "net_twd": _net_by_slippage(window[0].open, end.close),
+            })
+    return {"tradable": False, "shares": SHARES, **excluded, "horizons": results}
