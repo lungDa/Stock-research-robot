@@ -298,3 +298,22 @@ for sample counts, actual dates, abstentions, and net difference versus the
 baseline. Do not select new parameters from this report and claim the same
 test windows are still untouched. This is descriptive research, with no
 portfolio constraints, no live orders, and no assurance of profitability.
+
+### Cross-system regression gate (phase 07)
+
+The existing GitHub Actions pytest job now exercises
+`tests/test_v3_shadow_regression.py`: authenticated shadow research through
+the real worker, strict projection of its replay summary, unwritable research
+state, and shared instrument identity across the existing FastAPI, Streamlit,
+and LINE entry points. SQLite, synthetic identities, outbound network
+denials, and stubbed LINE sends keep the regression isolated. Signed LINE
+redelivery must not repeat a reply or alter a different user's watchlist.
+
+The opted-in admin API returns a bounded replay summary (signal, timestamp,
+sample count, and aggregate cost-adjusted metrics) instead of the raw
+snapshot, source URL, or individual fills. It never grants execution. The
+standalone walk-forward CLI remains offline; no production schedule,
+push notification, or broker integration is activated by this change.
+
+To run only the cross-system regression:
+`python -m pytest -q tests/test_v3_shadow_regression.py`.

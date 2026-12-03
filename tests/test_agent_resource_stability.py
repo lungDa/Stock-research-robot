@@ -1,7 +1,36 @@
 """Bounded Linux CI fault probes; not a production capacity benchmark."""
 import os,sys,time,math,statistics,gc,json
+from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 import pytest
+
+
+def _direct_child_processes(proc=Path("/proc")):
+    # Some Linux sandboxes omit task/<pid>/children. Read PPID from stat
+    # instead, counting process-wide children (including those of worker threads).
+    own_pid = (proc / "self" / "stat").read_text().split(maxsplit=1)[0]
+    children = set()
+    for entry in proc.iterdir():
+        if not entry.name.isdecimal():
+            continue
+        try:
+            tail = (entry / "stat").read_text().rpartition(")")[2].split()
+        except (FileNotFoundError, ProcessLookupError, PermissionError):
+            continue
+        if len(tail) >= 2 and tail[1] == own_pid:
+            children.add(entry.name)
+    return children
+
+
+def test_direct_child_processes_parses_ppid_and_disappearing_entries(tmp_path):
+    for name, body in (("self", "5 (parent) S 1"), ("6", "6 (worker ) name) S 5"),
+                       ("7", "7 (other) S 1")):
+        d = tmp_path / name
+        d.mkdir()
+        (d / "stat").write_text(body)
+    (tmp_path / "8").mkdir()
+    assert _direct_child_processes(tmp_path) == {"6"}
+
 from app.api import agent_manager as m
 from app.db import put,get
 from test_agent_load_stability import GOOD
@@ -49,8 +78,7 @@ def test_mixed_worker_load_and_parent_health(soak):
         gc.collect()
         with open("/proc/self/status") as f:
             rss=int(next(line.split()[1] for line in f if line.startswith("VmRSS:")))
-        with open(f"/proc/self/task/{os.getpid()}/children") as f:
-            children=set(f.read().split())
+        children = _direct_child_processes()
         return rss,children
     rss_before,children_before=resources()
     started=time.monotonic()
