@@ -269,3 +269,32 @@ grouped before calculating drawdown from a zero starting cumulative P&L.
 This drawdown does not measure intratrade peaks or portfolio risk; trades
 can overlap and are not constrained by capital. These are in-sample
 research statistics, not evidence of future performance.
+
+### Walk-forward exit validation (phase 06)
+
+Run offline with a pinned ordinary-stock archive and consecutive TWSE
+reference months in the usual `SYMBOL.csv` and `SYMBOL-YYYY-MM.json` files:
+
+```sh
+python -m scripts.check_intraday_walk_forward ./data-dir 2330 2024-04 2024-05 2024-06
+```
+
+The script reuses the archive-checksum, daily OHLC and interval validation.
+These checks do not authenticate each intraday trade or volume print. By
+default, each fold uses the previous 20 accepted sessions to choose one
+of 23 fixed exit variants by net TWD at 10 bps per side, before moving on
+to the next five accepted sessions. The tested strategy is frozen for the
+entire test fold. A tie prefers fixed 60 minutes, then lexical strategy ID;
+fewer than five shared training trades abstains. Windows count accepted
+sessions, not calendar days; rejected sessions are listed and incomplete
+trailing folds are not scored. Test windows do not overlap, and all signal
+and exit data are confined to their trading day.
+
+The report pairs every selected exit with a fixed 60-minute exit on the
+same tick-modeled, standard-tax test cohort at 0/5/10 bps. Fold and pooled
+figures do not mix in training outcomes. Prior test sessions may enter
+training in later folds only after their test window ends. See the report
+for sample counts, actual dates, abstentions, and net difference versus the
+baseline. Do not select new parameters from this report and claim the same
+test windows are still untouched. This is descriptive research, with no
+portfolio constraints, no live orders, and no assurance of profitability.
