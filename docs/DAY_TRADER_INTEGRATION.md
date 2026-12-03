@@ -533,3 +533,36 @@ remains an excluded session, subject to the existing overlap and
 sample gates. Dates absent from both inputs cannot be detected by this
 comparison. It is not an official trading-calendar or full-feed audit,
 does not infer missing prices, and adds no data download.
+
+### Turn a blocked evidence run into a CSV backfill checklist (phase 15)
+
+```sh
+python -m scripts.plan_twse_backfill ./evidence-report.json ./downloads
+```
+
+Use the output from the guarded evidence command, including when it exits
+with code 2. The checklist regenerates public TWSE CSV request links from
+the requested stock/month pairs. It ignores links and filenames embedded
+in the evidence report. Download original CSVs using the official
+individual-stock query page if a direct link does not open. Save each as
+the exact `expected_csv` name, and rerun the command. It labels files
+missing, invalid, or structurally validated without writing, downloading,
+adding prices, or claiming authenticity.
+
+After every requested CSV passes, generate a **new** batch file next to
+those downloads and use the existing importer:
+
+```sh
+python -m scripts.plan_twse_backfill ./evidence-report.json ./downloads \
+  --manifest-only > ./downloads/backfill-new.json &&
+  python -m scripts.prepare_twse_replay_inputs import-batch \
+    ./downloads/backfill-new.json ./data-dir
+```
+
+A blocked plan exits with code 2 and writes no manifest to stdout in
+`--manifest-only` mode. Use a new filename so shell redirection does
+not truncate an existing manifest. The manifest covers the requested
+repairs only. Import into a staging directory if files would conflict;
+the importer will not overwrite them. A successful import still needs
+a fresh guarded evidence run. For strict raw verification, combine the
+repair and existing originals into one manifest covering the full replay.
