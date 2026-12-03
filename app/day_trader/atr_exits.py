@@ -32,38 +32,54 @@ def wilder_atr(bars):
         yield atr
 
 
-def _exit_fill(window, stop, target):
-    for bar in window:
+def _exit_fill(window, initial_stop, target, *, trail_distance=None):
+    stop = initial_stop
+    for i, bar in enumerate(window):
         open_, high, low = (Decimal(str(price)) for price in (bar.open, bar.high, bar.low))
         if open_ <= stop:
-            return bar, open_, "stop_open"
+            return bar, open_, "stop_open", stop
         if open_ >= target:
             # A favorable gap gets no improvement above the target.
-            return bar, target, "target_open"
+            return bar, target, "target_open", stop
         if low <= stop:  # When OHLC cannot establish order, assume the stop hit first.
-            return bar, stop, "stop"
+            return bar, stop, "stop", stop
         if high >= target:
-            return bar, target, "target"
-    return window[-1], Decimal(str(window[-1].close)), "timeout"
+            return bar, target, "target", stop
+        if i == len(window) - 1:
+            return bar, Decimal(str(bar.close)), "timeout", stop
+        if trail_distance is not None:
+            # Only update after this bar survives; its high cannot stop out its own low.
+            stop = max(stop, high - trail_distance)
 
 
-def compare_atr_exits(symbol, bars):
-    """Evaluate all nine ATR pairs on identical completed five-minute windows.
+def _trade_row(signal_bar, window, entry, atr, target, outcome, baseline):
+    bar, fill, exit_reason, active_stop = outcome
+    return {
+        "signal_end": signal_bar.timestamp.isoformat(),
+        "entry_bar_end": window[0].timestamp.isoformat(),
+        "exit_end": bar.timestamp.isoformat(),
+        "exit_reason": exit_reason,
+        "entry_price": str(entry),
+        "exit_price": str(fill),
+        "atr": str(atr),
+        "stop_price": str(active_stop),
+        "target_price": str(target),
+        "net_twd": _net_by_slippage(entry, fill),
+        "baseline_60m_net_twd": baseline.copy(),
+    }
 
-    Size the barriers with ATR known at signal close; anchor them to the next
-    bar open and keep them fixed after entry (not a trailing stop).
-    """
+
+def _compare_modes(symbol, bars, *, include_trailing):
     combinations = [(stop, target) for stop in STOP_MULTIPLIERS for target in TARGET_MULTIPLIERS]
     variants = {f"{stop}/{target}": [] for stop, target in combinations}
+    trailing = {key: [] for key in variants} if include_trailing else None
     excluded = {"incomplete": 0, "illiquid": 0, "unusable_atr": 0}
-    atr_values = None
+    atr_values = wilder_atr(bars)
+    atr_index = -1
     for i, window, reason in _breakout_windows(symbol, bars):
         if reason:
             excluded[reason] += 1
             continue
-        if atr_values is None:
-            atr_values = wilder_atr(bars)
-            atr_index = -1
         while atr_index < i:
             atr = next(atr_values)
             atr_index += 1
@@ -72,29 +88,42 @@ def compare_atr_exits(symbol, bars):
             excluded["unusable_atr"] += 1
             continue
 
-        last = window[-1]
-        baseline = _net_by_slippage(entry, last.close)
+        baseline = _net_by_slippage(entry, window[-1].close)
         for stop_mult, target_mult in combinations:
-            stop, target = entry - atr * stop_mult, entry + atr * target_mult
-            bar, fill, exit_reason = _exit_fill(window, stop, target)
-            variants[f"{stop_mult}/{target_mult}"].append({
-                "signal_end": bars[i].timestamp.isoformat(),
-                "entry_bar_end": window[0].timestamp.isoformat(),
-                "exit_end": bar.timestamp.isoformat(),
-                "exit_reason": exit_reason,
-                "entry_price": str(entry),
-                "exit_price": str(fill),
-                "atr": str(atr),
-                "stop_price": str(stop),
-                "target_price": str(target),
-                "net_twd": _net_by_slippage(entry, fill),
-                "baseline_60m_net_twd": baseline,
-            })
-    return {
-        "scope": "historical_5m_atr_exit_comparison",
-        "tradable": False,
-        "shares": SHARES,
-        "atr_period": ATR_PERIOD,
-        **excluded,
-        "variants": variants,
+            key = f"{stop_mult}/{target_mult}"
+            distance = atr * stop_mult
+            stop, target = entry - distance, entry + atr * target_mult
+            fixed = _trade_row(bars[i], window, entry, atr, target,
+                               _exit_fill(window, stop, target), baseline)
+            variants[key].append(fixed)
+            if trailing is not None:
+                trail = _trade_row(bars[i], window, entry, atr, target,
+                                   _exit_fill(window, stop, target, trail_distance=distance),
+                                   baseline)
+                trail["initial_stop_price"] = str(stop)
+                trail["fixed_atr_net_twd"] = fixed["net_twd"].copy()
+                trailing[key].append(trail)
+
+    common = {"tradable": False, "shares": SHARES, "atr_period": ATR_PERIOD, **excluded}
+    fixed_result = {"scope": "historical_5m_atr_exit_comparison", **common, "variants": variants}
+    trailing_result = None if trailing is None else {
+        "scope": "historical_5m_atr_trailing_comparison",
+        **common,
+        "variants": trailing,
     }
+    return fixed_result, trailing_result
+
+
+def compare_atr_exits(symbol, bars):
+    """Evaluate nine fixed ATR pairs on identical completed five-minute windows."""
+    return _compare_modes(symbol, bars, include_trailing=False)[0]
+
+
+def compare_atr_exit_modes(symbol, bars):
+    """Return matched fixed and trailing ATR results in a single research pass.
+
+    Both enter at the next open with the ATR known at the signal close. Trailing
+    uses that same ATR distance from the highest completed high since entry;
+    the stop only tightens and updates take effect on the following bar.
+    """
+    return _compare_modes(symbol, bars, include_trailing=True)

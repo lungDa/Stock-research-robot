@@ -102,4 +102,8 @@ def test_stock_replay_integrates_atr_without_enabling_execution():
     assert stock["tradable"] is stock["atr_exits"]["tradable"] is False
     assert all(len(trades) == 1 for trades in stock["atr_exits"]["variants"].values())
     assert "backtest" in stock
-    assert "atr_exits" not in replay(Q["symbol"], snapshot, NOW, DOC.get, asset_type="ETF")
+    trailing = stock["atr_trailing_exits"]
+    assert trailing["tradable"] is False
+    assert all(len(trades) == 1 for trades in trailing["variants"].values())
+    etf = replay(Q["symbol"], snapshot, NOW, DOC.get, asset_type="ETF")
+    assert "atr_exits" not in etf and "atr_trailing_exits" not in etf

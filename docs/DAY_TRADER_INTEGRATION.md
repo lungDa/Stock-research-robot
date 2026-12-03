@@ -199,3 +199,17 @@ fees, tax, and 0/5/10 bps per-side stress scenarios. Thresholds are continuous
 prices, not tick-rounded or adjusted by the stress scenarios. Hypothetical
 trades can overlap; these results are not portfolio returns. No order
 placement, live alert, or factor/ranking change is introduced.
+
+### ATR trailing stop research (exit phase 03)
+
+`atr_trailing_exits` is a sibling of the unchanged fixed `atr_exits` report.
+It uses the same nine stop/target pairs, signals, entry, ATR distance, target,
+time cap, sample exclusions, and trade costs. The initial stop is the fixed
+ATR stop. After an execution bar survives, the trailing stop is raised to
+the bar's high minus the original stop distance if that is higher than the
+current stop. The raised stop applies on the following bar only: a bar's own
+high cannot retroactively stop its low. A gap below the active stop fills at
+the worse open. An ambiguous dual touch still gives priority to the stop.
+Each trailing result reports its initial and final active stop, and the
+net P&L for the paired fixed ATR exit under the same slippage assumptions.
+This is OHLC research only, without tick rounding or live orders.
