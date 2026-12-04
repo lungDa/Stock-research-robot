@@ -10,6 +10,19 @@ from app.channels.line import LineQuotaError,quota,push,push_message
 from app.config import settings
 from app.services.recommendation_flex import recommendation_flex
 
+RANKING_FAILURE_REASONS = frozenset({
+    'line_quota_insufficient', 'line_quota_unavailable', 'line_quota_no_target_limit',
+    'line_quota_invalid_response', 'line_quota_token_missing', 'line_push_failed',
+    'line_push_transport_uncertain', 'line_push_rate_or_quota_limited',
+    'line_push_auth_rejected', 'line_push_conflict_unconfirmed',
+    'line_push_server_uncertain', 'line_push_request_rejected',
+    'outbox_expired', 'send_window_expired', 'worker_busy', 'target_quotes_missing',
+})
+RANKING_STATUSES = frozenset({
+    'outside_send_window', 'closed', 'no_subscribers', 'already_sent', 'preview', 'sent', 'partial',
+})
+
+
 class RankingBlocked(RuntimeError):
     def __init__(self, reason, message):
         super().__init__(message)
@@ -58,11 +71,13 @@ def _delivery_result(dry_run, reports, four_reports, initial_remaining, after_fo
     }
 
 
-def _emit_attempt(record):
+def _emit_attempt(record, diagnostics):
+    if diagnostics is not None:
+        diagnostics.update(record)
     print(json.dumps({'event': 'ranking_delivery_attempt', **record}, sort_keys=True), flush=True)
 
 
-def run_with_diagnostics(slot, *, source, dry_run=True, now=None, catch_up=False):
+def run_with_diagnostics(slot, *, source, dry_run=True, now=None, catch_up=False, diagnostics=None):
     """Run the same worker once and log only allowlisted delivery metadata."""
     if source not in ('github', 'http_scheduler') or slot not in ('morning', 'evening'):
         raise ValueError("invalid ranking diagnostic scope")
@@ -72,13 +87,14 @@ def run_with_diagnostics(slot, *, source, dry_run=True, now=None, catch_up=False
     try:
         result = run(slot, dry_run=dry_run, now=started, catch_up=catch_up)
     except Exception as exc:
-        reason = exc.reason if isinstance(exc, RankingBlocked) else (
+        code = exc.reason if isinstance(exc, RankingBlocked) else None
+        reason = code if isinstance(code, str) and code in RANKING_FAILURE_REASONS else (
             'time_budget_exceeded' if isinstance(exc, TimeoutError) else 'unexpected_failure'
         )
-        _emit_attempt({**record, 'outcome': 'failed', 'reason': reason})
+        _emit_attempt({**record, 'outcome': 'failed', 'reason': reason}, diagnostics)
         raise
     outcome = result.get('status')
-    if outcome not in ('outside_send_window', 'closed', 'no_subscribers', 'already_sent', 'preview', 'sent', 'partial'):
+    if not isinstance(outcome, str) or outcome not in RANKING_STATUSES:
         outcome = 'unknown'
     for name in ('top10_messages_accepted', 'four_rank_messages_accepted', 'four_build_failed'):
         value = result.get(name)
@@ -87,7 +103,7 @@ def run_with_diagnostics(slot, *, source, dry_run=True, now=None, catch_up=False
     if outcome in ('sent', 'partial'):
         outcome = ('top10_api_accepted' if record.get('top10_messages_accepted', 0)
                    else 'no_top10_message_accepted')
-    _emit_attempt({**record, 'outcome': outcome})
+    _emit_attempt({**record, 'outcome': outcome}, diagnostics)
     return result
 
 
