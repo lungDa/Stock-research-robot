@@ -6,7 +6,7 @@ import os
 import re
 import sys
 import warnings
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from http.client import HTTPException
 from urllib.error import HTTPError
 from urllib.parse import urlencode
@@ -15,6 +15,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 ORIGIN = "https://stock-research-robot.onrender.com"
 TAIPEI = timezone(timedelta(hours=8), "台北")
 SLOTS = {"morning": "早報", "evening": "晚報"}
+DUE_TIMES = {"morning": time(11, 30), "evening": time(19, 30)}
 SOURCES = {"github": "GitHub", "http_scheduler": "API 排程"}
 STATES = {
     "not_recorded": "沒有 API 排程紀錄",
@@ -89,7 +90,7 @@ def _query(slot, day, token, opener):
     return data
 
 
-def _marker_text(marker):
+def _marker_details(marker):
     if marker is None:
         return None
     if not isinstance(marker, dict):
@@ -102,21 +103,42 @@ def _marker_text(marker):
         when = datetime.fromisoformat(raw.replace("Z", "+00:00"))
         if when.utcoffset() is None:
             raise ValueError
-        local = when.astimezone(TAIPEI).strftime("%Y-%m-%d %H:%M:%S")
+        local = when.astimezone(TAIPEI)
     except (ValueError, OverflowError):
         raise StatusError("首次受理紀錄時間有誤") from None
-    return f"{local}（台北）｜{SOURCES[source]}｜{count} 則"
+    return local, SOURCES[source], count
+
+
+def _timing_text(slot, day, recorded_at):
+    due_time = DUE_TIMES[slot]
+    reference = f"相對預定 {due_time:%H:%M}（台北）"
+    scheduled_at = datetime.combine(date.fromisoformat(day), due_time, tzinfo=TAIPEI)
+    if recorded_at.date() != scheduled_at.date():
+        return f"{reference}：紀錄日期不同，不判定時間差"
+    delta = (recorded_at - scheduled_at).total_seconds()
+    if delta == 0:
+        return f"{reference}：同一時間"
+    direction = "晚" if delta > 0 else "早"
+    seconds = int(abs(delta))
+    if seconds == 0:
+        return f"{reference}：{direction}不到 1 秒"
+    minutes, remainder = divmod(seconds, 60)
+    duration = f"{minutes} 分 {remainder} 秒" if minutes else f"{remainder} 秒"
+    return f"{reference}：{direction} {duration}"
 
 
 def _format(slot, day, data):
     state = STATES.get(data["state"], "狀態未確認")
     code = data.get("outcome")
     outcome = OUTCOMES.get(code) if isinstance(code, str) else None
-    marker = _marker_text(data.get("first_top10_acceptance"))
+    marker = _marker_details(data.get("first_top10_acceptance"))
     prefix = f"{day} {SLOTS[slot]}｜API 排程：{state}"
     lines = [f"{prefix}（{outcome}）" if outcome else prefix]
     if marker:
-        lines.append(f"  首次記錄 LINE 受理：{marker}（不代表手機收到或已讀）")
+        recorded_at, source, count = marker
+        lines.append(f"  首次記錄 LINE 受理：{recorded_at:%Y-%m-%d %H:%M:%S}（台北）｜{source}｜{count} 則"
+                     "（不代表手機收到或已讀）")
+        lines.append("  " + _timing_text(slot, day, recorded_at))
     else:
         lines.append("  沒有首次受理紀錄，不代表未發送。")
     return "\n".join(lines)

@@ -62,6 +62,8 @@ def test_default_reads_both_and_formats_taipei_without_confusing_status(monkeypa
     assert cli.main([]) == 0
     out = capsys.readouterr()
     assert "2026-12-04 12:46:35（台北）｜GitHub｜2 則" in out.out
+    assert "相對預定 11:30（台北）：晚 76 分 35 秒" in out.out
+    assert out.out.count("相對預定") == 1
     assert "沒有 API 排程紀錄" in out.out
     assert "沒有首次受理紀錄，不代表未發送" in out.out
     assert "不代表手機收到或已讀" in out.out and not out.err
@@ -159,3 +161,30 @@ def test_naive_acceptance_timestamp_is_not_reported_as_taipei(monkeypatch, capsy
     monkeypatch.setattr(cli, "build_opener", lambda *a: Opener([response]))
     assert cli.main(["--day", DAY, "--slot", "morning"]) == 1
     assert "時間有誤" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(("slot", "recorded_at", "expected"), [
+    ("evening", "2026-12-04T11:30:00Z", "相對預定 19:30（台北）：同一時間"),
+    ("evening", "2026-12-04T11:29:58+00:00", "相對預定 19:30（台北）：早 2 秒"),
+    ("evening", "2026-12-04T11:30:00.250000+00:00", "相對預定 19:30（台北）：晚不到 1 秒"),
+    ("evening", "2026-12-04T16:00:01+00:00", "紀錄日期不同，不判定時間差"),
+    ("morning", "2026-12-03T23:59:00+00:00", "相對預定 11:30（台北）：早 211 分 0 秒"),
+    ("morning", "2026-12-04T04:30:00+01:00", "相對預定 11:30（台北）：同一時間"),
+])
+def test_timing_uses_taipei_day_and_slot(slot, recorded_at, expected, monkeypatch, capsys):
+    response = respond(slot, first_top10_acceptance={
+        "source": "http_scheduler", "recorded_at": recorded_at, "messages_in_attempt": 1,
+    })
+    monkeypatch.setattr(cli, "build_opener", lambda *a: Opener([response]))
+    assert cli.main(["--day", DAY, "--slot", slot]) == 0
+    out = capsys.readouterr()
+    assert expected in out.out
+    assert "API 排程｜1 則" in out.out and not out.err
+
+
+def test_client_due_times_match_http_scheduler():
+    from app.api.scheduled_reports import DUE
+
+    assert {slot: (at.hour, at.minute) for slot, at in cli.DUE_TIMES.items()} == {
+        slot: DUE[slot] for slot in ("morning", "evening")
+    }
