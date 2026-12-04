@@ -46,3 +46,16 @@ Render 每個 workspace 的免費服務共用每月 750 instance hours；持續�
 LINE API 受理不代表手機收到或已讀；一次失敗也可能發生在部分
 訊息已受理後。紀錄不包含收件人、訊息內容、憑證及原始錯誤本文。
 若完全沒有這筆紀錄，先確認排程有啟動及是否被維護保護擋下。
+
+## 配額回應無法核對時不推播（Phase 20）
+
+依 [LINE 官方配額規格](https://developers.line.biz/en/reference/messaging-api/nojs/#get-quota)，
+`limited` 才會提供目標上限。程式只在上限與使用量都有效時
+計算剩餘量；缺少使用量不再當成已用 0 則。上限已用完時會保留
+原本的配額防護，不改排程、收件人、重送或現有保留量。
+
+`type=none` 表示沒有設定本月目標上限，不代表零額度，也不保證
+免費或不限成本。這種情況仍不自動推播，並記為
+`line_quota_no_target_limit`。回傳格式無效或缺憑證會各自記為
+`line_quota_invalid_response` 或 `line_quota_token_missing`。先確認
+帳號方案和發送預算，再決定是否調整推播規則。

@@ -6,7 +6,7 @@ from app.services.freshness import local_now,TAIPEI
 from app.services.accounts import member_users,can_use_personal
 from app.services.market_recommendations import preferences,is_session,target_day,collect,rank,messages
 from app.services.multifactor import settings_for
-from app.channels.line import quota,push,push_message
+from app.channels.line import LineQuotaError,quota,push,push_message
 from app.config import settings
 from app.services.recommendation_flex import recommendation_flex
 
@@ -19,6 +19,8 @@ class RankingBlocked(RuntimeError):
 def _line_request(reason, call, *args):
     try:
         return call(*args)
+    except LineQuotaError as exc:
+        raise RankingBlocked(exc.reason, "LINE quota could not be verified") from exc
     except (RequestException, RuntimeError) as exc:
         raise RankingBlocked(reason, "LINE request did not complete") from exc
 
