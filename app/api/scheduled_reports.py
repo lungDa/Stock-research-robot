@@ -38,8 +38,8 @@ def execute(slot, day):
             from jobs.watch_digest import run
             result = run()
         else:
-            from jobs.recommend import run
-            result = run(slot, dry_run=False, catch_up=True)
+            from jobs.recommend import run_with_diagnostics
+            result = run_with_diagnostics(slot, source='http_scheduler', dry_run=False, catch_up=True)
         put(key, {'state':'attempt_finished','started_at':started,'finished_at':stamp(),'result':result})
         log.info("Scheduled LINE job slot=%s result=%s", slot, result)
     except (Exception, SystemExit) as exc:

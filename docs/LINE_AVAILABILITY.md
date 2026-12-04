@@ -31,3 +31,18 @@ Render 每個 workspace 的免費服務共用每月 750 instance hours；持續�
 
 - [Render 免費服務限制](https://render.com/docs/free)
 - [GitHub 排程延遲與停用條件](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule)
+
+## Top 10 推播排查（Phase 19）
+
+在 GitHub Actions 的排名步驟或 Render 排程工作紀錄搜尋
+`"event": "ranking_delivery_attempt"`。用台北日期、`evening`
+時段及 `send` 模式篩選；`source` 區分 GitHub 和 HTTP 排程。
+`closed`、`outside_send_window`、`no_subscribers`、`already_sent`
+不是 LINE 發送失敗。若只有四模式排名獲受理，Top 10 不會被計成
+成功：請查看 `top10_messages_accepted` 與 `four_rank_messages_accepted`。
+
+失敗時，`reason` 區分目標日行情缺漏、工作鎖、LINE 配額不足、
+配額查詢失敗、LINE 推播請求失敗、outbox 逾期及未分類例外。
+LINE API 受理不代表手機收到或已讀；一次失敗也可能發生在部分
+訊息已受理後。紀錄不包含收件人、訊息內容、憑證及原始錯誤本文。
+若完全沒有這筆紀錄，先確認排程有啟動及是否被維護保護擋下。
