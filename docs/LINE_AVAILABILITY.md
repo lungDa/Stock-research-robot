@@ -104,7 +104,7 @@ outbox；已啟用的 Top 10 照舊走自己的資料、配額與發送檢查。
 ## 用既有授權查詢排程結果（Phase 25）
 
 管理端可以呼叫 `GET /internal/scheduled-reports/evening/status?day=YYYY-MM-DD`，
-附既有的排程 Bearer 授權。也支援 `morning`，日期省略時使用
+附專用的唯讀 Bearer 授權（見 Phase 28）。也支援 `morning`，日期省略時使用
 查詢當下的台北日期。這個入口只讀該時段的 HTTP 狀態和首次受理紀錄，不執行
 工作、不取 LINE 內容、不寫入資料庫，也不透過快取提供結果。
 
@@ -134,3 +134,18 @@ GitHub 備援可能已處理，需對照該次 GitHub 日誌。找到的紀錄
 `not_recorded` 和來源為 GitHub 的首次受理。紀錄寫入失敗時只寫
 分類警告，不觸發補送、不改發送窗口，也不調整排程驗證設定。
 此時間是紀錄寫入時點，不是 LINE 手機到達時間。
+
+
+## 只啟用查詢，不啟用發送觸發（Phase 28）
+
+`GET /internal/scheduled-reports/{slot}/status` 改用獨立的
+`REPORT_STATUS_TOKEN`。這是 Render 後端的機密環境變數，
+請設定至少 32 字元的獨立隨機值，勿放進程式、網址或日誌。
+配置後，授權查詢端以 `Authorization: Bearer …` 傳送此值。
+若已有舊的查詢程式，安裝這版後必須改用新憑證；不再接受發送憑證。
+
+原有 `POST /internal/scheduled-reports/{slot}` 仍只接受
+`REPORT_SCHEDULER_TOKEN`。只需查詢的環境可以讓發送憑證保持未設定；
+這不影響既有 GitHub Actions 排程。查詢憑證未設定、太短或誤用
+同一組發送憑證時，查詢不啟用（HTTP 503）。憑證不符回 HTTP 401。
+未開啟查詢不代表未發送，也不需要為了驗證而真的觸發 LINE。

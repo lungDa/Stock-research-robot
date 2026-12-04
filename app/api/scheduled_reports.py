@@ -16,6 +16,9 @@ router = APIRouter()
 log = logging.getLogger(__name__)
 _gate = threading.Lock()
 DUE = {"morning": (11, 30), "watch": (18, 17), "prepare": (18, 40), "evening": (19, 30)}
+_TRIGGER_TOKEN = 'REPORT_SCHEDULER_TOKEN'
+_STATUS_TOKEN = 'REPORT_STATUS_TOKEN'
+_NO_STORE = {'Cache-Control': 'no-store'}
 
 def stamp():
     return datetime.now(timezone.utc).isoformat()
@@ -92,12 +95,27 @@ def execute(slot, day):
     finally:
         _gate.release()
 
-def _authorize_scheduler(authorization):
-    secret = os.getenv("REPORT_SCHEDULER_TOKEN", "")
+def _authorize(authorization, secret, *, not_configured, headers=None):
     if len(secret) < 32:
-        raise HTTPException(503, "Scheduler not configured")
-    if not hmac.compare_digest(authorization.encode(), ("Bearer " + secret).encode()):
-        raise HTTPException(401, "Unauthorized")
+        raise HTTPException(503, not_configured, headers=headers)
+    if not hmac.compare_digest(authorization.encode(), ('Bearer ' + secret).encode()):
+        raise HTTPException(401, 'Unauthorized', headers=headers)
+
+
+def _authorize_scheduler(authorization):
+    _authorize(authorization, os.getenv(_TRIGGER_TOKEN, ''),
+               not_configured='Scheduler not configured')
+
+
+def _authorize_status(authorization):
+    secret = os.getenv(_STATUS_TOKEN, '')
+    trigger_secret = os.getenv(_TRIGGER_TOKEN, '')
+    # Fail closed for the read route if the operator accidentally reuses
+    # the write credential; do not change existing POST authorization.
+    if hmac.compare_digest(secret.encode(), trigger_secret.encode()):
+        secret = ''
+    _authorize(authorization, secret, not_configured='Ranking status not configured',
+               headers=_NO_STORE)
 
 
 @router.post("/internal/scheduled-reports/{slot}", status_code=202)
@@ -122,7 +140,6 @@ def trigger(slot: str, tasks: BackgroundTasks, authorization: str = Header(defau
 
 
 _RANKING_JOB_STATES = frozenset({'queued', 'running', 'expired', 'failed', 'attempt_finished'})
-_NO_STORE = {'Cache-Control': 'no-store'}
 
 
 def _public_timestamp(raw):
@@ -181,7 +198,7 @@ def _public_job_status(record, slot, day):
 @router.get("/internal/scheduled-reports/{slot}/status", include_in_schema=False)
 def ranking_status(slot: str, response: Response, day: str | None = None,
                    authorization: str = Header(default="")):
-    _authorize_scheduler(authorization)
+    _authorize_status(authorization)
     if slot not in ('morning', 'evening'):
         raise HTTPException(404, "Unknown ranking slot", headers=_NO_STORE)
     if day is None:

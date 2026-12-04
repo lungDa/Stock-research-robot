@@ -22,7 +22,8 @@ PATH = "/internal/scheduled-reports/morning/status"
 
 @pytest.fixture
 def client(monkeypatch):
-    monkeypatch.setenv("REPORT_SCHEDULER_TOKEN", TOKEN)
+    monkeypatch.delenv("REPORT_SCHEDULER_TOKEN", raising=False)
+    monkeypatch.setenv("REPORT_STATUS_TOKEN", TOKEN)
     monkeypatch.setattr(recommend, "local_now", lambda: NOW)
     monkeypatch.setattr(scheduled_reports, "local_now", lambda: NOW)
     monkeypatch.setattr(scheduled_reports, "_gate", Lock())

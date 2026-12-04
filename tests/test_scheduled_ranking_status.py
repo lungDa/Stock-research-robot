@@ -18,7 +18,8 @@ _execute_scheduler = api.execute
 
 @pytest.fixture
 def client(monkeypatch):
-    monkeypatch.setenv("REPORT_SCHEDULER_TOKEN", TOKEN)
+    monkeypatch.delenv("REPORT_SCHEDULER_TOKEN", raising=False)
+    monkeypatch.setenv("REPORT_STATUS_TOKEN", TOKEN)
     monkeypatch.setattr(api, "local_now", lambda: TODAY)
     monkeypatch.setattr(api, "execute", lambda *a: pytest.fail("GET must not call a worker"))
     monkeypatch.setattr(api, "put", lambda *a: pytest.fail("GET must not write"))
@@ -34,7 +35,7 @@ def test_auth_and_validation_apply_before_storage_reads(client, monkeypatch):
     assert client.get("/internal/scheduled-reports/watch/status", headers=HEADERS).status_code == 404
     for malformed in ("", "20261125", "2026-W48-3", "2026-11-31", "../../../"):
         assert client.get(PATH, params={"day": malformed}, headers=HEADERS).status_code == 400
-    monkeypatch.delenv("REPORT_SCHEDULER_TOKEN")
+    monkeypatch.delenv("REPORT_STATUS_TOKEN")
     assert client.get(PATH, headers=HEADERS).status_code == 503
 
 
