@@ -353,3 +353,24 @@ def test_summary_consumes_guard_and_staged_verification_outputs(staged_repair):
     ready = ui.render_summary(repaired)
     assert "描述性報告門檻" in ready
     assert "達門檻" in ready and "net_twd" not in ready
+
+
+def test_volume_stress_is_fingerprinted_and_keeps_performance_hidden(evidence):
+    before = gate.report(evidence, SYMBOLS, MONTHS, **WINDOW)
+    stressed = gate.report(evidence, SYMBOLS, MONTHS, max_participation_bps=100, **WINDOW)
+    assert stressed["evidence"]["recipe"]["max_participation_bps"] == 100
+    assert stressed["evidence"]["id"] != before["evidence"]["id"]
+    assert stressed["preflight"] == before["preflight"]
+    assert stressed["status"] == "insufficient_oos_coverage" and "out_of_sample" not in stressed
+    assert stressed["volume_stress"]["excluded_matched_signals_by_symbol"] == {"2303.TW": 4, "2330.TW": 4}
+    assert stressed == gate.report(evidence, SYMBOLS, MONTHS, max_participation_bps=100, **WINDOW)
+
+
+def test_staged_repair_reuses_participation_cap(staged_repair):
+    from scripts import verify_staged_twse_backfill as tool
+    _, active, stage, keep = staged_repair
+    previous = gate.report(active, SYMBOLS, MONTHS, max_participation_bps=100, **WINDOW)
+    repaired = tool.verify_backfill(previous, active, stage, existing_originals=keep)
+    assert repaired["evidence"]["recipe"] == previous["evidence"]["recipe"]
+    assert repaired["volume_stress"]["minimum_reported_volume_per_bar"] == 100000
+    assert repaired["status"] == "insufficient_oos_coverage"

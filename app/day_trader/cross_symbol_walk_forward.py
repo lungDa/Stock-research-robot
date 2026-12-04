@@ -1,8 +1,9 @@
 """Research-only leave-one-stock-out rolling exit validation."""
+from datetime import datetime
 from decimal import Decimal, ROUND_HALF_UP
 import re
 
-from app.day_trader.holding_periods import SHARES
+from app.day_trader.holding_periods import SHARES, WINDOW_BARS
 from app.day_trader.walk_forward import (
     BASELINE,
     DEFAULT_MIN_TRAIN_TRADES,
@@ -34,10 +35,37 @@ def _equal_weight_scores(train):
     return scores
 
 
+def minimum_bar_volume(max_participation_bps):
+    if max_participation_bps is None:
+        return None
+    if type(max_participation_bps) is not int or not 1 <= max_participation_bps <= 10000:
+        raise ValueError("max_participation_bps must be 1 to 10000 (or omitted)")
+    return (SHARES * 10000 + max_participation_bps - 1) // max_participation_bps
+
+
+def _apply_volume_stress(cohort, rows, bars, min_volume):
+    """Filter the same completed 60m window for all variants before ranking."""
+    index = {bar.timestamp: i for i, bar in enumerate(bars)}
+    kept = set()
+    for iso in cohort["signal_ends_utc"]:
+        ts = datetime.fromisoformat(iso)
+        start = index[ts] + 1
+        window = bars[start:start + WINDOW_BARS]
+        if len(window) == WINDOW_BARS and all(bar.volume >= min_volume for bar in window):
+            kept.add(ts)
+    excluded = cohort["matched_signals"] - len(kept)
+    return (
+        {**cohort, "matched_signals": len(kept), "excluded_volume_stress": excluded},
+        {name: [row for row in trades if datetime.fromisoformat(row["signal_end"]) in kept]
+         for name, trades in rows.items()},
+    )
+
+
 def cross_symbol_walk_forward(sessions_by_symbol, *, train_sessions=DEFAULT_TRAIN_SESSIONS,
                               test_sessions=DEFAULT_TEST_SESSIONS,
-                              min_train_trades=DEFAULT_MIN_TRAIN_TRADES):
+                              min_train_trades=DEFAULT_MIN_TRAIN_TRADES, max_participation_bps=None):
     """Pick exits on other stocks' prior sessions and test one fully held-out stock."""
+    min_volume = minimum_bar_volume(max_participation_bps)
     _validate_windows(train_sessions, test_sessions, min_train_trades)
     symbols = sorted(sessions_by_symbol)
     if len(symbols) < 2 or any(not re.fullmatch(r"[0-9]{4,6}[A-Z]?\.(TW|TWO)", s) for s in symbols):
@@ -49,9 +77,11 @@ def cross_symbol_walk_forward(sessions_by_symbol, *, train_sessions=DEFAULT_TRAI
     cohorts = {symbol: {} for symbol in symbols}
     for symbol in symbols:
         for day in common_days:
-            cohorts[symbol][day], daily[symbol][day] = _daily_strategies(
-                symbol, day, sessions_by_symbol[symbol][day]
-            )
+            bars = sessions_by_symbol[symbol][day]
+            cohort, rows = _daily_strategies(symbol, day, bars)
+            if min_volume is not None:
+                cohort, rows = _apply_volume_stress(cohort, rows, bars, min_volume)
+            cohorts[symbol][day], daily[symbol][day] = cohort, rows
 
     folds = []
     pooled = {symbol: ([], []) for symbol in symbols}
@@ -95,8 +125,17 @@ def cross_symbol_walk_forward(sessions_by_symbol, *, train_sessions=DEFAULT_TRAI
         })
 
     first_tail = min(len(common_days), train_sessions + test_sessions * len(folds))
+    volume_stress = {} if min_volume is None else {"volume_stress": {
+        "max_participation_bps": max_participation_bps,
+        "minimum_reported_volume_per_bar": min_volume,
+        "excluded_matched_signals_by_symbol": {
+            symbol: sum(cohorts[symbol][day]["excluded_volume_stress"] for day in common_days)
+            for symbol in symbols
+        },
+    }}
     return {
         "scope": "historical_cross_symbol_walk_forward",
+        **volume_stress,
         "tradable": False,
         "symbols": symbols,
         "baseline": BASELINE,

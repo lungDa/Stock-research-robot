@@ -6,6 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import urlencode
 
+from app.day_trader.cross_symbol_walk_forward import minimum_bar_volume
 from app.day_trader.walk_forward import (
     DEFAULT_MIN_TRAIN_TRADES, DEFAULT_TEST_SESSIONS, DEFAULT_TRAIN_SESSIONS,
 )
@@ -112,13 +113,15 @@ def _test_coverage(result):
 def report(inputs, symbols, months, *, train_sessions=DEFAULT_TRAIN_SESSIONS,
            test_sessions=DEFAULT_TEST_SESSIONS, min_train_trades=DEFAULT_MIN_TRAIN_TRADES,
            min_test_folds=DEFAULT_MIN_TEST_FOLDS, min_test_trades=DEFAULT_MIN_TEST_TRADES,
-           raw_manifest=None):
+           raw_manifest=None, max_participation_bps=None):
     limits = {"train_sessions": train_sessions, "test_sessions": test_sessions,
               "min_train_trades": min_train_trades, "min_test_folds": min_test_folds,
               "min_test_trades": min_test_trades}
     _validate_request(symbols, months, limits)
     symbols = sorted(symbols)
-    recipe = {"symbols": symbols, "months": list(months), **limits}
+    minimum_bar_volume(max_participation_bps)
+    stress_args = {} if max_participation_bps is None else {"max_participation_bps": max_participation_bps}
+    recipe = {"symbols": symbols, "months": list(months), **limits, **stress_args}
     with TemporaryDirectory(prefix="cross-symbol-evidence-") as work:
         frozen = Path(work)
         hashes, snapshot_errors = _freeze(inputs, frozen, symbols, months)
@@ -147,7 +150,7 @@ def report(inputs, symbols, months, *, train_sessions=DEFAULT_TRAIN_SESSIONS,
                     "reference_requests": _reference_requests(checked, symbols, months)}
         try:
             out = evaluate(frozen, symbols, months, train_sessions=train_sessions,
-                           test_sessions=test_sessions, min_train_trades=min_train_trades)
+                           test_sessions=test_sessions, min_train_trades=min_train_trades, **stress_args)
             if (out["tradable"] is not False or out["symbols"] != [f"{symbol}.TW" for symbol in symbols]
                     or out["common_dates_taipei"] != checked["common_dates_taipei"]):
                 raise ValueError("preflight and evaluator disagree on research scope or common dates")
@@ -163,6 +166,8 @@ def report(inputs, symbols, months, *, train_sessions=DEFAULT_TRAIN_SESSIONS,
     }
     shortages = {symbol: fields for symbol, fields in shortages.items() if fields}
     result["test_coverage_by_symbol"] = summaries
+    if stress_args:
+        result["volume_stress"] = out["volume_stress"]
     if shortages:
         return {**result, "status": "insufficient_oos_coverage", "below_reporting_threshold": shortages}
     return {**result, "status": "descriptive_report_ready", "out_of_sample": out}
@@ -178,13 +183,15 @@ def main(argv=None):
     parser.add_argument("--min-train-trades", type=int, default=DEFAULT_MIN_TRAIN_TRADES)
     parser.add_argument("--min-test-folds", type=int, default=DEFAULT_MIN_TEST_FOLDS)
     parser.add_argument("--min-test-trades", type=int, default=DEFAULT_MIN_TEST_TRADES)
+    parser.add_argument("--max-participation-bps", type=int,
+                        help="optional 1–10000 bps cap per reported volume bar in the common 60m window")
     parser.add_argument("--raw-manifest", type=Path, help="require and verify originals for every stock/month")
     args = parser.parse_args(argv)
     try:
         result = report(args.inputs, args.symbols, args.months, train_sessions=args.train_sessions,
                         test_sessions=args.test_sessions, min_train_trades=args.min_train_trades,
                         min_test_folds=args.min_test_folds, min_test_trades=args.min_test_trades,
-                        raw_manifest=args.raw_manifest)
+                        raw_manifest=args.raw_manifest, max_participation_bps=args.max_participation_bps)
     except ValueError as exc:
         parser.error(str(exc))
     print(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False))

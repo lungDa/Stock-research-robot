@@ -232,6 +232,15 @@ def csv_reference_identity(raw):
     return symbol, period
 
 
+_STOCK_DAY_NOTE_PREFIXES = (
+    "符號說明:+/-/X表示漲/跌/不比價",
+    "註記欄位有**者，表示",
+    "當日統計資訊含一般、零股、盤後定價、鉅額交易",
+    "ETF證券代號第六碼為K、M、S、C者",
+    "權證證券代號可重複使用",
+)
+
+
 def _csv_report(raw, symbol, month):
     title, fields, rows = _csv_records(raw)
     _identity(title, symbol, month)
@@ -243,7 +252,8 @@ def _csv_report(raw, symbol, month):
             if first.startswith(("說明", "備註", "註：", "註:")):
                 footer = True
                 continue
-            if footer and re.match(r"[0-9]{1,2}[.、．)]\s*\D", first):
+            if footer and (re.match(r"[0-9]{1,2}[.、．)]\s*\D", first)
+                           or first.startswith(_STOCK_DAY_NOTE_PREFIXES)):
                 continue
         if footer:
             raise ValueError("unexpected content after TWSE CSV footnotes")

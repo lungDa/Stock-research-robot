@@ -20,7 +20,8 @@ def _review_plan(previous):
     if not isinstance(evidence, dict) or not isinstance(evidence.get("recipe"), dict):
         raise ValueError("the previous report has no evidence recipe")
     recipe = evidence["recipe"]
-    if set(recipe) != {"symbols", "months", *LIMIT_NAMES}:
+    required = {"symbols", "months", *LIMIT_NAMES}
+    if not required <= recipe.keys() or recipe.keys() - required - {"max_participation_bps"}:
         raise ValueError("unexpected evidence recipe fields")
     symbols, months = recipe["symbols"], recipe["months"]
     if any(not isinstance(v, list) or any(not isinstance(x, str) for x in v) for v in (symbols, months)):
@@ -29,6 +30,11 @@ def _review_plan(previous):
         raise ValueError("the complete original manifest exceeds the batch limit")
     limits = {name: recipe[name] for name in LIMIT_NAMES}
     gate._validate_request(symbols, months, limits)
+    if "max_participation_bps" in recipe:
+        if recipe["max_participation_bps"] is None:
+            raise ValueError("invalid volume stress setting")
+        gate.minimum_bar_volume(recipe["max_participation_bps"])
+        limits["max_participation_bps"] = recipe["max_participation_bps"]
     scope = {(symbol, month) for symbol in symbols for month in months}
     if not repairs <= scope:
         raise ValueError("repair requests fall outside the evidence scope")
