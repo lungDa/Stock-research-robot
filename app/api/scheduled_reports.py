@@ -3,10 +3,13 @@ import hmac
 import logging
 import os
 import threading
-from datetime import datetime, timezone
-from app.db import put
-from fastapi import APIRouter, BackgroundTasks, Header, HTTPException
+from datetime import date, datetime, timezone
+from app.db import get, put
+from fastapi import APIRouter, BackgroundTasks, Header, HTTPException, Response
 from app.services.freshness import local_now
+from app.services.ranking_diagnostics import (
+    RANKING_COUNT_FIELDS, RANKING_RECORDED_OUTCOMES, RANKING_RECORDED_REASONS,
+)
 
 router = APIRouter()
 log = logging.getLogger(__name__)
@@ -86,13 +89,17 @@ def execute(slot, day):
     finally:
         _gate.release()
 
-@router.post("/internal/scheduled-reports/{slot}", status_code=202)
-def trigger(slot: str, tasks: BackgroundTasks, authorization: str = Header(default="")):
+def _authorize_scheduler(authorization):
     secret = os.getenv("REPORT_SCHEDULER_TOKEN", "")
     if len(secret) < 32:
         raise HTTPException(503, "Scheduler not configured")
     if not hmac.compare_digest(authorization.encode(), ("Bearer " + secret).encode()):
         raise HTTPException(401, "Unauthorized")
+
+
+@router.post("/internal/scheduled-reports/{slot}", status_code=202)
+def trigger(slot: str, tasks: BackgroundTasks, authorization: str = Header(default="")):
+    _authorize_scheduler(authorization)
     if slot not in DUE:
         raise HTTPException(404, "Unknown slot")
     now = local_now()
@@ -108,3 +115,69 @@ def trigger(slot: str, tasks: BackgroundTasks, authorization: str = Header(defau
         _gate.release()
         raise HTTPException(503, 'Scheduler storage unavailable')
     return {"status": "queued", "slot": slot}
+
+
+
+_RANKING_JOB_STATES = frozenset({'queued', 'running', 'expired', 'failed', 'attempt_finished'})
+_NO_STORE = {'Cache-Control': 'no-store'}
+
+
+def _public_job_status(record, slot, day):
+    view = {'slot': slot, 'date': day, 'state': 'unknown'}
+    if not isinstance(record, dict):
+        return view
+    state = record.get('state')
+    if isinstance(state, str) and state in _RANKING_JOB_STATES:
+        view['state'] = state
+    for name in ('queued_at', 'started_at', 'finished_at'):
+        raw = record.get(name)
+        if not isinstance(raw, str) or len(raw) > 40:
+            continue
+        try:
+            ts = datetime.fromisoformat(raw)
+            if ts.utcoffset() is not None:
+                view[name] = ts.astimezone(timezone.utc).isoformat()
+        except (ValueError, OverflowError):
+            pass
+
+    diag = record.get('ranking_diagnostic')
+    if (not isinstance(diag, dict) or diag.get('slot') != slot or diag.get('date') != day
+            or diag.get('source') != 'http_scheduler' or diag.get('mode') != 'send'):
+        return view
+    outcome = diag.get('outcome')
+    if not isinstance(outcome, str) or outcome not in RANKING_RECORDED_OUTCOMES:
+        return view
+    view['outcome'] = outcome
+    reason = diag.get('reason')
+    if isinstance(reason, str) and reason in RANKING_RECORDED_REASONS:
+        view['reason'] = reason
+    for name in RANKING_COUNT_FIELDS:
+        number = diag.get(name)
+        if type(number) is int and number >= 0:
+            view[name] = number
+    return view
+
+
+@router.get("/internal/scheduled-reports/{slot}/status", include_in_schema=False)
+def ranking_status(slot: str, response: Response, day: str | None = None,
+                   authorization: str = Header(default="")):
+    _authorize_scheduler(authorization)
+    if slot not in ('morning', 'evening'):
+        raise HTTPException(404, "Unknown ranking slot", headers=_NO_STORE)
+    if day is None:
+        day = local_now().date().isoformat()
+    else:
+        try:
+            if len(day) != 10 or date.fromisoformat(day).isoformat() != day:
+                raise ValueError("noncanonical date")
+        except ValueError:
+            raise HTTPException(400, "Expected day in YYYY-MM-DD", headers=_NO_STORE) from None
+    missing = object()
+    try:
+        record = get(f'jobs:scheduled_report:{day}:{slot}', missing)
+    except Exception:
+        raise HTTPException(503, "Scheduler storage unavailable", headers=_NO_STORE) from None
+    response.headers.update(_NO_STORE)
+    if record is missing:
+        return {'slot': slot, 'date': day, 'state': 'not_recorded'}
+    return _public_job_status(record, slot, day)
