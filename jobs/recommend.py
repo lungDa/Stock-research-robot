@@ -10,7 +10,7 @@ from app.channels.line import LineQuotaError,quota,push,push_message
 from app.config import settings
 from app.services.recommendation_flex import recommendation_flex
 from app.services.ranking_diagnostics import (
-    RANKING_COUNT_FIELDS, RANKING_FAILURE_REASONS, RANKING_STATUSES, retain_top10_acceptance,
+    RANKING_COUNT_FIELDS, RANKING_FAILURE_REASONS, RANKING_STATUSES, retain_github_latest, retain_top10_acceptance,
 )
 
 
@@ -76,14 +76,26 @@ def run_with_diagnostics(slot, *, source, dry_run=True, now=None, catch_up=False
     started = (now or local_now()).astimezone(TAIPEI)
     record = {'source': source, 'slot': slot, 'date': str(started.date()),
               'mode': 'preview' if dry_run else 'send'}
+    accepted = 0
+
+    def observe_top10_acceptance():
+        nonlocal accepted
+        accepted += 1
+
     try:
-        result = run(slot, dry_run=dry_run, now=started, catch_up=catch_up)
+        result = run(slot, dry_run=dry_run, now=started, catch_up=catch_up,
+                     observe_top10_acceptance=observe_top10_acceptance)
     except Exception as exc:
         code = exc.reason if isinstance(exc, RankingBlocked) else None
         reason = code if isinstance(code, str) and code in RANKING_FAILURE_REASONS else (
             'time_budget_exceeded' if isinstance(exc, TimeoutError) else 'unexpected_failure'
         )
-        _emit_attempt({**record, 'outcome': 'failed', 'reason': reason}, diagnostics)
+        record.update(outcome='failed', reason=reason)
+        if accepted and not dry_run:
+            record['top10_messages_accepted'] = accepted
+        _emit_attempt(record, diagnostics)
+        if 'top10_messages_accepted' in record:
+            retain_top10_acceptance(record, source=source, slot=slot, day=record['date'])
         raise
     outcome = result.get('status')
     if not isinstance(outcome, str) or outcome not in RANKING_STATUSES:
@@ -105,7 +117,7 @@ def _in_send_window(now, slot, catch_up):
     return start <= now.hour * 60 + now.minute < end
 
 
-def deliver(user,key,texts,dry_run,remaining,*,before_send=None):
+def deliver(user,key,texts,dry_run,remaining,*,before_send=None,on_accept=None):
     if dry_run:return remaining
     state=get(key)
     if state is None:
@@ -125,6 +137,8 @@ def deliver(user,key,texts,dry_run,remaining,*,before_send=None):
             receipt=_line_request('line_push_failed',push,user,entry['text'],entry['retry_key'])
         if isinstance(receipt,dict):
             entry['acceptance']=receipt
+            if on_accept is not None and receipt.get('delivery_status') == 'api_accepted_only':
+                on_accept()
         entry['sent']=True;remaining-=1;put(key,state)
     return remaining
 
@@ -164,7 +178,7 @@ def ranking_snapshots(target):
     return snapshots
 
 
-def run(slot,dry_run=True,now=None,catch_up=False):
+def run(slot,dry_run=True,now=None,catch_up=False,*,observe_top10_acceptance=None):
     now=(now or local_now()).astimezone(TAIPEI);today=now.date()
     if slot not in ('morning','evening'):raise ValueError('slot錯誤')
     if not dry_run and not _in_send_window(now, slot, catch_up):
@@ -175,8 +189,9 @@ def run(slot,dry_run=True,now=None,catch_up=False):
         if current.date() != today or not _in_send_window(current, slot, catch_up):
             raise RankingBlocked('send_window_expired', '排名報告已超過原發送時段')
 
-    def deliver_ranking(user, key, texts, preview, remaining):
-        return deliver(user, key, texts, preview, remaining, before_send=require_current_window)
+    def deliver_ranking(user, key, texts, preview, remaining, *, top10=False):
+        return deliver(user, key, texts, preview, remaining, before_send=require_current_window,
+                       on_accept=observe_top10_acceptance if top10 else None)
     init_db()
     if not is_session(today):return {'status':'closed','date':str(today)}
     with leased('recommendations:worker',seconds=840) as acquired:
@@ -224,7 +239,7 @@ def run(slot,dry_run=True,now=None,catch_up=False):
             for user in users:
                 key = f'recommendations:outbox:{today}:{slot}:{user}'
                 if get(key):
-                    remaining = deliver_ranking(user, key, [], False, remaining)
+                    remaining = deliver_ranking(user, key, [], False, remaining, top10=True)
                 else:
                     pending_users.append(user)
             users = pending_users
@@ -249,7 +264,7 @@ def run(slot,dry_run=True,now=None,catch_up=False):
             if time.monotonic()>deadline:raise TimeoutError('排名工作超過時間預算')
             key=f'recommendations:outbox:{today}:{slot}:{user}';pending=get(key)
             if pending and not dry_run:
-                remaining=deliver_ranking(user,key,[],False,remaining);continue
+                remaining=deliver_ranking(user,key,[],False,remaining,top10=True);continue
             items,coverage=collect(symbols,snapshots,target,user,deadline)
             # Market-only public stock codes, not a user's holdings or rules.
             # The bounded existing price worker can repair one missing quote
@@ -271,7 +286,7 @@ def run(slot,dry_run=True,now=None,catch_up=False):
             if not dry_run:
                 require_current_window()
             put('recommendations:'+('preview:' if dry_run else 'latest:')+user,report)
-            remaining=deliver_ranking(user,key,texts,dry_run,remaining)
+            remaining=deliver_ranking(user,key,texts,dry_run,remaining,top10=True)
             reports.append({'matched':report['matched'],'round':report['round'],'coverage':coverage,'messages':len(texts)})
         return _delivery_result(dry_run,reports,four_reports,initial_remaining,after_four,remaining,
                                 four_build_failed=four_build_failed)
@@ -287,9 +302,9 @@ def main(argv=None):
     slots = (['evening', 'morning'] if (now.hour, now.minute) >= (19, 30) else ['morning']) if catch_up else [args.slot]
     failed = False
     for slot in slots:
+        audit = {}
         try:
             started = (local_now() if catch_up else now).astimezone(TAIPEI)
-            audit = {}
             result = run_with_diagnostics(slot, source='github', dry_run=not args.send,
                                           now=started, catch_up=catch_up, diagnostics=audit)
             retain_top10_acceptance(audit, source='github', slot=slot, day=started.date().isoformat())
@@ -299,6 +314,9 @@ def main(argv=None):
         except Exception:
             # The diagnostic marker already contains a safe, categorized outcome.
             failed = True
+        finally:
+            if audit:
+                retain_github_latest(audit, slot=slot, started=started)
     return int(failed)
 
 

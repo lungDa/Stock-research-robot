@@ -3,7 +3,7 @@
 import logging
 from datetime import datetime, timezone
 
-from app.db import claim
+from app.db import claim, put
 
 RANKING_FAILURE_REASONS = frozenset({
     'line_quota_insufficient', 'line_quota_unavailable', 'line_quota_no_target_limit',
@@ -25,6 +25,7 @@ RANKING_RECORDED_REASONS = RANKING_FAILURE_REASONS | frozenset({
 })
 
 RANKING_ACCEPTANCE_PREFIX = "jobs:scheduled_report_acceptance:"
+GITHUB_RANKING_LATEST_PREFIX = "jobs:github_ranking_latest:"
 
 
 RANKING_SOURCES = ('http_scheduler', 'github')
@@ -37,12 +38,12 @@ def acceptance_key(slot, day):
 
 
 def retain_top10_acceptance(audit, *, source, slot, day, recorded_at=None):
-    """Keep one positive observation per Taipei date/slot across both schedulers."""
+    """Keep the first positive evidence, including an attempt that later failed."""
     count = audit.get('top10_messages_accepted')
     if (source not in RANKING_SOURCES or slot not in RANKING_SLOTS
             or audit.get('source') != source or audit.get('slot') != slot
             or audit.get('date') != day or audit.get('mode') != 'send'
-            or audit.get('outcome') != 'top10_api_accepted'
+            or audit.get('outcome') not in ('top10_api_accepted', 'failed')
             or type(count) is not int or count <= 0):
         return
     ts = recorded_at or datetime.now(timezone.utc)
@@ -55,3 +56,41 @@ def retain_top10_acceptance(audit, *, source, slot, day, recorded_at=None):
     except Exception:
         # Observability storage must not reclassify a LINE result or start a resend.
         log.warning('Top 10 acceptance record unavailable source=%s slot=%s', source, slot)
+
+
+def github_latest_key(slot, day):
+    return f'{GITHUB_RANKING_LATEST_PREFIX}{day}:{slot}'
+
+
+def safe_attempt_details(audit, *, source, slot, day):
+    """Project only recognized outcomes, reason codes and integer counters."""
+    if (not isinstance(audit, dict) or audit.get('source') != source or audit.get('slot') != slot
+            or audit.get('date') != day or audit.get('mode') != 'send'):
+        return {}
+    outcome = audit.get('outcome')
+    if not isinstance(outcome, str) or outcome not in RANKING_RECORDED_OUTCOMES:
+        return {}
+    details = {'outcome': outcome}
+    reason = audit.get('reason')
+    if isinstance(reason, str) and reason in RANKING_RECORDED_REASONS:
+        details['reason'] = reason
+    for name in RANKING_COUNT_FIELDS:
+        number = audit.get(name)
+        if type(number) is int and number >= 0:
+            details[name] = number
+    return details
+
+
+def retain_github_latest(audit, *, slot, started):
+    day = started.date().isoformat()
+    details = safe_attempt_details(audit, source='github', slot=slot, day=day)
+    if not details or slot not in RANKING_SLOTS:
+        return
+    finished = datetime.now(timezone.utc)
+    try:
+        put(github_latest_key(slot, day), {
+            'at': finished.timestamp(), 'started_at': started.isoformat(), 'finished_at': finished.isoformat(),
+            'diagnostic': {'source': 'github', 'mode': 'send', 'slot': slot, 'date': day, **details},
+        })
+    except Exception:
+        log.warning('Latest GitHub ranking record unavailable slot=%s', slot)

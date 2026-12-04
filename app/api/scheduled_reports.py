@@ -8,8 +8,7 @@ from app.db import get_many, put
 from fastapi import APIRouter, BackgroundTasks, Header, HTTPException, Response
 from app.services.freshness import local_now
 from app.services.ranking_diagnostics import (
-    RANKING_COUNT_FIELDS, RANKING_RECORDED_OUTCOMES, RANKING_RECORDED_REASONS,
-    RANKING_SOURCES, acceptance_key, retain_top10_acceptance,
+    RANKING_SOURCES, acceptance_key, github_latest_key, retain_top10_acceptance, safe_attempt_details,
 )
 
 router = APIRouter()
@@ -177,21 +176,21 @@ def _public_job_status(record, slot, day):
         if value is not None:
             view[name] = value
 
-    diag = record.get('ranking_diagnostic')
-    if (not isinstance(diag, dict) or diag.get('slot') != slot or diag.get('date') != day
-            or diag.get('source') != 'http_scheduler' or diag.get('mode') != 'send'):
-        return view
-    outcome = diag.get('outcome')
-    if not isinstance(outcome, str) or outcome not in RANKING_RECORDED_OUTCOMES:
-        return view
-    view['outcome'] = outcome
-    reason = diag.get('reason')
-    if isinstance(reason, str) and reason in RANKING_RECORDED_REASONS:
-        view['reason'] = reason
-    for name in RANKING_COUNT_FIELDS:
-        number = diag.get(name)
-        if type(number) is int and number >= 0:
-            view[name] = number
+    view.update(safe_attempt_details(record.get('ranking_diagnostic'),
+                                     source='http_scheduler', slot=slot, day=day))
+    return view
+
+
+def _public_github_latest(record, slot, day):
+    if not isinstance(record, dict):
+        return None
+    view = safe_attempt_details(record.get('diagnostic'), source='github', slot=slot, day=day)
+    if not view:
+        return None
+    for name in ('started_at', 'finished_at'):
+        timestamp = _public_timestamp(record.get(name))
+        if timestamp is not None:
+            view[name] = timestamp
     return view
 
 
@@ -211,8 +210,9 @@ def ranking_status(slot: str, response: Response, day: str | None = None,
             raise HTTPException(400, "Expected day in YYYY-MM-DD", headers=_NO_STORE) from None
     key = f'jobs:scheduled_report:{day}:{slot}'
     marker_key = acceptance_key(slot, day)
+    github_key = github_latest_key(slot, day)
     try:
-        records = get_many((key, marker_key))
+        records = get_many((key, marker_key, github_key))
     except Exception:
         raise HTTPException(503, "Scheduler storage unavailable", headers=_NO_STORE) from None
     response.headers.update(_NO_STORE)
@@ -221,4 +221,7 @@ def ranking_status(slot: str, response: Response, day: str | None = None,
     acceptance = _public_acceptance(records.get(marker_key), slot, day)
     if acceptance is not None:
         view['first_top10_acceptance'] = acceptance
+    github = _public_github_latest(records.get(github_key), slot, day)
+    if github is not None:
+        view['github_latest'] = github
     return view
