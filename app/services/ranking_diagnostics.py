@@ -18,3 +18,5 @@ RANKING_RECORDED_OUTCOMES = RANKING_STATUSES | frozenset({
 RANKING_RECORDED_REASONS = RANKING_FAILURE_REASONS | frozenset({
     'unexpected_failure', 'time_budget_exceeded', 'scheduler_preflight_failed',
 })
+
+RANKING_ACCEPTANCE_PREFIX = "jobs:scheduled_report_acceptance:"

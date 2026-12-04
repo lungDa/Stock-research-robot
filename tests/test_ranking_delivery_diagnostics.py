@@ -141,6 +141,7 @@ def scheduler_records(monkeypatch):
     monkeypatch.setattr(scheduled_reports, "local_now", lambda: NOW)
     monkeypatch.setattr(recommend, "local_now", lambda: NOW)
     monkeypatch.setattr(scheduled_reports, "put", bag.__setitem__)
+    monkeypatch.setattr(scheduled_reports, "claim", bag.setdefault)
     assert scheduled_reports._gate.acquire()
     return bag
 
