@@ -102,6 +102,7 @@ def test_quota_insufficient_retains_outbox_safety(monkeypatch):
 
 
 def test_real_worker_four_only_not_counted_as_top10(monkeypatch, capsys):
+    monkeypatch.setattr(recommend, "local_now", lambda: NOW)
     from app.day_trader import reporting
     store = {}
     monkeypatch.setattr(recommend, "init_db", lambda: None)
