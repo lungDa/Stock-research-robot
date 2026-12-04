@@ -10,7 +10,7 @@ from app.channels.line import LineQuotaError,quota,push,push_message
 from app.config import settings
 from app.services.recommendation_flex import recommendation_flex
 from app.services.ranking_diagnostics import (
-    RANKING_COUNT_FIELDS, RANKING_FAILURE_REASONS, RANKING_STATUSES, retain_top10_acceptance,
+    RANKING_COUNT_FIELDS, RANKING_FAILURE_REASONS, RANKING_STATUSES, retain_github_latest, retain_top10_acceptance,
 )
 
 
@@ -302,9 +302,9 @@ def main(argv=None):
     slots = (['evening', 'morning'] if (now.hour, now.minute) >= (19, 30) else ['morning']) if catch_up else [args.slot]
     failed = False
     for slot in slots:
+        audit = {}
         try:
             started = (local_now() if catch_up else now).astimezone(TAIPEI)
-            audit = {}
             result = run_with_diagnostics(slot, source='github', dry_run=not args.send,
                                           now=started, catch_up=catch_up, diagnostics=audit)
             retain_top10_acceptance(audit, source='github', slot=slot, day=started.date().isoformat())
@@ -314,6 +314,9 @@ def main(argv=None):
         except Exception:
             # The diagnostic marker already contains a safe, categorized outcome.
             failed = True
+        finally:
+            if audit:
+                retain_github_latest(audit, slot=slot, started=started)
     return int(failed)
 
 

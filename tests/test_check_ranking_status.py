@@ -188,3 +188,27 @@ def test_client_due_times_match_http_scheduler():
     assert {slot: (at.hour, at.minute) for slot, at in cli.DUE_TIMES.items()} == {
         slot: DUE[slot] for slot in ("morning", "evening")
     }
+
+
+def test_cli_shows_latest_github_failure_separately_from_first_evidence(monkeypatch, capsys):
+    response = respond("morning", github_latest={
+        "outcome": "failed", "top10_messages_accepted": 1, "finished_at": "2026-12-04T04:49:00+00:00",
+        "reason": "internal text not for display",
+    }, first_top10_acceptance={
+        "source": "github", "recorded_at": "2026-12-04T04:46:35+00:00", "messages_in_attempt": 2,
+    })
+    monkeypatch.setattr(cli, "build_opener", lambda *a: Opener([response]))
+    assert cli.main(["--day", DAY, "--slot", "morning"]) == 0
+    output = capsys.readouterr().out
+    assert "GitHub 最近一次排名：執行失敗｜本次確認 1 則 Top 10｜2026-12-04 12:49:00" in output
+    assert "首次記錄 LINE 受理：2026-12-04 12:46:35（台北）｜GitHub｜2 則" in output
+    assert "internal text" not in output
+
+
+def test_cli_does_not_hide_four_mode_failure_when_top10_accepted(monkeypatch, capsys):
+    response = respond("morning", github_latest={
+        "outcome": "top10_api_accepted", "top10_messages_accepted": 2, "four_build_failed": 1,
+    })
+    monkeypatch.setattr(cli, "build_opener", lambda *a: Opener([response]))
+    assert cli.main(["--day", DAY, "--slot", "morning"]) == 0
+    assert "LINE 已受理 Top 10｜本次確認 2 則 Top 10｜四模式建置失敗 1 項" in capsys.readouterr().out

@@ -4,7 +4,7 @@ from datetime import datetime,timezone
 from sqlalchemy import select,delete
 from app.db import init_db,Session,Document,Lease,ProviderBudget,get,put,leased
 from jobs.maintenance_guard import assert_writable
-from app.services.ranking_diagnostics import RANKING_ACCEPTANCE_PREFIX
+from app.services.ranking_diagnostics import GITHUB_RANKING_LATEST_PREFIX, RANKING_ACCEPTANCE_PREFIX
 
 RETENTION={
     'auth:start:':86400,'auth:flow:':86400,'auth:handoff:':86400,'auth:session:':86400,
@@ -15,6 +15,7 @@ RETENTION={
     'signal:slot:':7*86400,'event:':30*86400,'annual:request:':0,
     'watch_digest:outbox:':7*86400,'recommendations:outbox:':7*86400,'four_rankings:outbox:':7*86400,
     RANKING_ACCEPTANCE_PREFIX:30*86400,
+    GITHUB_RANKING_LATEST_PREFIX:30*86400,
 }
 
 

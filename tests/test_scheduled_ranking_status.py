@@ -60,7 +60,8 @@ def test_success_reads_one_scoped_pair_without_locks_or_side_effects(client, mon
         r = client.get(PATH, params={"day": "2026-11-24"}, headers=HEADERS)
         assert lock.locked()
     assert requested == [("jobs:scheduled_report:2026-11-24:evening",
-                          "jobs:scheduled_report_acceptance:2026-11-24:evening")]
+                          "jobs:scheduled_report_acceptance:2026-11-24:evening",
+                          "jobs:github_ranking_latest:2026-11-24:evening")]
     assert r.status_code == 200 and r.headers["cache-control"] == "no-store"
     assert r.json() == {"slot": "evening", "date": "2026-11-24", "state": "failed",
                         "started_at": "2026-11-24T11:31:17+00:00", "outcome": "failed",

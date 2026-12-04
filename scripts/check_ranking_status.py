@@ -90,6 +90,16 @@ def _query(slot, day, token, opener):
     return data
 
 
+def _taipei_timestamp(raw):
+    if not isinstance(raw, str) or len(raw) > 40:
+        return None
+    try:
+        when = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        return when.astimezone(TAIPEI) if when.utcoffset() is not None else None
+    except (ValueError, OverflowError):
+        return None
+
+
 def _marker_details(marker):
     if marker is None:
         return None
@@ -99,13 +109,9 @@ def _marker_details(marker):
     if (not isinstance(source, str) or source not in SOURCES or type(count) is not int or count < 1
             or not isinstance(raw, str) or len(raw) > 40):
         raise StatusError("首次受理紀錄格式有誤")
-    try:
-        when = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-        if when.utcoffset() is None:
-            raise ValueError
-        local = when.astimezone(TAIPEI)
-    except (ValueError, OverflowError):
-        raise StatusError("首次受理紀錄時間有誤") from None
+    local = _taipei_timestamp(raw)
+    if local is None:
+        raise StatusError("首次受理紀錄時間有誤")
     return local, SOURCES[source], count
 
 
@@ -134,6 +140,18 @@ def _format(slot, day, data):
     marker = _marker_details(data.get("first_top10_acceptance"))
     prefix = f"{day} {SLOTS[slot]}｜API 排程：{state}"
     lines = [f"{prefix}（{outcome}）" if outcome else prefix]
+    github = data.get("github_latest")
+    if isinstance(github, dict):
+        code = github.get("outcome")
+        description = OUTCOMES.get(code, "狀態未確認") if isinstance(code, str) else "狀態未確認"
+        counts = github.get("top10_messages_accepted")
+        detail = f"｜本次確認 {counts} 則 Top 10" if type(counts) is int and counts > 0 else ""
+        build_failed = github.get("four_build_failed")
+        if type(build_failed) is int and build_failed > 0:
+            detail += f"｜四模式建置失敗 {build_failed} 項"
+        ended = _taipei_timestamp(github.get("finished_at"))
+        when = f"｜{ended:%Y-%m-%d %H:%M:%S}（台北）" if ended is not None else ""
+        lines.append(f"  GitHub 最近一次排名：{description}{detail}{when}")
     if marker:
         recorded_at, source, count = marker
         lines.append(f"  首次記錄 LINE 受理：{recorded_at:%Y-%m-%d %H:%M:%S}（台北）｜{source}｜{count} 則"
