@@ -29,10 +29,48 @@ def push_message(user,message,key):
         raise ValueError('不支援的 LINE 訊息格式')
     return send('push',{'to':user,'messages':[message]},key)
 
+class LineQuotaError(RuntimeError):
+    """A quota decision could not be made safely from the LINE response."""
+
+    def __init__(self, reason, message):
+        super().__init__(message)
+        self.reason = reason
+
+
+def _quota_payload(response):
+    response.raise_for_status()
+    try:
+        if response.status_code != 200:
+            raise ValueError("unexpected HTTP status")
+        value = response.json()
+        if not isinstance(value, dict):
+            raise ValueError("expected object")
+        return value
+    except ValueError:
+        raise LineQuotaError("line_quota_invalid_response", "Invalid LINE quota response") from None
+
+
+def _quota_count(payload, field):
+    number = payload.get(field)
+    if type(number) is not int or number < 0:
+        raise LineQuotaError("line_quota_invalid_response", "Invalid LINE quota count")
+    return number
+
+
 def quota():
-    headers={'Authorization':'Bearer '+settings.line_token}
-    base='https://api.line.me/v2/bot/message/'
-    a=requests.get(base+'quota',headers=headers,timeout=(2,4)); a.raise_for_status()
-    b=requests.get(base+'quota/consumption',headers=headers,timeout=(2,4)); b.raise_for_status()
-    limit=a.json().get('value',0)
-    return max(0,limit-b.json().get('totalUsage',0)) if a.json().get('type')=='limited' else 0
+    """Return a verified numeric monthly balance; unknown balances block sends."""
+    if not settings.line_token:
+        raise LineQuotaError("line_quota_token_missing", "LINE quota token not configured")
+    headers = {'Authorization': 'Bearer ' + settings.line_token}
+    base = 'https://api.line.me/v2/bot/message/'
+    target = _quota_payload(requests.get(base + 'quota', headers=headers, timeout=(2, 4)))
+    kind = target.get('type')
+    if kind == 'none':
+        # No monthly target limit is not a numeric balance, a free allowance,
+        # or permission to relax the automated worker's spending guard.
+        raise LineQuotaError("line_quota_no_target_limit", "LINE did not specify a monthly target limit")
+    if kind != 'limited':
+        raise LineQuotaError("line_quota_invalid_response", "Unrecognized LINE quota type")
+    limit = _quota_count(target, 'value')
+    used = _quota_payload(requests.get(base + 'quota/consumption', headers=headers, timeout=(2, 4)))
+    return max(0, limit - _quota_count(used, 'totalUsage'))
