@@ -6,6 +6,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app.api import scheduled_reports as api
+from app.services import ranking_diagnostics
 from app.services.freshness import TAIPEI
 
 TOKEN = "s" * 40
@@ -114,7 +115,7 @@ def test_first_acceptance_survives_later_already_sent_and_failure(client, monkey
 
     monkeypatch.setattr(api, "_gate", threading.Lock())
     monkeypatch.setattr(api, "put", records.__setitem__)
-    monkeypatch.setattr(api, "claim", records.setdefault)
+    monkeypatch.setattr(ranking_diagnostics, "claim", records.setdefault)
     monkeypatch.setattr(api, "get_many", lambda keys: {key: records[key] for key in keys if key in records})
     monkeypatch.setattr(maintenance_guard, "assert_writable", lambda: None)
     monkeypatch.setattr(recommend, "run", run)
@@ -134,7 +135,7 @@ def test_first_acceptance_survives_later_already_sent_and_failure(client, monkey
 
 
 @pytest.mark.parametrize("patch", [
-    {"date": "2026-11-24"}, {"slot": "morning"}, {"source": "github"}, {"messages_in_attempt": 0},
+    {"date": "2026-11-24"}, {"slot": "morning"}, {"source": "unexpected"}, {"source": []}, {"messages_in_attempt": 0},
     {"messages_in_attempt": True}, {"recorded_at": "private"}, {"recorded_at": "2026-11-25T11:30:00"},
 ])
 def test_untrusted_acceptance_marker_is_ignored(client, monkeypatch, patch):

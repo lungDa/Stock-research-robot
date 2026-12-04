@@ -7,6 +7,7 @@ import pytest
 from requests import HTTPError
 
 from app.api import scheduled_reports
+from app.services import ranking_diagnostics
 from app.services.freshness import TAIPEI
 from jobs import recommend
 
@@ -141,7 +142,7 @@ def scheduler_records(monkeypatch):
     monkeypatch.setattr(scheduled_reports, "local_now", lambda: NOW)
     monkeypatch.setattr(recommend, "local_now", lambda: NOW)
     monkeypatch.setattr(scheduled_reports, "put", bag.__setitem__)
-    monkeypatch.setattr(scheduled_reports, "claim", bag.setdefault)
+    monkeypatch.setattr(ranking_diagnostics, "claim", bag.setdefault)
     assert scheduled_reports._gate.acquire()
     return bag
 

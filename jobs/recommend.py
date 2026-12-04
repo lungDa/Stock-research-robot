@@ -9,7 +9,9 @@ from app.services.multifactor import settings_for
 from app.channels.line import LineQuotaError,quota,push,push_message
 from app.config import settings
 from app.services.recommendation_flex import recommendation_flex
-from app.services.ranking_diagnostics import RANKING_COUNT_FIELDS, RANKING_FAILURE_REASONS, RANKING_STATUSES
+from app.services.ranking_diagnostics import (
+    RANKING_COUNT_FIELDS, RANKING_FAILURE_REASONS, RANKING_STATUSES, retain_top10_acceptance,
+)
 
 
 
@@ -286,8 +288,11 @@ def main(argv=None):
     failed = False
     for slot in slots:
         try:
+            started = (local_now() if catch_up else now).astimezone(TAIPEI)
+            audit = {}
             result = run_with_diagnostics(slot, source='github', dry_run=not args.send,
-                                          now=local_now() if catch_up else now, catch_up=catch_up)
+                                          now=started, catch_up=catch_up, diagnostics=audit)
+            retain_top10_acceptance(audit, source='github', slot=slot, day=started.date().isoformat())
             print(result, flush=True)
             if result.get("four_build_failed"):
                 failed = True
