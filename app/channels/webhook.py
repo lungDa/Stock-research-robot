@@ -27,7 +27,13 @@ def supported(event):
     if not isinstance(event, dict):
         return False
     source, message = event.get('source'), event.get('message')
-    return (isinstance(source, dict) and source.get('type') == 'user'
+    is_user = isinstance(source, dict) and source.get('type') == 'user'
+    is_group_alert = (isinstance(source, dict) and source.get('type') == 'group'
+                      and isinstance(source.get('groupId'), str) and bool(source['groupId'])
+                      and event.get('type') == 'message' and isinstance(message, dict)
+                      and message.get('type') == 'text' and isinstance(message.get('text'), str)
+                      and commands.is_price_alert_command(message['text']))
+    return ((is_user or is_group_alert)
             and isinstance(source.get('userId'), str) and bool(source['userId'])
             and isinstance(event.get('replyToken'), str) and bool(event['replyToken'])
             and isinstance(event.get('webhookEventId'), str) and bool(event['webhookEventId'])
@@ -78,8 +84,12 @@ def deliver(events):
                         started = True
                         stage = 'command'
                         try:
-                            response = commands.respond(event['source']['userId'],
-                                '開始使用' if event['type'] == 'follow' else event['message']['text'])
+                            if event['source']['type'] == 'group':
+                                response = commands.price_alert_response(event['source']['userId'],
+                                    event['message']['text'], group=True)
+                            else:
+                                response = commands.respond(event['source']['userId'],
+                                    '開始使用' if event['type'] == 'follow' else event['message']['text'])
                         except Exception as exc:
                             report(stage, exc)
                             response = TIMEOUT if isinstance(exc, (TimeoutError, requests.Timeout)) else COMMAND_FAILED
