@@ -37,12 +37,12 @@ def acceptance_key(slot, day):
 
 
 def retain_top10_acceptance(audit, *, source, slot, day, recorded_at=None):
-    """Keep one positive observation per Taipei date/slot across both schedulers."""
+    """Keep the first positive evidence, including an attempt that later failed."""
     count = audit.get('top10_messages_accepted')
     if (source not in RANKING_SOURCES or slot not in RANKING_SLOTS
             or audit.get('source') != source or audit.get('slot') != slot
             or audit.get('date') != day or audit.get('mode') != 'send'
-            or audit.get('outcome') != 'top10_api_accepted'
+            or audit.get('outcome') not in ('top10_api_accepted', 'failed')
             or type(count) is not int or count <= 0):
         return
     ts = recorded_at or datetime.now(timezone.utc)
