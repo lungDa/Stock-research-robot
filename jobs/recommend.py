@@ -9,18 +9,8 @@ from app.services.multifactor import settings_for
 from app.channels.line import LineQuotaError,quota,push,push_message
 from app.config import settings
 from app.services.recommendation_flex import recommendation_flex
+from app.services.ranking_diagnostics import RANKING_COUNT_FIELDS, RANKING_FAILURE_REASONS, RANKING_STATUSES
 
-RANKING_FAILURE_REASONS = frozenset({
-    'line_quota_insufficient', 'line_quota_unavailable', 'line_quota_no_target_limit',
-    'line_quota_invalid_response', 'line_quota_token_missing', 'line_push_failed',
-    'line_push_transport_uncertain', 'line_push_rate_or_quota_limited',
-    'line_push_auth_rejected', 'line_push_conflict_unconfirmed',
-    'line_push_server_uncertain', 'line_push_request_rejected',
-    'outbox_expired', 'send_window_expired', 'worker_busy', 'target_quotes_missing',
-})
-RANKING_STATUSES = frozenset({
-    'outside_send_window', 'closed', 'no_subscribers', 'already_sent', 'preview', 'sent', 'partial',
-})
 
 
 class RankingBlocked(RuntimeError):
@@ -96,7 +86,7 @@ def run_with_diagnostics(slot, *, source, dry_run=True, now=None, catch_up=False
     outcome = result.get('status')
     if not isinstance(outcome, str) or outcome not in RANKING_STATUSES:
         outcome = 'unknown'
-    for name in ('top10_messages_accepted', 'four_rank_messages_accepted', 'four_build_failed'):
+    for name in RANKING_COUNT_FIELDS:
         value = result.get(name)
         if type(value) is int and value >= 0:
             record[name] = value
