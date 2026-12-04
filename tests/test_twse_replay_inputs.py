@@ -255,3 +255,28 @@ def test_reference_only_date_remains_diagnostic_if_other_days_suffice(tmp_path, 
     check = result["symbols"]["2330"]["months"]["2024-04"]
     assert check["reference_without_intraday"] == ["2024-04-02"]
     assert check["intraday_without_reference"] == []
+
+
+@pytest.mark.parametrize("suffix", ["", '"113/05/31","100","102","98"\n', '"非預期內容"\n'])
+def test_cp950_stock_day_unnumbered_exchange_footnotes(tmp_path, suffix):
+    from scripts import prepare_twse_replay_inputs as importer
+    raw = (
+        '"113年05月 2002 中鋼 各日成交資訊"\n'
+        '"日期","開盤價","最高價","最低價"\n'
+        '"113/05/02","100","103","98"\n'
+        '"說明:"\n'
+        '"符號說明:+/-/X表示漲/跌/不比價"\n'
+        '"註記欄位有**者，表示本商品為測試。"\n'
+        '"當日統計資訊含一般、零股、盤後定價、鉅額交易"\n'
+        '"ETF證券代號第六碼為K、M、S、C者"\n'
+        '"權證證券代號可重複使用"\n' + suffix
+    ).encode("cp950")
+    url = "https://www.twse.com.tw/rwd/zh/afterTrading/STOCK_DAY?response=csv&date=20240501&stockNo=2002"
+    if suffix:
+        with pytest.raises(ValueError, match="unexpected content"):
+            importer.normalize_reference(raw, symbol="2002", period="2024-05", source=url, kind="csv")
+    else:
+        normalized, meta = importer.normalize_reference(
+            raw, symbol="2002", period="2024-05", source=url, kind="csv")
+        assert len(json.loads(normalized)["data"]) == 1
+        assert meta["raw_sha256"] == hashlib.sha256(raw).hexdigest()

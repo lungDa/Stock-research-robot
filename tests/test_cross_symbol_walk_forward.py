@@ -152,3 +152,40 @@ def test_validates_stock_scope_and_windows():
         cross.cross_symbol_walk_forward({A: {}, "AAPL": {}})
     with pytest.raises(ValueError, match="positive"):
         cross.cross_symbol_walk_forward({A: {}, B: {}}, train_sessions=0)
+
+
+def test_volume_stress_preserves_common_comparison_and_rejects_thin_future_window():
+    from dataclasses import replace
+    bars = sample()
+    d0 = bars[0].timestamp.date()
+    d1 = d0 + timedelta(days=1)
+    liquid = [replace(bar, volume=bar.volume * 1000) for bar in bars]
+    later = [replace(bar, timestamp=bar.timestamp + timedelta(days=1)) for bar in liquid]
+    thin_later = [*later[:-1], replace(later[-1], volume=99999)]
+    sessions = {A: {d0: liquid, d1: later}, B: {d0: liquid, d1: thin_later}}
+    config = {"train_sessions": 1, "test_sessions": 1, "min_train_trades": 1}
+    baseline = cross.cross_symbol_walk_forward(sessions, **config)
+    stressed = cross.cross_symbol_walk_forward(sessions, max_participation_bps=100, **config)
+    assert baseline["folds"][0]["held_out_results"][B]["test_matched_trades"] == 1
+    assert stressed["common_dates_taipei"] == baseline["common_dates_taipei"]
+    assert stressed["volume_stress"] == {
+        "max_participation_bps": 100, "minimum_reported_volume_per_bar": 100000,
+        "excluded_matched_signals_by_symbol": {A: 0, B: 1},
+    }
+    target = stressed["folds"][0]["held_out_results"]
+    assert target[B]["status"] == "no_matched_test_trades"
+    assert target[A]["status"] == "evaluated"
+    for key in ("0", "5", "10"):
+        assert target[A]["comparison"]["baseline"][key]["trades"] == 1
+        assert target[A]["comparison"]["selected"][key]["trades"] == 1
+        assert target[B]["comparison"]["selected"][key]["trades"] == 0
+
+
+@pytest.mark.parametrize("bad", [True, 0, -1, 10001, 10.0])
+def test_participation_requires_bounded_integer_bps(bad):
+    with pytest.raises(ValueError, match="1 to 10000"):
+        cross.minimum_bar_volume(bad)
+
+
+def test_participation_rounds_required_volume_up():
+    assert cross.minimum_bar_volume(3333) == 3001

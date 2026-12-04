@@ -633,3 +633,42 @@ summary. A valid report renders with exit code 0 even when the research
 status is blocked; use the original JSON or original command for
 machine-readable research decisions. No files or data are modified by
 the formatter itself.
+
+
+### P0 participation stress for Taiwan replay
+
+The guarded evidence command accepts `--max-participation-bps 100` for a
+1% per-bar participation stress assumption. For the existing 1,000-share size
+this requires at least 100,000 reported shares in **each** completed bar of
+the next 60-minute window. All exits, baseline, peer training and held-out
+tests use the same surviving signals. The output reports per-stock excluded
+matched signals, and freezes the cap in the evidence recipe. Omitting it keeps
+prior behavior and fingerprints. Staged backfill verification preserves the cap.
+
+This is a descriptive liquidity stress screen, not an executable trade rule:
+it uses post-signal volume from the entire fixed window, including bars after
+early exits, solely to keep the comparison on the same cohort. The historical
+archive volume is used as reported; daily TWSE OHLC and coverage checks do not
+certify each intraday volume print or its units. No order-book depth, queue
+priority, price-limit fill, or partial fills are inferred. The guarded report
+still suppresses performance when sample coverage fails.
+
+### Read-only P0 acceptance: 2024 May–June
+
+On 2026-12-04, the six original TWSE STOCK_DAY CSV files for 2002, 2303,
+2330 and both months were downloaded and verified against their normalized
+copies. Their live CSV footers include unnumbered descriptive notes; the importer
+now accepts only the known forms after the footer begins, and still refuses
+unexpected content or appended data rows.
+
+| Held-out stock | Baseline: valid folds / matched trades | 1% volume screen: valid folds / matched trades |
+| --- | ---: | ---: |
+| 2002 | 3 / 5 | 1 / 3 |
+| 2303 | 1 / 2 | 0 / 0 |
+| 2330 | 2 / 4 | 0 / 0 |
+
+The same 41 common sessions passed input verification in both runs. The standard
+3-fold, 20-trade gate was not met, so no performance or selected exit is published.
+The evidence IDs begin `44c31eed873a` (baseline) and `9ec2cf22280b2` (1% volume
+screen). Do not lower the gate to publish this sample; a separately predefined
+longer coverage window is needed.
