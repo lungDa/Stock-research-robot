@@ -1,6 +1,6 @@
 """交易日11:30/19:30排名，固定outbox及retry key防重送。"""
 import argparse,json,time,uuid
-from requests.exceptions import RequestException
+from requests.exceptions import ConnectionError, HTTPError, RequestException, Timeout
 from app.db import init_db,get,put,leased
 from app.services.freshness import local_now,TAIPEI
 from app.services.accounts import member_users,can_use_personal
@@ -16,12 +16,32 @@ class RankingBlocked(RuntimeError):
         self.reason = reason
 
 
+def _line_push_failure(exc):
+    if isinstance(exc, (Timeout, ConnectionError)):
+        return 'line_push_transport_uncertain'
+    if isinstance(exc, HTTPError) and exc.response is not None:
+        code = exc.response.status_code
+        if code == 429:
+            return 'line_push_rate_or_quota_limited'
+        if code in (401, 403):
+            return 'line_push_auth_rejected'
+        if code == 409:
+            return 'line_push_conflict_unconfirmed'
+        if 500 <= code < 600:
+            return 'line_push_server_uncertain'
+        if 400 <= code < 500:
+            return 'line_push_request_rejected'
+    return 'line_push_failed'
+
+
 def _line_request(reason, call, *args):
     try:
         return call(*args)
     except LineQuotaError as exc:
         raise RankingBlocked(exc.reason, "LINE quota could not be verified") from exc
     except (RequestException, RuntimeError) as exc:
+        if reason == 'line_push_failed':
+            reason = _line_push_failure(exc)
         raise RankingBlocked(reason, "LINE request did not complete") from exc
 
 
