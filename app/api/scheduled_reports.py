@@ -17,12 +17,38 @@ def stamp():
     return datetime.now(timezone.utc).isoformat()
 
 
+def _ranking_record(slot, day, outcome, reason):
+    return {'source': 'http_scheduler', 'slot': slot, 'date': day, 'mode': 'send',
+            'outcome': outcome, 'reason': reason}
+
+
+def _ranking_result(result, audit):
+    # Keep the existing status and scalar counters without copying report
+    # bodies, identifiers, or provider fields into the scheduled record.
+    from jobs.recommend import RANKING_STATUSES
+    status = result.get('status')
+    safe = {'status': status if isinstance(status, str) and status in RANKING_STATUSES else 'unknown'}
+    for key in ('top10_messages_accepted', 'four_rank_messages_accepted', 'four_build_failed'):
+        if key in audit:
+            safe[key] = audit[key]
+    for key in ('messages_sent', 'four_reports'):
+        number = result.get(key)
+        if type(number) is int and number >= 0:
+            safe[key] = number
+    return safe
+
+
 def execute(slot, day):
     key=f'jobs:scheduled_report:{day}:{slot}'
     started=stamp()
+    ranking = slot in ('morning', 'evening')
+    audit = {}
     try:
         if str(local_now().date()) != day:
-            put(key, {'state':'expired','finished_at':stamp()})
+            record = {'state':'expired','finished_at':stamp()}
+            if ranking:
+                record['ranking_diagnostic'] = _ranking_record(slot, day, 'expired_before_start', 'send_window_expired')
+            put(key, record)
             return
         put(key, {'state':'running','started_at':started})
         from jobs.maintenance_guard import assert_writable
@@ -39,12 +65,21 @@ def execute(slot, day):
             result = run()
         else:
             from jobs.recommend import run_with_diagnostics
-            result = run_with_diagnostics(slot, source='http_scheduler', dry_run=False, catch_up=True)
-        put(key, {'state':'attempt_finished','started_at':started,'finished_at':stamp(),'result':result})
-        log.info("Scheduled LINE job slot=%s result=%s", slot, result)
+            result = run_with_diagnostics(slot, source='http_scheduler', dry_run=False,
+                                          catch_up=True, diagnostics=audit)
+        record = {'state':'attempt_finished','started_at':started,'finished_at':stamp(),
+                  'result':_ranking_result(result, audit) if ranking else result}
+        if ranking:
+            record['ranking_diagnostic'] = audit
+        put(key, record)
+        log.info("Scheduled LINE job slot=%s result=%s", slot, record['result'])
     except (Exception, SystemExit) as exc:
         try:
-            put(key, {'state':'failed','started_at':started,'finished_at':stamp(),'error_type':type(exc).__name__})
+            record = {'state':'failed','started_at':started,'finished_at':stamp(),'error_type':type(exc).__name__}
+            if ranking:
+                record['ranking_diagnostic'] = audit or _ranking_record(
+                    slot, day, 'failed', 'scheduler_preflight_failed')
+            put(key, record)
         except Exception:
             pass
         log.warning("Scheduled LINE job slot=%s failed=%s", slot, type(exc).__name__)

@@ -104,3 +104,72 @@ def test_four_line_transport_failure_is_not_swallowed(worker, monkeypatch):
         recommend.run("evening", dry_run=False, now=NOW)
     assert exc.value.reason == "line_push_transport_uncertain"
     assert sent == ["four-mode report"]
+
+
+def test_slow_top10_build_crossing_taipei_midnight_cannot_send(worker, monkeypatch, capsys):
+    from datetime import timezone
+    store, pushes = worker
+    start = NOW.replace(hour=23, minute=59)
+    # 16:00 UTC on the same UTC day is midnight on the following Taipei day.
+    after = NOW.replace(hour=16, minute=0, tzinfo=timezone.utc)
+    clock = [start]
+    monkeypatch.setattr(recommend, "local_now", lambda: clock[0])
+    monkeypatch.setattr(reporting, "preferences", lambda user: {"enabled": False})
+
+    def slow(*args):
+        clock[0] = after
+        return [], {}
+
+    monkeypatch.setattr(recommend, "collect", slow)
+    with pytest.raises(recommend.RankingBlocked) as exc:
+        recommend.run_with_diagnostics("evening", source="http_scheduler", dry_run=False,
+                                       now=start, catch_up=True)
+    event = _event(capsys)
+    assert exc.value.reason == event["reason"] == "send_window_expired"
+    assert event["date"] == "2026-11-25"
+    assert pushes == [] and not store
+
+
+def test_midnight_between_two_pushes_preserves_first_acceptance_and_second_pending(worker, monkeypatch):
+    store, pushes = worker
+    start = NOW.replace(hour=23, minute=59)
+    clock = [start]
+    monkeypatch.setattr(recommend, "local_now", lambda: clock[0])
+    monkeypatch.setattr(reporting, "preferences", lambda user: {"enabled": False})
+    monkeypatch.setattr(recommend, "messages", lambda report: ["first", "second"])
+
+    def first_push(user, message, key):
+        pushes.append((message, key))
+        clock[0] = start.replace(day=26, hour=0, minute=0)
+        return {"delivery_status": "api_accepted_only"}
+
+    monkeypatch.setattr(recommend, "push", first_push)
+    with pytest.raises(recommend.RankingBlocked) as exc:
+        recommend.run("evening", dry_run=False, now=start, catch_up=True)
+    assert exc.value.reason == "send_window_expired"
+    entries = store["recommendations:outbox:2026-11-25:evening:test-person"]["messages"]
+    assert pushes == [("first", entries[0]["retry_key"])]
+    assert entries[0]["sent"] and not entries[1]["sent"]
+    assert entries[0]["acceptance"]["delivery_status"] == "api_accepted_only"
+
+
+@pytest.mark.parametrize("catch_up", [False, True])
+def test_existing_same_day_window_is_rechecked_after_build(worker, monkeypatch, catch_up):
+    store, pushes = worker
+    clock = [NOW]
+    monkeypatch.setattr(recommend, "local_now", lambda: clock[0])
+    monkeypatch.setattr(reporting, "preferences", lambda user: {"enabled": False})
+
+    def slow(*a):
+        clock[0] = NOW.replace(hour=20, minute=30)
+        return [], {}
+
+    monkeypatch.setattr(recommend, "collect", slow)
+    if catch_up:
+        assert recommend.run("evening", dry_run=False, now=NOW, catch_up=True)["status"] == "sent"
+        assert [text for text, key in pushes] == ["top10 report"]
+    else:
+        with pytest.raises(recommend.RankingBlocked) as exc:
+            recommend.run("evening", dry_run=False, now=NOW, catch_up=False)
+        assert exc.value.reason == "send_window_expired"
+        assert not pushes and not store

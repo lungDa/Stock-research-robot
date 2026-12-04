@@ -102,6 +102,7 @@ def test_quota_insufficient_retains_outbox_safety(monkeypatch):
 
 
 def test_real_worker_four_only_not_counted_as_top10(monkeypatch, capsys):
+    monkeypatch.setattr(recommend, "local_now", lambda: NOW)
     from app.day_trader import reporting
     store = {}
     monkeypatch.setattr(recommend, "init_db", lambda: None)
@@ -129,3 +130,76 @@ def test_real_worker_four_only_not_counted_as_top10(monkeypatch, capsys):
     assert event["top10_messages_accepted"] == 0
     assert event["outcome"] == "no_top10_message_accepted"
     assert "fixture message" not in json.dumps(event)
+
+
+@pytest.fixture
+def scheduler_records(monkeypatch):
+    from jobs import maintenance_guard
+    bag = {}
+    monkeypatch.setattr(maintenance_guard, "assert_writable", lambda: None)
+    monkeypatch.setattr(scheduled_reports, "_gate", threading.Lock())
+    monkeypatch.setattr(scheduled_reports, "local_now", lambda: NOW)
+    monkeypatch.setattr(recommend, "local_now", lambda: NOW)
+    monkeypatch.setattr(scheduled_reports, "put", bag.__setitem__)
+    assert scheduled_reports._gate.acquire()
+    return bag
+
+
+def test_scheduler_saves_sanitized_partial_outcome(monkeypatch, scheduler_records, caplog):
+    monkeypatch.setattr(recommend, "run", lambda *a, **kw: {
+        "status": "partial", "messages_sent": 2, "top10_messages_accepted": 2,
+        "four_rank_messages_accepted": 0, "four_build_failed": 1,
+        "reports": [{"body": "private-body", "user": "private-user"}],
+        "token": "private-token",
+    })
+    with caplog.at_level("INFO"):
+        scheduled_reports.execute("evening", "2026-11-25")
+    row = scheduler_records["jobs:scheduled_report:2026-11-25:evening"]
+    assert row["state"] == "attempt_finished" and row["result"]["status"] == "partial"
+    audit = row["ranking_diagnostic"]
+    assert audit["outcome"] == "top10_api_accepted" and audit["top10_messages_accepted"] == 2
+    assert audit["four_build_failed"] == 1
+    assert "private-" not in json.dumps(row) and "private-" not in caplog.text
+    assert not scheduled_reports._gate.locked()
+
+
+@pytest.mark.parametrize("reason,expected", [
+    ("send_window_expired", "send_window_expired"),
+    ("line_quota_insufficient", "line_quota_insufficient"),
+    ("line_push_transport_uncertain", "line_push_transport_uncertain"),
+    ("arbitrary-private-reason", "unexpected_failure"),
+])
+def test_scheduler_persists_only_allowlisted_failure_reason(monkeypatch, scheduler_records, reason, expected):
+    def fail(*a, **kw):
+        raise recommend.RankingBlocked(reason, "private-details")
+
+    monkeypatch.setattr(recommend, "run", fail)
+    scheduled_reports.execute("evening", "2026-11-25")
+    row = scheduler_records["jobs:scheduled_report:2026-11-25:evening"]
+    assert row["state"] == "failed" and row["ranking_diagnostic"]["reason"] == expected
+    assert "private" not in json.dumps(row)
+    assert not scheduled_reports._gate.locked()
+
+
+def test_expired_queued_ranking_records_reason_without_starting_worker(monkeypatch, scheduler_records):
+    monkeypatch.setattr(recommend, "run", lambda *a, **kw: pytest.fail("expired task must not run"))
+    scheduled_reports.execute("evening", "2026-11-24")
+    row = scheduler_records["jobs:scheduled_report:2026-11-24:evening"]
+    assert row["state"] == "expired"
+    assert row["ranking_diagnostic"]["outcome"] == "expired_before_start"
+    assert row["ranking_diagnostic"]["reason"] == "send_window_expired"
+
+
+def test_guard_failure_leaves_scheduler_preflight_reason(monkeypatch, scheduler_records):
+    from jobs import maintenance_guard
+
+    def guard():
+        raise SystemExit("private-details")
+
+    monkeypatch.setattr(maintenance_guard, "assert_writable", guard)
+    monkeypatch.setattr(recommend, "run", lambda *a, **kw: pytest.fail("guard must prevent ranking"))
+    scheduled_reports.execute("morning", "2026-11-25")
+    row = scheduler_records["jobs:scheduled_report:2026-11-25:morning"]
+    assert row["state"] == "failed"
+    assert row["ranking_diagnostic"]["reason"] == "scheduler_preflight_failed"
+    assert "private" not in json.dumps(row)

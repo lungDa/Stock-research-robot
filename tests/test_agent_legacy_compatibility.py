@@ -64,6 +64,7 @@ def test_legacy_ranking_after_shadow(monkeypatch,slot,hour,minute):
     monkeypatch.setattr(j,"quota",lambda:100)
     monkeypatch.setattr(j,"push",lambda *a:calls.append(a))
     now=datetime(2026,11,10,hour,minute,tzinfo=TAIPEI)
+    monkeypatch.setattr(j,"local_now",lambda:now)
     j.run(slot,False,now)
     key=f"recommendations:outbox:2026-11-10:{slot}:Ualice"
     before=deepcopy(get(key))

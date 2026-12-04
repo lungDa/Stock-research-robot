@@ -10,6 +10,19 @@ from app.channels.line import LineQuotaError,quota,push,push_message
 from app.config import settings
 from app.services.recommendation_flex import recommendation_flex
 
+RANKING_FAILURE_REASONS = frozenset({
+    'line_quota_insufficient', 'line_quota_unavailable', 'line_quota_no_target_limit',
+    'line_quota_invalid_response', 'line_quota_token_missing', 'line_push_failed',
+    'line_push_transport_uncertain', 'line_push_rate_or_quota_limited',
+    'line_push_auth_rejected', 'line_push_conflict_unconfirmed',
+    'line_push_server_uncertain', 'line_push_request_rejected',
+    'outbox_expired', 'send_window_expired', 'worker_busy', 'target_quotes_missing',
+})
+RANKING_STATUSES = frozenset({
+    'outside_send_window', 'closed', 'no_subscribers', 'already_sent', 'preview', 'sent', 'partial',
+})
+
+
 class RankingBlocked(RuntimeError):
     def __init__(self, reason, message):
         super().__init__(message)
@@ -58,11 +71,13 @@ def _delivery_result(dry_run, reports, four_reports, initial_remaining, after_fo
     }
 
 
-def _emit_attempt(record):
+def _emit_attempt(record, diagnostics):
+    if diagnostics is not None:
+        diagnostics.update(record)
     print(json.dumps({'event': 'ranking_delivery_attempt', **record}, sort_keys=True), flush=True)
 
 
-def run_with_diagnostics(slot, *, source, dry_run=True, now=None, catch_up=False):
+def run_with_diagnostics(slot, *, source, dry_run=True, now=None, catch_up=False, diagnostics=None):
     """Run the same worker once and log only allowlisted delivery metadata."""
     if source not in ('github', 'http_scheduler') or slot not in ('morning', 'evening'):
         raise ValueError("invalid ranking diagnostic scope")
@@ -72,13 +87,14 @@ def run_with_diagnostics(slot, *, source, dry_run=True, now=None, catch_up=False
     try:
         result = run(slot, dry_run=dry_run, now=started, catch_up=catch_up)
     except Exception as exc:
-        reason = exc.reason if isinstance(exc, RankingBlocked) else (
+        code = exc.reason if isinstance(exc, RankingBlocked) else None
+        reason = code if isinstance(code, str) and code in RANKING_FAILURE_REASONS else (
             'time_budget_exceeded' if isinstance(exc, TimeoutError) else 'unexpected_failure'
         )
-        _emit_attempt({**record, 'outcome': 'failed', 'reason': reason})
+        _emit_attempt({**record, 'outcome': 'failed', 'reason': reason}, diagnostics)
         raise
     outcome = result.get('status')
-    if outcome not in ('outside_send_window', 'closed', 'no_subscribers', 'already_sent', 'preview', 'sent', 'partial'):
+    if not isinstance(outcome, str) or outcome not in RANKING_STATUSES:
         outcome = 'unknown'
     for name in ('top10_messages_accepted', 'four_rank_messages_accepted', 'four_build_failed'):
         value = result.get(name)
@@ -87,19 +103,29 @@ def run_with_diagnostics(slot, *, source, dry_run=True, now=None, catch_up=False
     if outcome in ('sent', 'partial'):
         outcome = ('top10_api_accepted' if record.get('top10_messages_accepted', 0)
                    else 'no_top10_message_accepted')
-    _emit_attempt({**record, 'outcome': outcome})
+    _emit_attempt({**record, 'outcome': outcome}, diagnostics)
     return result
 
 
-def deliver(user,key,texts,dry_run,remaining):
+def _in_send_window(now, slot, catch_up):
+    start = 11 * 60 + 30 if slot == 'morning' else 19 * 60 + 30
+    end = 24 * 60 if catch_up else start + 60
+    return start <= now.hour * 60 + now.minute < end
+
+
+def deliver(user,key,texts,dry_run,remaining,*,before_send=None):
     if dry_run:return remaining
     state=get(key)
     if state is None:
+        if before_send is not None:
+            before_send()
         if remaining<len(texts)+5:raise RankingBlocked('line_quota_insufficient','LINE配額不足，排名報告未發送')
         state={'created_at':time.time(),'messages':[{'text':t,'retry_key':str(uuid.uuid4()),'sent':False} for t in texts]};put(key,state)
     if time.time()-state['created_at']>23*3600:raise RankingBlocked('outbox_expired','排名送出狀態逾期，停止重送')
     for entry in state['messages']:
         if entry['sent']:continue
+        if before_send is not None:
+            before_send()
         if remaining<=5:raise RankingBlocked('line_quota_insufficient','LINE配額不足，保留未確認訊息')
         if isinstance(entry['text'],dict):
             receipt=_line_request('line_push_failed',push_message,user,entry['text'],entry['retry_key'])
@@ -149,11 +175,16 @@ def ranking_snapshots(target):
 def run(slot,dry_run=True,now=None,catch_up=False):
     now=(now or local_now()).astimezone(TAIPEI);today=now.date()
     if slot not in ('morning','evening'):raise ValueError('slot錯誤')
-    if not dry_run:
-        start=(11,30) if slot=='morning' else (19,30);minute=now.hour*60+now.minute
-        end = 24*60 if catch_up else start[0]*60+start[1]+60
-        if not start[0]*60+start[1]<=minute<end:
-            return {'status': 'outside_send_window', 'date': str(today), 'slot': slot}
+    if not dry_run and not _in_send_window(now, slot, catch_up):
+        return {'status': 'outside_send_window', 'date': str(today), 'slot': slot}
+
+    def require_current_window():
+        current = local_now().astimezone(TAIPEI)
+        if current.date() != today or not _in_send_window(current, slot, catch_up):
+            raise RankingBlocked('send_window_expired', '排名報告已超過原發送時段')
+
+    def deliver_ranking(user, key, texts, preview, remaining):
+        return deliver(user, key, texts, preview, remaining, before_send=require_current_window)
     init_db()
     if not is_session(today):return {'status':'closed','date':str(today)}
     with leased('recommendations:worker',seconds=840) as acquired:
@@ -179,7 +210,7 @@ def run(slot,dry_run=True,now=None,catch_up=False):
             if time.monotonic()>deadline:raise TimeoutError('排名工作超過時間預算')
             four_key=f'four_rankings:outbox:{today}:{slot}:{user}'
             if get(four_key) and not dry_run:
-                remaining=deliver(user,four_key,[],False,remaining)
+                remaining=deliver_ranking(user,four_key,[],False,remaining)
                 continue
             try:
                 four_report=refresh_cached(user,str(target))
@@ -190,7 +221,7 @@ def run(slot,dry_run=True,now=None,catch_up=False):
                 four_build_failed+=1
                 continue
             if four_text:
-                remaining=deliver(user,four_key,[four_text],dry_run,remaining)
+                remaining=deliver_ranking(user,four_key,[four_text],dry_run,remaining)
                 four_reports+=1
         after_four=remaining
         if not users:
@@ -201,7 +232,7 @@ def run(slot,dry_run=True,now=None,catch_up=False):
             for user in users:
                 key = f'recommendations:outbox:{today}:{slot}:{user}'
                 if get(key):
-                    remaining = deliver(user, key, [], False, remaining)
+                    remaining = deliver_ranking(user, key, [], False, remaining)
                 else:
                     pending_users.append(user)
             users = pending_users
@@ -226,7 +257,7 @@ def run(slot,dry_run=True,now=None,catch_up=False):
             if time.monotonic()>deadline:raise TimeoutError('排名工作超過時間預算')
             key=f'recommendations:outbox:{today}:{slot}:{user}';pending=get(key)
             if pending and not dry_run:
-                remaining=deliver(user,key,[],False,remaining);continue
+                remaining=deliver_ranking(user,key,[],False,remaining);continue
             items,coverage=collect(symbols,snapshots,target,user,deadline)
             # Market-only public stock codes, not a user's holdings or rules.
             # The bounded existing price worker can repair one missing quote
@@ -245,8 +276,10 @@ def run(slot,dry_run=True,now=None,catch_up=False):
             flex=recommendation_flex(flex_items,settings.public_app_url)
             if flex is not None:
                 texts=[texts[0],flex]
+            if not dry_run:
+                require_current_window()
             put('recommendations:'+('preview:' if dry_run else 'latest:')+user,report)
-            remaining=deliver(user,key,texts,dry_run,remaining)
+            remaining=deliver_ranking(user,key,texts,dry_run,remaining)
             reports.append({'matched':report['matched'],'round':report['round'],'coverage':coverage,'messages':len(texts)})
         return _delivery_result(dry_run,reports,four_reports,initial_remaining,after_four,remaining,
                                 four_build_failed=four_build_failed)

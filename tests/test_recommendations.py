@@ -137,6 +137,7 @@ def setup_job(monkeypatch):
     from app.providers import taiwan_official,universe
     from jobs import refresh_universe
     monkeypatch.setattr(j,'is_session',lambda day:True)
+    monkeypatch.setattr(j,'local_now',lambda:datetime(2026,11,10,11,30,tzinfo=TAIPEI))
     monkeypatch.setattr(j,'member_users',lambda:['Ualice','Ubob'])
     monkeypatch.setattr(j,'can_use_personal',lambda u:True)
     m.enable('Ualice',True)
