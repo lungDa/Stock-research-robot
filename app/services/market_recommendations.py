@@ -2,7 +2,7 @@
 import copy,math,time
 from datetime import date,timedelta
 from app.db import get,put,get_many
-from app.services.multifactor import annual_rows,evaluate,settings_for,METRICS,config_hash
+from app.services.multifactor import annual_rows,evaluate,settings_for,config_hash
 from app.services.freshness import local_now
 from app.services.trading_calendar import calendar_snapshot
 
@@ -133,18 +133,34 @@ def collect(symbols,snapshots,target,user,deadline):
     return items,stats
 
 def messages(report):
-    stats=report['coverage'];round_=report['round'];items=report['items']
-    summary=(f"股海燈塔｜個人規則排名 {report['slot_label']}\n行情日 {report['target_date']}（收盤，非即時）\n母體 {stats['universe']}檔｜個股行情 {stats['stock_quotes']}檔\n必要資料足夠 {report['eligible']}檔｜符合 {report['matched']}檔｜列出 {len(items)}檔\n"+('母體來源部分涵蓋；' if report['universe_partial'] else '')+'資料缺漏者不算符合；排名限目前可評估範圍。\n'+(f'原條件零檔符合，逐輪放寬至第{round_}輪（每輪約10%）；找到符合即停止放寬，最多列10檔。\n' if round_ else '採原始個人規則；有符合即列實際數量，最多10檔，不為補足名額放寬。\n'))
-    missing = report.get('missing_markets', [])
+    items = report['items']
+    round_ = report['round']
+    summary = [
+        f"股海燈塔｜個人排名 {report['slot_label']}",
+        f"行情日 {report['target_date']}（收盤，非即時）",
+        f"可評估 {report['eligible']} 檔｜符合 {report['matched']} 檔｜列出 {len(items)} 檔",
+        "規則：必要條件全過並達買級，按分數取前 10；原條件無符合才放寬。",
+    ]
+    if round_:
+        summary.append(f"本次：原條件零檔符合，放寬至第 {round_} 輪。")
+    missing_labels = {'TW': '上市', 'TWO': '上櫃'}
+    missing = [missing_labels[m] for m in report.get('missing_markets', []) if m in missing_labels]
     if missing:
-        summary+='未涵蓋市場：'+'、'.join({'TW':'上市','TWO':'上櫃'}[m] for m in missing if m in ('TW','TWO'))+'（缺當日行情，非全市場排名）。\n'
-    if not items:summary+='目前無可推薦個股，不以缺資料或未達標股票湊數。\n'
-    summary+='本次門檻（期間不變）：\n'+'\n'.join(f"{METRICS[r['metric']]} {r['op']} {r['threshold']:g}（{r['years']}年，{'必要' if r['required'] else '加分'}）" for r in report['rules'] if r['enabled'])
-    summary+='\n同分依資料完整度、股票代號排序。規則篩選非報酬預測。'
-    result=[summary]
-    for i,d in enumerate(items,1):
-        r=d['rating'];missing=[x['label'] for x in r['checks'] if x['passed'] is None]
-        result.append(f"第{i}名｜{d['name']}（{d['symbol']}）\n{r['grade']}｜分數 {r['score']}｜完整度 {r['coverage']}%\n收盤日 {d['date']}｜TWD {d['price']:.2f}\n"+(f'採第{d["relaxation_round"]}輪放寬條件。\n' if d['relaxation_round'] else '符合原始規則。\n')+('加分項缺漏：'+'、'.join(missing)+'\n' if missing else '')+'依個人多因子規則篩選，非報酬保證。')
-    if any(len(m)>4900 for m in result):raise ValueError('排名訊息過長，停止發送')
+        summary.append('未涵蓋市場：' + '、'.join(missing) + '（非全市場）。')
+    elif report['universe_partial']:
+        summary.append('母體涵蓋不全，非全市場排名。')
+    if not items:
+        summary.append('目前無可推薦個股，不湊名額。')
+    summary.append('研究用，非報酬預測。')
+    result = ['\n'.join(summary)]
+    for i, d in enumerate(items, 1):
+        rating = d['rating']
+        row = (f"第{i}名｜{d['name']}（{d['symbol']}）\n"
+               f"{rating['grade']}｜分數 {rating['score']}｜完整度 {rating['coverage']}%\n"
+               f"收盤日 {d['date']}｜TWD {d['price']:.2f}")
+        if any(c['passed'] is None for c in rating['checks']):
+            row += '\n部分加分資料缺漏。'
+        result.append(row)
+    if any(len(m) > 4900 for m in result):
+        raise ValueError('排名訊息過長，停止發送')
     return result
-

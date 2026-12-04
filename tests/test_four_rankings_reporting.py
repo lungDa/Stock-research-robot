@@ -8,7 +8,8 @@ def test_missing_report_does_not_send():
 
 def test_empty_lists_report_data_gap_not_fake_top_ten():
     text=summary({"as_of":"2026-11-11","rankings":{}})
-    assert text.count("資料不足，暫不排名")==4
+    assert text.count("資料不足，暫不排名")==1
+    assert "綜合、長期、波段、當沖：資料不足，暫不排名" in text
     assert "研究用途" in text
 
 
@@ -50,3 +51,13 @@ def test_four_only_subscriber_generates_report_without_market_fetch(monkeypatch)
     assert result['four_reports']==1
     assert result['reports']==[]
 
+
+
+def test_compact_four_mode_summary_retains_ranked_order_and_scope():
+    text = summary({'as_of': '2026-11-11', 'scope': 'personal_watchlist',
+                    'rankings': {'combined': [{'symbol': '2330.TW'}, {'symbol': '2412.TW'}],
+                                 'long_term': [{'symbol': '2002.TW'}]}})
+    assert text == ('股海燈塔｜四模式研究排名\n行情日 2026-11-11\n僅個人追蹤清單，非全市場。\n'
+                    '綜合：1.2330.TW、2.2412.TW\n長期：1.2002.TW\n波段、當沖：資料不足，暫不排名。\n'
+                    '規則：綜合看基本面與日線，長期重基本面，波段／當沖需已核驗分鐘行情。\n'
+                    '研究用途，非即時報價、不作下單建議。')
