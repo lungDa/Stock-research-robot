@@ -19,10 +19,10 @@ def menu():
     bubbles=[]
     for title,items in GROUPS:
         content=[{'type':'text','text':title,'weight':'bold','size':'lg','color':'#123B50'},
-            {'type':'text','text':'左右滑動查看全部功能；個人功能需先LINE綁定並改密碼。','wrap':True,'size':'xs','color':'#687983'}]
+            {'type':'text','text':'滑動看更多。個人功能需先綁定。','wrap':True,'size':'xs','color':'#687983'}]
         content += [{'type':'button','height':'sm','style':'link','action':action(label,cmd,cmd in WEB)} for label,cmd in items]
         bubbles.append({'type':'bubble','size':'mega','body':{'type':'box','layout':'vertical','spacing':'sm','contents':content}})
-    return {'type':'flex','altText':'股海燈塔完整功能：查詢、追蹤、分級、選股、通知、綁定與個人設定',
+    return {'type':'flex','altText':'股海燈塔功能選單',
             'contents':{'type':'carousel','contents':bubbles}}
 
 def quick_reply():
