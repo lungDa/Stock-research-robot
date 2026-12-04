@@ -259,3 +259,24 @@ def test_one_market_unavailable_is_explicitly_partial(monkeypatch):
     report=get('recommendations:preview:Ualice')
     assert report['universe_partial'] and report['missing_markets']==['TWO']
     assert '未涵蓋市場：上櫃' in m.messages(report)[0]
+
+
+def test_compact_text_ranking_keeps_order_date_scope_and_missing_data_without_rules_dump():
+    items = [
+        {'name': '測試甲', 'symbol': '2412.TW', 'date': '2026-11-09', 'price': 100,
+         'relaxation_round': 1, 'rating': {'grade': '買', 'score': 80, 'coverage': 75,
+             'checks': [{'label': '可選財報欄位', 'passed': None}]}},
+        {'name': '測試乙', 'symbol': '2330.TW', 'date': '2026-11-09', 'price': 200,
+         'relaxation_round': 1, 'rating': {'grade': '觀望', 'score': 70, 'coverage': 100,
+             'checks': [{'label': '完整資料', 'passed': True}]}},
+    ]
+    report = {'items': items, 'round': 1, 'slot_label': '19:30', 'target_date': '2026-11-09',
+              'eligible': 3, 'matched': 2, 'universe_partial': True, 'missing_markets': ['TWO'],
+              'rules': [{'metric': 'eps_latest', 'threshold': 12345, 'enabled': True}]}
+    heading, first, second = m.messages(report)
+    assert len(heading) < 230 and heading.count('規則：') == 1
+    assert '行情日 2026-11-09' in heading and '放寬至第 1 輪' in heading
+    assert '未涵蓋市場：上櫃' in heading and '12345' not in heading
+    assert first.startswith('第1名｜測試甲（2412.TW）') and '部分加分資料缺漏' in first
+    assert second.startswith('第2名｜測試乙（2330.TW）') and '缺漏' not in second
+    assert '非報酬預測' in heading and '非報酬' not in first + second

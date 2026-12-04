@@ -74,12 +74,22 @@ def refresh_cached(user, target_date=None):
 
 def summary(report):
     if not report or not report.get("as_of"):return None
-    lines=["股海燈塔｜四模式研究排名", "資料時間："+str(report["as_of"])]
-    if report.get('scope_label'):lines.append(report['scope_label'])
-    for mode,label in LABELS.items():
-        rows=report.get("rankings",{}).get(mode,[])
-        lines.append(label+"前10："+("、".join(str(i+1)+"."+r["symbol"] for i,r in enumerate(rows[:10])) if rows else "資料不足，暫不排名"))
-    lines.append("研究用途；非即時報價、非下單建議。")
+    lines = ["股海燈塔｜四模式研究排名", "行情日 " + str(report["as_of"])]
+    if report.get("scope") == "personal_watchlist":
+        lines.append("僅個人追蹤清單，非全市場。")
+    elif report.get("scope_label"):
+        lines.append(report["scope_label"])
+    missing = []
+    for mode, label in LABELS.items():
+        rows = report.get("rankings", {}).get(mode, [])
+        if rows:
+            lines.append(label + "：" + "、".join(f"{i}.{row['symbol']}" for i, row in enumerate(rows[:10], 1)))
+        else:
+            missing.append(label)
+    if missing:
+        lines.append('、'.join(missing) + '：資料不足，暫不排名。')
+    lines.append("規則：綜合看基本面與日線，長期重基本面，波段／當沖需已核驗分鐘行情。")
+    lines.append("研究用途，非即時報價、不作下單建議。")
     text="\n".join(lines)
     if len(text)>4900:raise ValueError("LINE message too long")
     return text

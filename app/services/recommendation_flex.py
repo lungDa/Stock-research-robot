@@ -40,8 +40,7 @@ def recommendation_flex(items,app_url):
                 'body':{'type':'box','layout':'vertical','spacing':'md','contents':[
                     {'type':'text','text':f'第 {index} 名｜{label}','weight':'bold','size':'md','wrap':True},
                     {'type':'text','text':symbol,'size':'sm','color':'#666666'},
-                    {'type':'text','text':f'規則分數：{score}｜放寬輪次：{tier}','size':'sm','wrap':True},
-                    {'type':'text','text':'資料不足或放寬條件不代表保證報酬','size':'xs','wrap':True,'color':'#777777'}]},
+                    {'type':'text','text':f'分數：{score}｜放寬輪次：{tier}','size':'sm','wrap':True}]},
                 'footer':{'type':'box','layout':'vertical','spacing':'sm','contents':[
                     {'type':'button','style':'primary','action':{'type':'uri','label':'詳細分析','uri':detail}},
                     {'type':'button','style':'secondary','action':{'type':'uri','label':'開啟股海燈塔','uri':origin}}]}}
