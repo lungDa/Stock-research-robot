@@ -5,7 +5,7 @@ from app.services.watchlist import add,remove,watches,toggle,subscribed
 from app.services.research import cached_quote
 from app.services.accounts import can_use_personal
 from app.services.multifactor import rated,settings_for,rated_many
-from app.services import assistant
+from app.services import assistant, price_alerts
 from app.db import get
 from app.services.freshness import format_updated_at, local_now
 from app.channels.assistant_menu import menu,quick_reply,app_url
@@ -159,7 +159,43 @@ def handle(user,text):
     return '看不懂這句。可輸入股票代號，或點「全部功能」。'
 
 
+_ALERT_HELP = '設定：股價提醒 2330 上限 1000 下限 900\n查詢：查股價提醒\n取消：股價提醒 2330 取消'
+_ALERT_PAUSED = '即時行情尚未接通，不會推播。'
+
+
+def is_price_alert_command(text):
+    return price_alerts.is_command(unicodedata.normalize('NFKC', text))
+
+
+def price_alert_response(user, text, *, group=False):
+    if not can_use_personal(user):
+        return '請先私訊股海燈塔並完成 LINE 綁定。' if group else login_help()
+    try:
+        action, argument, changes = price_alerts.parse_command(unicodedata.normalize('NFKC', text))
+        if action == 'help' or (group and action == 'list'):
+            return '請私訊股海燈塔查看提醒設定。' if group else _ALERT_HELP
+        if action == 'list':
+            rules = price_alerts.list_rules(user)
+            if argument:
+                symbol = resolve(argument)
+                rules = {symbol: rules[symbol]} if symbol in rules else {}
+            parts = [f"{assistant.display_symbol(symbol)}｜" + '｜'.join(
+                f"{label} {rule[key]}" for key, label in (('upper', '上限'), ('lower', '下限')) if key in rule)
+                for symbol, rule in rules.items()]
+            return '\n'.join([*(parts or ['沒有股價提醒。']), _ALERT_PAUSED])
+        symbol = resolve(argument)
+        if action == 'set':
+            price_alerts.change_rule(user, symbol, updates=changes)
+            return '已儲存個人設定，請私訊查詢。' if group else f"已儲存 {assistant.display_symbol(symbol)} 股價提醒。\n{_ALERT_PAUSED}"
+        price_alerts.change_rule(user, symbol, remove=changes.get('side'), remove_all=changes.get('side') is None)
+        return '已更新個人提醒，請私訊查詢。' if group else f"已更新 {assistant.display_symbol(symbol)} 股價提醒。"
+    except ValueError as exc:
+        return '未完成設定，請私訊確認格式與追蹤狀態。' if group else str(exc)
+
+
 def respond(user,text):
+    if is_price_alert_command(text):
+        return {'type':'text','text':price_alert_response(user, text)[:4900],'quickReply':quick_reply()}
     command,_=parse(text)
     if command=='功能選單':return menu()
     try:result=handle(user,text)
