@@ -4,17 +4,21 @@ import logging
 import os
 import threading
 from datetime import date, datetime, timezone
-from app.db import claim, get_many, put
+from app.db import get_many, put
 from fastapi import APIRouter, BackgroundTasks, Header, HTTPException, Response
 from app.services.freshness import local_now
 from app.services.ranking_diagnostics import (
-    RANKING_ACCEPTANCE_PREFIX, RANKING_COUNT_FIELDS, RANKING_RECORDED_OUTCOMES, RANKING_RECORDED_REASONS,
+    RANKING_COUNT_FIELDS, RANKING_RECORDED_OUTCOMES, RANKING_RECORDED_REASONS,
+    RANKING_SOURCES, acceptance_key, retain_top10_acceptance,
 )
 
 router = APIRouter()
 log = logging.getLogger(__name__)
 _gate = threading.Lock()
 DUE = {"morning": (11, 30), "watch": (18, 17), "prepare": (18, 40), "evening": (19, 30)}
+_TRIGGER_TOKEN = 'REPORT_SCHEDULER_TOKEN'
+_STATUS_TOKEN = 'REPORT_STATUS_TOKEN'
+_NO_STORE = {'Cache-Control': 'no-store'}
 
 def stamp():
     return datetime.now(timezone.utc).isoformat()
@@ -39,25 +43,6 @@ def _ranking_result(result, audit):
         if type(number) is int and number >= 0:
             safe[key] = number
     return safe
-
-
-def _acceptance_key(slot, day):
-    return f'{RANKING_ACCEPTANCE_PREFIX}{day}:{slot}'
-
-
-def _retain_top10_acceptance(audit, slot, day, finished_at):
-    count = audit.get('top10_messages_accepted')
-    if (audit.get('outcome') != 'top10_api_accepted' or audit.get('date') != day
-            or audit.get('slot') != slot or audit.get('source') != 'http_scheduler'
-            or audit.get('mode') != 'send' or type(count) is not int or count <= 0):
-        return
-    # An immutable one-per-slot/day marker survives subsequent retries and
-    # scheduler restarts without combining counts from separate attempts.
-    claim(_acceptance_key(slot, day), {
-        'source': 'http_scheduler', 'date': day, 'slot': slot,
-        'recorded_at': finished_at, 'at': datetime.fromisoformat(finished_at).timestamp(),
-        'messages_in_attempt': count,
-    })
 
 
 def execute(slot, day):
@@ -93,7 +78,8 @@ def execute(slot, day):
                   'result':_ranking_result(result, audit) if ranking else result}
         if ranking:
             record['ranking_diagnostic'] = audit
-            _retain_top10_acceptance(audit, slot, day, record['finished_at'])
+            retain_top10_acceptance(audit, source='http_scheduler', slot=slot, day=day,
+                                    recorded_at=datetime.fromisoformat(record['finished_at']))
         put(key, record)
         log.info("Scheduled LINE job slot=%s result=%s", slot, record['result'])
     except (Exception, SystemExit) as exc:
@@ -109,12 +95,27 @@ def execute(slot, day):
     finally:
         _gate.release()
 
-def _authorize_scheduler(authorization):
-    secret = os.getenv("REPORT_SCHEDULER_TOKEN", "")
+def _authorize(authorization, secret, *, not_configured, headers=None):
     if len(secret) < 32:
-        raise HTTPException(503, "Scheduler not configured")
-    if not hmac.compare_digest(authorization.encode(), ("Bearer " + secret).encode()):
-        raise HTTPException(401, "Unauthorized")
+        raise HTTPException(503, not_configured, headers=headers)
+    if not hmac.compare_digest(authorization.encode(), ('Bearer ' + secret).encode()):
+        raise HTTPException(401, 'Unauthorized', headers=headers)
+
+
+def _authorize_scheduler(authorization):
+    _authorize(authorization, os.getenv(_TRIGGER_TOKEN, ''),
+               not_configured='Scheduler not configured')
+
+
+def _authorize_status(authorization):
+    secret = os.getenv(_STATUS_TOKEN, '')
+    trigger_secret = os.getenv(_TRIGGER_TOKEN, '')
+    # Fail closed for the read route if the operator accidentally reuses
+    # the write credential; do not change existing POST authorization.
+    if hmac.compare_digest(secret.encode(), trigger_secret.encode()):
+        secret = ''
+    _authorize(authorization, secret, not_configured='Ranking status not configured',
+               headers=_NO_STORE)
 
 
 @router.post("/internal/scheduled-reports/{slot}", status_code=202)
@@ -139,7 +140,6 @@ def trigger(slot: str, tasks: BackgroundTasks, authorization: str = Header(defau
 
 
 _RANKING_JOB_STATES = frozenset({'queued', 'running', 'expired', 'failed', 'attempt_finished'})
-_NO_STORE = {'Cache-Control': 'no-store'}
 
 
 def _public_timestamp(raw):
@@ -155,13 +155,13 @@ def _public_timestamp(raw):
 
 
 def _public_acceptance(record, slot, day):
-    if (not isinstance(record, dict) or record.get('source') != 'http_scheduler'
+    if (not isinstance(record, dict) or record.get('source') not in RANKING_SOURCES
             or record.get('date') != day or record.get('slot') != slot):
         return None
     count = record.get('messages_in_attempt')
     at = _public_timestamp(record.get('recorded_at'))
     if type(count) is int and count > 0 and at is not None:
-        return {'recorded_at': at, 'messages_in_attempt': count}
+        return {'recorded_at': at, 'messages_in_attempt': count, 'source': record['source']}
     return None
 
 
@@ -198,7 +198,7 @@ def _public_job_status(record, slot, day):
 @router.get("/internal/scheduled-reports/{slot}/status", include_in_schema=False)
 def ranking_status(slot: str, response: Response, day: str | None = None,
                    authorization: str = Header(default="")):
-    _authorize_scheduler(authorization)
+    _authorize_status(authorization)
     if slot not in ('morning', 'evening'):
         raise HTTPException(404, "Unknown ranking slot", headers=_NO_STORE)
     if day is None:
@@ -210,15 +210,15 @@ def ranking_status(slot: str, response: Response, day: str | None = None,
         except ValueError:
             raise HTTPException(400, "Expected day in YYYY-MM-DD", headers=_NO_STORE) from None
     key = f'jobs:scheduled_report:{day}:{slot}'
-    acceptance_key = _acceptance_key(slot, day)
+    marker_key = acceptance_key(slot, day)
     try:
-        records = get_many((key, acceptance_key))
+        records = get_many((key, marker_key))
     except Exception:
         raise HTTPException(503, "Scheduler storage unavailable", headers=_NO_STORE) from None
     response.headers.update(_NO_STORE)
     view = (_public_job_status(records[key], slot, day) if key in records
             else {'slot': slot, 'date': day, 'state': 'not_recorded'})
-    acceptance = _public_acceptance(records.get(acceptance_key), slot, day)
+    acceptance = _public_acceptance(records.get(marker_key), slot, day)
     if acceptance is not None:
         view['first_top10_acceptance'] = acceptance
     return view

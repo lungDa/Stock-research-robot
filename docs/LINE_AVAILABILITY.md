@@ -104,8 +104,8 @@ outbox；已啟用的 Top 10 照舊走自己的資料、配額與發送檢查。
 ## 用既有授權查詢排程結果（Phase 25）
 
 管理端可以呼叫 `GET /internal/scheduled-reports/evening/status?day=YYYY-MM-DD`，
-附既有的排程 Bearer 授權。也支援 `morning`，日期省略時使用
-查詢當下的台北日期。這個入口只讀一筆 HTTP 排程紀錄，不執行
+附專用的唯讀 Bearer 授權（見 Phase 28）。也支援 `morning`，日期省略時使用
+查詢當下的台北日期。這個入口只讀該時段的 HTTP 狀態和首次受理紀錄，不執行
 工作、不取 LINE 內容、不寫入資料庫，也不透過快取提供結果。
 
 `not_recorded` 只代表沒有該時段的 HTTP 紀錄，不代表沒送；
@@ -119,6 +119,33 @@ GitHub 備援可能已處理，需對照該次 GitHub 日誌。找到的紀錄
 `first_top10_acceptance`：該日、該時段首次記錄到 Top 10
 訊息獲 LINE API 受理的時間，以及該次受理則數。後續重試
 即使「已處理」或失敗，也不會覆蓋它。受理不等於送達、已讀，
-也不表示整份報告已送完。此紀錄不會重建舊資料、不涵蓋 GitHub
-備援；若執行在結束前中斷，也可能沒有紀錄。首次受理紀錄由
-既有清理工作保留 30 天。
+也不表示整份報告已送完。若執行在寫入前中斷，也可能沒有紀錄。首次受理紀錄由
+既有清理工作保留 30 天，不回填舊資料。
+
+## GitHub 與 HTTP 共用首次受理紀錄（Phase 27）
+
+同一台北日期和時段，GitHub Actions 與 HTTP 排程共用一筆首次
+寫入的正向證據；`first_top10_acceptance.source` 顯示 `github`
+或 `http_scheduler`。只記錄實際發送模式中回報的 Top 10 受理，
+不將預覽、只受理四模式或 `already_sent` 補成成功。有部分受理
+且工作有回報計數時，記錄該次實際受理則數，不加總後續重跑。
+
+最外層的 `state` 仍只描述最近一次 HTTP 排程，所以可能同時看到
+`not_recorded` 和來源為 GitHub 的首次受理。紀錄寫入失敗時只寫
+分類警告，不觸發補送、不改發送窗口，也不調整排程驗證設定。
+此時間是紀錄寫入時點，不是 LINE 手機到達時間。
+
+
+## 只啟用查詢，不啟用發送觸發（Phase 28）
+
+`GET /internal/scheduled-reports/{slot}/status` 改用獨立的
+`REPORT_STATUS_TOKEN`。這是 Render 後端的機密環境變數，
+請設定至少 32 字元的獨立隨機值，勿放進程式、網址或日誌。
+配置後，授權查詢端以 `Authorization: Bearer …` 傳送此值。
+若已有舊的查詢程式，安裝這版後必須改用新憑證；不再接受發送憑證。
+
+原有 `POST /internal/scheduled-reports/{slot}` 仍只接受
+`REPORT_SCHEDULER_TOKEN`。只需查詢的環境可以讓發送憑證保持未設定；
+這不影響既有 GitHub Actions 排程。查詢憑證未設定、太短或誤用
+同一組發送憑證時，查詢不啟用（HTTP 503）。憑證不符回 HTTP 401。
+未開啟查詢不代表未發送，也不需要為了驗證而真的觸發 LINE。

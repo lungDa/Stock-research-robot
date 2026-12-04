@@ -6,6 +6,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app.api import scheduled_reports as api
+from app.services import ranking_diagnostics
 from app.services.freshness import TAIPEI
 
 TOKEN = "s" * 40
@@ -17,7 +18,8 @@ _execute_scheduler = api.execute
 
 @pytest.fixture
 def client(monkeypatch):
-    monkeypatch.setenv("REPORT_SCHEDULER_TOKEN", TOKEN)
+    monkeypatch.delenv("REPORT_SCHEDULER_TOKEN", raising=False)
+    monkeypatch.setenv("REPORT_STATUS_TOKEN", TOKEN)
     monkeypatch.setattr(api, "local_now", lambda: TODAY)
     monkeypatch.setattr(api, "execute", lambda *a: pytest.fail("GET must not call a worker"))
     monkeypatch.setattr(api, "put", lambda *a: pytest.fail("GET must not write"))
@@ -33,7 +35,7 @@ def test_auth_and_validation_apply_before_storage_reads(client, monkeypatch):
     assert client.get("/internal/scheduled-reports/watch/status", headers=HEADERS).status_code == 404
     for malformed in ("", "20261125", "2026-W48-3", "2026-11-31", "../../../"):
         assert client.get(PATH, params={"day": malformed}, headers=HEADERS).status_code == 400
-    monkeypatch.delenv("REPORT_SCHEDULER_TOKEN")
+    monkeypatch.delenv("REPORT_STATUS_TOKEN")
     assert client.get(PATH, headers=HEADERS).status_code == 503
 
 
@@ -114,7 +116,7 @@ def test_first_acceptance_survives_later_already_sent_and_failure(client, monkey
 
     monkeypatch.setattr(api, "_gate", threading.Lock())
     monkeypatch.setattr(api, "put", records.__setitem__)
-    monkeypatch.setattr(api, "claim", records.setdefault)
+    monkeypatch.setattr(ranking_diagnostics, "claim", records.setdefault)
     monkeypatch.setattr(api, "get_many", lambda keys: {key: records[key] for key in keys if key in records})
     monkeypatch.setattr(maintenance_guard, "assert_writable", lambda: None)
     monkeypatch.setattr(recommend, "run", run)
@@ -134,7 +136,7 @@ def test_first_acceptance_survives_later_already_sent_and_failure(client, monkey
 
 
 @pytest.mark.parametrize("patch", [
-    {"date": "2026-11-24"}, {"slot": "morning"}, {"source": "github"}, {"messages_in_attempt": 0},
+    {"date": "2026-11-24"}, {"slot": "morning"}, {"source": "unexpected"}, {"source": []}, {"messages_in_attempt": 0},
     {"messages_in_attempt": True}, {"recorded_at": "private"}, {"recorded_at": "2026-11-25T11:30:00"},
 ])
 def test_untrusted_acceptance_marker_is_ignored(client, monkeypatch, patch):
