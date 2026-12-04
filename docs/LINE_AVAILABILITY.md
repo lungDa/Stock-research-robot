@@ -149,3 +149,21 @@ GitHub 備援可能已處理，需對照該次 GitHub 日誌。找到的紀錄
 這不影響既有 GitHub Actions 排程。查詢憑證未設定、太短或誤用
 同一組發送憑證時，查詢不啟用（HTTP 503）。憑證不符回 HTTP 401。
 未開啟查詢不代表未發送，也不需要為了驗證而真的觸發 LINE。
+
+
+## 在 Windows 終端機查詢早報、晚報（Phase 29）
+
+在 Render 啟用的 `REPORT_STATUS_TOKEN` 可直接用於查詢。
+在專案資料夾開啟 PowerShell，用 Python 3.11 以上執行；不用安裝套件：
+
+```powershell
+py -3 .\scripts\check_ranking_status.py
+py -3 .\scripts\check_ranking_status.py --day 2026-12-04 --slot morning
+```
+
+預設查台北當日的早報和晚報；也可選 `--slot evening`。程式會
+用不顯示輸入內容的提示讀取唯讀憑證；自動化工具可從安全的執行環境
+提供 `REPORT_STATUS_TOKEN`。不要把憑證寫進命令列、聊天或檔案。
+指令只向既定的正式站發送 GET，不跟隨轉址、不觸發發送。
+首次受理時間換算為台北時間；沒有紀錄不代表未發送。
+若任何指定時段查詢失敗，指令回傳非零結束碼，並保留查詢成功的時段。
