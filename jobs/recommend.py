@@ -45,11 +45,13 @@ def _line_request(reason, call, *args):
         raise RankingBlocked(reason, "LINE request did not complete") from exc
 
 
-def _delivery_result(dry_run, reports, four_reports, initial_remaining, after_four, remaining):
+def _delivery_result(dry_run, reports, four_reports, initial_remaining, after_four, remaining,
+                     *, four_build_failed=0):
     return {
-        'status': 'preview' if dry_run else 'sent',
+        'status': 'preview' if dry_run else ('partial' if four_build_failed else 'sent'),
         'reports': reports,
         'four_reports': four_reports,
+        'four_build_failed': four_build_failed,
         'messages_sent': initial_remaining - remaining,
         'top10_messages_accepted': after_four - remaining,
         'four_rank_messages_accepted': initial_remaining - after_four,
@@ -76,13 +78,13 @@ def run_with_diagnostics(slot, *, source, dry_run=True, now=None, catch_up=False
         _emit_attempt({**record, 'outcome': 'failed', 'reason': reason})
         raise
     outcome = result.get('status')
-    if outcome not in ('outside_send_window', 'closed', 'no_subscribers', 'already_sent', 'preview', 'sent'):
+    if outcome not in ('outside_send_window', 'closed', 'no_subscribers', 'already_sent', 'preview', 'sent', 'partial'):
         outcome = 'unknown'
-    for name in ('top10_messages_accepted', 'four_rank_messages_accepted'):
+    for name in ('top10_messages_accepted', 'four_rank_messages_accepted', 'four_build_failed'):
         value = result.get(name)
         if type(value) is int and value >= 0:
             record[name] = value
-    if outcome == 'sent':
+    if outcome in ('sent', 'partial'):
         outcome = ('top10_api_accepted' if record.get('top10_messages_accepted', 0)
                    else 'no_top10_message_accepted')
     _emit_attempt({**record, 'outcome': outcome})
@@ -172,22 +174,28 @@ def run(slot,dry_run=True,now=None,catch_up=False):
         target=target_day(today,slot)
         remaining=0 if dry_run else _line_request('line_quota_unavailable',quota)
         initial_remaining=remaining
-        four_reports=0
+        four_reports=four_build_failed=0
         for user in four_users:
             if time.monotonic()>deadline:raise TimeoutError('排名工作超過時間預算')
             four_key=f'four_rankings:outbox:{today}:{slot}:{user}'
             if get(four_key) and not dry_run:
                 remaining=deliver(user,four_key,[],False,remaining)
                 continue
-            four_report=refresh_cached(user,str(target))
-            if any(four_report['rankings'].values()):
-                four_text=four_summary(four_report)
-                if four_text:
-                    remaining=deliver(user,four_key,[four_text],dry_run,remaining)
-                    four_reports+=1
+            try:
+                four_report=refresh_cached(user,str(target))
+                four_text=four_summary(four_report) if any(four_report['rankings'].values()) else None
+            except Exception:
+                # This report is independent. Keep processing Top 10, but do
+                # not swallow outbox, quota or LINE delivery failures below.
+                four_build_failed+=1
+                continue
+            if four_text:
+                remaining=deliver(user,four_key,[four_text],dry_run,remaining)
+                four_reports+=1
         after_four=remaining
         if not users:
-            return _delivery_result(dry_run,[],four_reports,initial_remaining,after_four,remaining)
+            return _delivery_result(dry_run,[],four_reports,initial_remaining,after_four,remaining,
+                                    four_build_failed=four_build_failed)
         if not dry_run:
             pending_users = []
             for user in users:
@@ -198,7 +206,8 @@ def run(slot,dry_run=True,now=None,catch_up=False):
                     pending_users.append(user)
             users = pending_users
             if not users:
-                return _delivery_result(False,[],four_reports,initial_remaining,after_four,remaining)
+                return _delivery_result(False,[],four_reports,initial_remaining,after_four,remaining,
+                                        four_build_failed=four_build_failed)
         from jobs.refresh_universe import build
         from app.providers.universe import load
         build();snapshots=ranking_snapshots(target)
@@ -239,7 +248,8 @@ def run(slot,dry_run=True,now=None,catch_up=False):
             put('recommendations:'+('preview:' if dry_run else 'latest:')+user,report)
             remaining=deliver(user,key,texts,dry_run,remaining)
             reports.append({'matched':report['matched'],'round':report['round'],'coverage':coverage,'messages':len(texts)})
-        return _delivery_result(dry_run,reports,four_reports,initial_remaining,after_four,remaining)
+        return _delivery_result(dry_run,reports,four_reports,initial_remaining,after_four,remaining,
+                                four_build_failed=four_build_failed)
 
 
 def main(argv=None):
@@ -256,6 +266,8 @@ def main(argv=None):
             result = run_with_diagnostics(slot, source='github', dry_run=not args.send,
                                           now=local_now() if catch_up else now, catch_up=catch_up)
             print(result, flush=True)
+            if result.get("four_build_failed"):
+                failed = True
         except Exception:
             # The diagnostic marker already contains a safe, categorized outcome.
             failed = True
