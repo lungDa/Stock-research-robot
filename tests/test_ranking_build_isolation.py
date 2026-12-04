@@ -1,0 +1,106 @@
+from contextlib import contextmanager
+from datetime import datetime
+import json
+
+import pytest
+from requests.exceptions import ReadTimeout
+
+from app.day_trader import reporting
+from app.providers import universe
+from app.services.freshness import TAIPEI
+from jobs import recommend, refresh_universe
+
+NOW = datetime(2026, 11, 25, 19, 31, tzinfo=TAIPEI)
+
+
+@pytest.fixture
+def worker(monkeypatch):
+    storage, pushes = {}, []
+    monkeypatch.setattr(recommend, "init_db", lambda: None)
+    monkeypatch.setattr(recommend, "is_session", lambda day: True)
+    monkeypatch.setattr(recommend, "member_users", lambda: ["test-person"])
+    monkeypatch.setattr(recommend, "can_use_personal", lambda user: True)
+    monkeypatch.setattr(recommend, "preferences", lambda user: {"enabled": True})
+    monkeypatch.setattr(recommend, "get", storage.get)
+    monkeypatch.setattr(recommend, "put", storage.__setitem__)
+    monkeypatch.setattr(recommend, "quota", lambda: 100)
+    monkeypatch.setattr(recommend, "target_day", lambda day, slot: day)
+    monkeypatch.setattr(recommend, "local_now", lambda: NOW)
+    monkeypatch.setattr(reporting, "preferences", lambda user: {"enabled": True})
+    monkeypatch.setattr(reporting, "refresh_cached", lambda *a: {"rankings": {"sample": ["one"]}})
+    monkeypatch.setattr(reporting, "summary", lambda *a: "four-mode report")
+    monkeypatch.setattr(refresh_universe, "build", lambda: None)
+    monkeypatch.setattr(universe, "load", lambda: ["2330.TW", "6488.TWO"])
+    monkeypatch.setattr(recommend, "ranking_snapshots", lambda target: {
+        market: {symbol: {"date": str(target)}, "_meta": {"complete": True}}
+        for market, symbol in [("TW", "2330"), ("TWO", "6488")]
+    })
+    monkeypatch.setattr(recommend, "collect", lambda *a: ([], {}))
+    monkeypatch.setattr(recommend, "settings_for", lambda user: {})
+    monkeypatch.setattr(recommend, "rank", lambda *a: {"items": [], "matched": 0, "round": 0})
+    monkeypatch.setattr(recommend, "messages", lambda report: ["top10 report"])
+    monkeypatch.setattr(recommend, "recommendation_flex", lambda *a: None)
+
+    def push(user, message, key):
+        pushes.append((message, key))
+        return {"delivery_status": "api_accepted_only"}
+
+    @contextmanager
+    def lease(*a, **k):
+        yield True
+
+    monkeypatch.setattr(recommend, "push", push)
+    monkeypatch.setattr(recommend, "leased", lease)
+    return storage, pushes
+
+
+def _event(capsys):
+    return next(json.loads(line) for line in capsys.readouterr().out.splitlines() if line.startswith('{"'))
+
+
+@pytest.mark.parametrize("failed_stage", ["refresh_cached", "summary"])
+def test_four_build_failure_does_not_block_top10_and_recovery_does_not_resend(
+        worker, monkeypatch, capsys, failed_stage):
+    store, pushes = worker
+    original = getattr(reporting, failed_stage)
+
+    def bad(*a):
+        raise ValueError("private simulated ranking failure")
+
+    monkeypatch.setattr(reporting, failed_stage, bad)
+    report = recommend.run_with_diagnostics("evening", source="http_scheduler", dry_run=False, now=NOW)
+    event = _event(capsys)
+    assert report["status"] == "partial" and report["four_build_failed"] == 1
+    assert event["outcome"] == "top10_api_accepted" and event["four_build_failed"] == 1
+    assert "private" not in json.dumps(event)
+    assert [x[0] for x in pushes] == ["top10 report"]
+    assert not any(key.startswith("four_rankings:outbox:") for key in store)
+
+    monkeypatch.setattr(reporting, failed_stage, original)
+    report = recommend.run_with_diagnostics("evening", source="http_scheduler", dry_run=False, now=NOW)
+    assert report["status"] == "sent" and report["four_build_failed"] == 0
+    assert report["top10_messages_accepted"] == 0 and report["four_rank_messages_accepted"] == 1
+    assert [x[0] for x in pushes] == ["top10 report", "four-mode report"]
+
+
+def test_partial_build_returns_nonzero_for_cli_but_preserves_top10(worker, monkeypatch, capsys):
+    def bad(*a):
+        raise RuntimeError("simulation")
+    monkeypatch.setattr(reporting, "refresh_cached", bad)
+    assert recommend.main(["--slot", "evening", "--send"]) == 1
+    assert _event(capsys)["four_build_failed"] == 1
+    assert [x[0] for x in worker[1]] == ["top10 report"]
+
+
+def test_four_line_transport_failure_is_not_swallowed(worker, monkeypatch):
+    sent = []
+
+    def fail(user, message, key):
+        sent.append(message)
+        raise ReadTimeout("network uncertainty")
+
+    monkeypatch.setattr(recommend, "push", fail)
+    with pytest.raises(recommend.RankingBlocked) as exc:
+        recommend.run("evening", dry_run=False, now=NOW)
+    assert exc.value.reason == "line_push_transport_uncertain"
+    assert sent == ["four-mode report"]

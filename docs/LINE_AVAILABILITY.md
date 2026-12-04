@@ -59,3 +59,23 @@ LINE API 受理不代表手機收到或已讀；一次失敗也可能發生在�
 `line_quota_no_target_limit`。回傳格式無效或缺憑證會各自記為
 `line_quota_invalid_response` 或 `line_quota_token_missing`。先確認
 帳號方案和發送預算，再決定是否調整推播規則。
+
+## 區分 LINE 請求拒絕與送出結果未確認（Phase 21）
+
+Top 10 的失敗紀錄可區分 LINE 拒絕憑證、一般請求拒絕、429
+（可能是速率或配額）、未確認的 409、LINE 伺服器錯誤及網路未確認。
+不以 429 推斷是哪一種上限，也不把逾時或 5xx 當成一定沒送達。
+日誌不含原始回應、訊息內容或重送識別碼。
+
+沿用原本的 outbox、不變訊息和 LINE retry key，不新增或加快
+重試。重試收到 409 且附已受理識別碼時，只代表 LINE 先前已受理，
+不是已讀或手機送達。參考 [LINE 官方重試指南](https://developers.line.biz/en/docs/messaging-api/retrying-api-request/)。
+
+## 四模式建置失敗不攔截 Top 10（Phase 22）
+
+若四模式報告在讀取／產生排名內容時失敗，不會建立該報告的
+outbox；已啟用的 Top 10 照舊走自己的資料、配額與發送檢查。
+這次執行以 `four_build_failed` 記錄數量，GitHub 工作仍會標成
+未完全成功。下一次按原排程重試時，已受理的 Top 10 不會再次
+發送。LINE 配額不足、實際推播失敗及 outbox 失敗仍維持原有
+處理，不會因這項隔離而被忽略。
