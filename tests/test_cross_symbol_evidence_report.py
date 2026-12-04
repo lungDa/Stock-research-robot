@@ -341,3 +341,15 @@ def test_staged_repairs_do_not_bypass_sample_gate(staged_repair):
     r = tool.verify_backfill(prior, active, stage, existing_originals=keep)
     assert r["status"] == "insufficient_oos_coverage" and "out_of_sample" not in r
     assert r["evidence"]["recipe"] == prior["evidence"]["recipe"]
+
+
+def test_summary_consumes_guard_and_staged_verification_outputs(staged_repair):
+    from scripts import summarize_cross_symbol_evidence as ui
+    from scripts import verify_staged_twse_backfill as repair
+    previous, active, stage, keep = staged_repair
+    blocked = ui.render_summary(previous)
+    assert "2303-2024-04.csv" in blocked and "未產出績效" in blocked
+    repaired = repair.verify_backfill(previous, active, stage, existing_originals=keep)
+    ready = ui.render_summary(repaired)
+    assert "描述性報告門檻" in ready
+    assert "達門檻" in ready and "net_twd" not in ready

@@ -614,3 +614,22 @@ changes the original data or bundle. The output links both evidence
 runs and uses the standard evidence exit codes. Stale inputs, a failed
 raw audit, missing dates, or insufficient sample coverage are never
 silently promoted to a successful research result.
+
+### Read or share a compact evidence summary (phase 18)
+
+```sh
+python -m scripts.summarize_cross_symbol_evidence ./repaired-evidence.json > ./evidence-summary.md
+```
+
+Use the JSON emitted by either the guarded evidence report or staged
+backfill verification. This offline command creates a Traditional
+Chinese Markdown summary from the saved report, not another replay.
+It distinguishes input blockers, evaluation failure, insufficient
+out-of-sample coverage, and readiness for a descriptive report. It
+lists affected stock/month requests and safely uses the official query
+page rather than copying arbitrary links or paths from the input.
+Returns, profit figures and strategy rankings are never copied into the
+summary. A valid report renders with exit code 0 even when the research
+status is blocked; use the original JSON or original command for
+machine-readable research decisions. No files or data are modified by
+the formatter itself.
