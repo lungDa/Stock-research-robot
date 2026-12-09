@@ -307,3 +307,26 @@ def test_recent_failures_go_behind_expired_coverage(monkeypatch):
     monkeypatch.setattr(worker.time, 'time', lambda: later)
     worker.run(['2330.TW', '2317.TW'], max_requests=2)
     assert worker_seen[-2:] == ['2317', '2317']
+
+
+def test_legacy_company_coverage_is_refetched_and_not_trusted(monkeypatch):
+    from jobs import refresh_corporate_actions as worker
+    from app.providers.corporate_actions import SYMBOL_FEEDS, feed_state
+    from tests.test_price_integrity import finmind_stub
+    monkeypatch.setenv('FINMIND_TOKEN', 'test')
+    today = worker.local_now().date().isoformat()
+    for feed in SYMBOL_FEEDS:  # written by the old worker: no certification contract
+        put('corporate:feed:2330.TW:' + feed, {'status': 'ok', 'events': [],
+            'coverage_windows': [{'start': '2026-01-01', 'end': today}]})
+    assert feed_state(get, '2330.TW', SYMBOL_FEEDS[0]) == {}
+    loader = Mock(side_effect=finmind_stub)
+    monkeypatch.setattr(worker, 'fetch_json', loader)
+    worker.run(['2330.TW'], max_requests=10)
+    assert sum(1 for c in loader.call_args_list if c.args[1].get('data_id') == '2330') == 2
+
+
+def test_catalog_with_unrecognised_company_id_is_rejected():
+    from app.providers.corporate_actions import compact_catalog
+    with pytest.raises(ValueError):
+        compact_catalog('TaiwanStockSplitPrice',
+            [{'stock_id': '2330.TW', 'date': '2026-09-01', 'before_price': 10, 'after_price': 5}], '2026-06-01', '2026-12-09')

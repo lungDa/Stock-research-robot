@@ -39,7 +39,7 @@ def verified_actions():
     from app.providers.corporate_actions import FEEDS
     def install(symbol,start,end):
         from app.db import get
-        from app.providers.corporate_actions import CATALOG_FEEDS, CATALOG_CONTRACT, catalog_key
+        from app.providers.corporate_actions import CATALOG_FEEDS, CATALOG_CONTRACT, FEED_CONTRACT, catalog_key
         for feed in FEEDS:
             window={'start':start,'end':end}
             if feed in CATALOG_FEEDS:
@@ -48,6 +48,7 @@ def verified_actions():
                     'catalog_contract':CATALOG_CONTRACT,
                     'coverage_windows':old.get('coverage_windows',[])+[window]})
             else:
-                put('corporate:feed:'+symbol+':'+feed,{'status':'ok','events':[],'coverage_windows':[window]})
+                put('corporate:feed:'+symbol+':'+feed,{'status':'ok','events':[],'coverage_windows':[window],
+                    'feed_contract':FEED_CONTRACT})
     return install
 

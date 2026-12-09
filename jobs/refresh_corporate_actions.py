@@ -14,7 +14,7 @@ import os, time, re
 from datetime import timedelta
 from app.db import init_db, get, put, leased
 from app.providers.annual_free import FINMIND
-from app.providers.corporate_actions import (FEEDS, CATALOG_FEEDS, CATALOG_CONTRACT, CATALOG_SINCE, SYMBOL_FEEDS, catalog_key,
+from app.providers.corporate_actions import (FEEDS, CATALOG_FEEDS, CATALOG_CONTRACT, CATALOG_SINCE, FEED_CONTRACT, SYMBOL_FEEDS, catalog_key,
                                              compact, compact_catalog, feed_state, request_parameters)
 from app.providers.bounded_http import fetch_json
 from app.providers.finmind_batch import SourceRejected
@@ -97,7 +97,8 @@ def run(symbols=None, max_requests=None, seconds=None):
             key=catalog_key(feed) if symbol is None else 'corporate:feed:'+symbol+':'+feed
             old=(get(key,{}) or {}) if symbol is None else states[(symbol,feed)]
             if covers(old.get('coverage_windows',[]),start,end) and old.get('status')=='ok' and (
-                    symbol is not None or old.get('catalog_contract')==CATALOG_CONTRACT):
+                    old.get('feed_contract')==FEED_CONTRACT if symbol is not None
+                    else old.get('catalog_contract')==CATALOG_CONTRACT):
                 skipped_fresh+=1;continue
             stale+=1
             if now < old.get('next_attempt',0):continue
@@ -125,7 +126,7 @@ def run(symbols=None, max_requests=None, seconds=None):
                              'attempted_at':now})
                 else:
                     events=compact(feed,payload.get('data'),symbol,start,end)
-                    states[(symbol,feed)]={'status':'ok','events':events,'coverage_windows':[window],
+                    states[(symbol,feed)]={'status':'ok','events':events,'coverage_windows':[window],'feed_contract':FEED_CONTRACT,
                              'source':'FinMind / '+feed,'as_of':end,'next_attempt':0,'attempted_at':now}
                     put(key,states[(symbol,feed)])
                 refreshed+=1
@@ -142,7 +143,8 @@ def run(symbols=None, max_requests=None, seconds=None):
         # Stale feeds not refreshed in this run, plus feeds not reached at all.
         pending=stale-refreshed+(len(tasks)-checked)
         priority_pending=sum(1 for (symbol,feed),state in states.items()
-                             if tier[symbol]==0 and not covers(state.get('coverage_windows',[]),start,end))
+                             if tier[symbol]==0 and not (state.get('feed_contract')==FEED_CONTRACT and
+                                                         covers(state.get('coverage_windows',[]),start,end)))
         catalogs={f:get(catalog_key(f),{}) or {} for f in CATALOG_FEEDS}
         catalogs_ok=all(c.get('status')=='ok' and c.get('catalog_contract')==CATALOG_CONTRACT and
                         covers(c.get('coverage_windows',[]),start,end) for c in catalogs.values())

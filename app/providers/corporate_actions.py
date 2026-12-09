@@ -2,6 +2,7 @@
 Readers use persisted data only. Raw closes and volumes are never overwritten.
 """
 import math
+import re
 from datetime import date
 from app.providers.date_windows import covers
 
@@ -17,6 +18,10 @@ CATALOG_FEEDS = ('TaiwanStockSplitPrice', 'TaiwanStockParValueChange')
 # whole market and shared by every symbol (corporate:catalog:<feed>).
 SYMBOL_FEEDS = tuple(f for f in FEEDS if f not in CATALOG_FEEDS)
 CATALOG_CONTRACT = 'shared_catalog_v2'
+# Per-company documents written with the post-close certification rule. Older
+# documents could certify "today" from a morning download and are not trusted.
+FEED_CONTRACT = 'certified_after_close_v1'
+COMPANY_ID = re.compile(r'\d{4,6}[A-Z]?')
 # Whole-market catalogs are requested from this date so a valid response is
 # never empty; an empty response is treated as a failed download.
 CATALOG_SINCE = '2015-01-01'
@@ -34,7 +39,8 @@ def state_keys(symbol):
 def feed_state(read, symbol, feed):
     """Return one symbol's view of a feed; catalog feeds come from the shared copy."""
     if feed not in CATALOG_FEEDS:
-        return read('corporate:feed:'+symbol+':'+feed, {}) or {}
+        state = read('corporate:feed:'+symbol+':'+feed, {}) or {}
+        return state if state.get('feed_contract') == FEED_CONTRACT else {}
     catalog = read(catalog_key(feed), {}) or {}
     if (catalog.get('status') != 'ok' or catalog.get('catalog_contract') != CATALOG_CONTRACT
             or not isinstance(catalog.get('events'), dict) or not isinstance(catalog.get('invalid'), list)):
@@ -95,6 +101,9 @@ def compact_catalog(feed, records, start, end):
         if not isinstance(row, dict) or not str(row.get('stock_id') or '').strip():
             raise ValueError('invalid event row')
         code = str(row['stock_id']).strip()
+        if not COMPANY_ID.fullmatch(code):
+            # An unrecognised id cannot be matched to a symbol; never certify it.
+            raise ValueError('unrecognised company id in catalog')
         # Validate every row, in or out of the window, so a changed schema can
         # never pass as "no events in this period".
         try:

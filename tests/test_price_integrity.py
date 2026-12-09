@@ -83,14 +83,14 @@ def feeds(prices):
 
 def stored(source, symbol='2330.TW'):
     """Database documents for per-symbol states: catalog feeds become shared catalogs."""
-    from app.providers.corporate_actions import CATALOG_FEEDS, CATALOG_CONTRACT, catalog_key
+    from app.providers.corporate_actions import CATALOG_FEEDS, CATALOG_CONTRACT, FEED_CONTRACT, catalog_key
     docs={}
     for feed,state in source.items():
         if feed in CATALOG_FEEDS:
             docs[catalog_key(feed)]={**state,'events':{symbol.split('.')[0]:state.get('events',[])},'invalid':[],
                                      'catalog_contract':CATALOG_CONTRACT}
         else:
-            docs['corporate:feed:'+symbol+':'+feed]=state
+            docs['corporate:feed:'+symbol+':'+feed]={**state,'feed_contract':FEED_CONTRACT}
     return docs
 
 
