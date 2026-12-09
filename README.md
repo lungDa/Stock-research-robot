@@ -143,11 +143,11 @@ MOPS、TWSE、TPEx 官方來源不需要 token。
 
 ### 進階選用設定
 
-以下設定預設關閉或沿用內建值，一般部署不需要設定。
+以下設定都有內建預設值，一般部署不需要設定。
 
 | 設定 | 放在哪裡 | 用途 |
 | --- | --- | --- |
-| `BACKGROUND_SOURCE_CAPS` | GitHub Actions 環境，選用 | 背景續補降低每日來源額度，例如 `mopsfin=36,finmind=70`；只能調低、不能調高來源上限，格式錯誤的項目會被忽略 |
+| `BACKGROUND_SOURCE_CAPS` | GitHub Actions 環境，選用 | 背景續補（`jobs.backfill_loop`）的每日來源額度，未設定時自動用 `mopsfin=36,finmind=70`；設定後取代預設值，只能調低、不能調高來源上限，格式錯誤的項目會被忽略 |
 | `LINE_QUEUE_STARTUP_WATCH` | Render，選用 | 預設 `1`：啟動後一分鐘內接手部署切換時舊實例未完成的 LINE 回覆；設 `0` 停用 |
 | `AGENT_MANAGER_ENABLED` | Render，選用 | 設 `1` 才開放管理者用的 `/admin/agents`（影子模式，不執行實際動作）；未設定時回 404 |
 | `AGENT_MANAGER_<名稱>` | Render，選用 | 搭配上一項，設 `1` 個別啟用 `SYSTEM_MONITOR`、`DATA_AUDITOR`、`NOTIFICATION`、`RECOVERY`、`RESEARCH`、`RISK` |
@@ -179,8 +179,8 @@ MOPS、TWSE、TPEx 官方來源不需要 token。
 - 資料：[行情有效性與還原價格](docs/PRICE_INTEGRITY.md)、[混合行情來源](docs/HYBRID_MARKET_DATA.md)
 - 排名與報表：[四模式排名](docs/FOUR_MODE_RANKING.md)、[雙報表格式](docs/DUAL_REPORT_FORMATS.md)
 - Day Trader：[整合與驗收](docs/DAY_TRADER_INTEGRATION.md)、[元大 SPARK](docs/YUANTA_SPARK_ONBOARDING.md)、[交易安全基準](docs/TRADING_SECURITY_BASELINE.md)
-- AI：[雙 AI 設定](docs/DUAL_AI_SETUP.md)、[每日額度](docs/AI_DAILY_QUOTA.md)、[快取](docs/SMART_AI_CACHE.md)
-- 封存（只供追溯）：[版本說明](docs/archive/releases/)、[AI 代理管理各階段](docs/archive/agent-manager/)
+- AI：[雙 AI 設定](docs/DUAL_AI_SETUP.md)、[每日額度](docs/AI_DAILY_QUOTA.md)
+- 封存（只供追溯）：[版本說明](docs/archive/releases/)、[AI 代理管理各階段](docs/archive/agent-manager/)、[未接入的 AI 規劃](docs/archive/ai-plans/)
 
 ## 測試
 
