@@ -179,7 +179,8 @@ def run(symbols=None,max_requests=4,seconds=24):
                 # Commit only while still holding the shared lease, so a
                 # stalled worker cannot overwrite another writer's fields.
                 if not put_many_leased({'financial:official:'+symbol:shared},'annual:worker',owned):
-                    stop_reason='lease_lost';break
+                    # Another worker may own the job now: write no progress at all.
+                    return finish('limited','lease_lost',persist=False)
                 put(key,{'status':'ok','at':now,'years':sorted(rows),'next_attempt':now+7*86400})
                 next_cursor=(i+1)%len(tasks)
                 put(cursor_key,{'value':next_cursor})

@@ -586,6 +586,12 @@ def test_tw_financials_stops_when_its_lease_commit_is_refused(monkeypatch):
     seed_metadata()
     monkeypatch.setattr(tw, 'request', Mock(side_effect=[payload(), payload('roe_pct')]))
     monkeypatch.setattr(tw, 'put_many_leased', lambda docs, key, owner: False)
+    from app.db import put
+    put('jobs:tw_financials', {'state': 'active'})
+    cursors = {k: get(k) for k in ('mopsfin:cursor', 'mopsfin:cursor:6488.TWO', 'mopsfin:feed:6488.TWO:eps')}
     result = tw.run(['6488.TWO'], max_requests=2)
     assert result['stop_reason'] == 'lease_lost' and result['updated_symbols'] == 0
     assert get('financial:official:6488.TWO') is None
+    assert get('jobs:tw_financials') == {'state': 'active'}          # no job status written
+    assert get('mopsfin:feed:6488.TWO:eps') == cursors['mopsfin:feed:6488.TWO:eps']
+    assert get('mopsfin:cursor:6488.TWO') in (None, {'value': 0})    # progress not advanced
