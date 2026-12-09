@@ -2,13 +2,15 @@ name: V2.6 Taiwan financial background backfill
 on:
   workflow_dispatch:
   schedule:
-    # Every 30 minutes UTC = every 30 minutes in Taiwan.
-    - cron: '0,30 * * * *'
+    # Every 30 minutes, offset from :00/:30 where GitHub drops the most scheduled runs.
+    - cron: '3,33 * * * *'
 permissions:
   contents: read
 concurrency:
   group: lighthouse-scan
   cancel-in-progress: false
+  # Keep every waiting run; without this a later backfill replaces a pending Daily scan.
+  queue: max
 jobs:
   backfill:
     runs-on: ubuntu-latest
