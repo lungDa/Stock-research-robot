@@ -44,3 +44,76 @@ def test_daily_backfill_steps_cannot_skip_scan_or_digest():
             assert "continue-on-error: true" in step, name
         if name.startswith("name: Scan"):
             assert "continue-on-error" not in step
+
+
+def test_worker_failed_state_with_transient_code_is_degraded():
+    # Actual result shapes of jobs.refresh_tpex_eps / refresh_eps / refresh_cash_dividends.
+    tpex = {"state": "partial", "result": {"state": "failed", "year": 2025, "error_code": "timeout",
+            "stage": "x", "reason": "x"}}
+    eps = {"state": "partial", "result": {"state": "failed", "eps_requests": 1, "symbol": "2330.TW",
+           "error_code": "connection"}}
+    cash = {"state": "partial", "result": {"state": "failed", "failed_feeds": 1, "error_code": "http_503"}}
+    assert {step_health(x) for x in (tpex, eps, cash)} == {"degraded"}
+
+
+def test_failure_without_cause_is_broken():
+    old_eps = {"state": "partial", "result": {"state": "failed", "eps_requests": 1, "symbol": "2330.TW"}}
+    annual = {"state": "partial", "result": {"state": "partial", "failed_feeds": 2, "failure_details": []}}
+    assert step_health(old_eps) == "broken"
+    assert step_health(annual) == "broken"
+
+
+def test_annual_result_shapes():
+    quota = {"state": "partial", "result": {"state": "partial", "failed_feeds": 1,
+             "failure_details": [{"error_code": "http_402"}]}}
+    parser = {"state": "partial", "result": {"state": "partial", "failed_feeds": 1,
+              "failure_details": [{"error_code": "contract"}]}}
+    idle = {"state": "partial", "result": {"state": "partial", "failed_feeds": 0, "annual_requests": 0,
+            "failure_details": [], "reason": "feed_cooldown", "skipped_feed_cooldown": 40, "total_tasks": 40}}
+    assert step_health(quota) == "degraded"
+    assert step_health(parser) == "broken"
+    assert step_health(idle) == "ok"
+
+
+def test_daily_scan_job_budget_covers_backfill_ceilings():
+    text = Path(".github/workflows/daily.yml").read_text(encoding="utf-8")
+    scan = text.split("\n  notify:")[0]
+    job = int(re.search(r"\n    timeout-minutes: (\d+)", scan).group(1))
+    steps = sum(int(x) for x in re.findall(r"\n        timeout-minutes: (\d+)", scan))
+    assert job >= steps + 2, (job, steps)
+
+
+def test_cooldown_is_ok_only_when_every_task_was_cooling():
+    stopped_early = {"state": "partial", "result": {"state": "partial", "failed_feeds": 0, "annual_requests": 0,
+                     "failure_details": [], "reason": "feed_cooldown", "skipped_feed_cooldown": 3,
+                     "skipped_budget": 5, "total_tasks": 40}}
+    assert step_health(stopped_early) == "degraded"
+
+
+def test_one_transient_code_cannot_hide_an_uncoded_failed_feed():
+    mixed = {"state": "partial", "result": [
+        {"market": "TWO", "status": "1筆；完整=False", "failure": {"error_code": "budget"}},
+        {"market": "TW", "status": "failed:ValueError"}]}
+    assert step_health(mixed) == "broken"
+
+
+def test_finmind_workers_report_codes(monkeypatch):
+    """tw_prices / us_prices / corporate_actions must explain each failed feed."""
+    import requests
+    from app.providers.finmind_batch import SourceRejected
+    from app.providers.source_errors import describe
+    assert describe(SourceRejected(402), "x")["error_code"] == "http_402"
+    assert describe(requests.Timeout(), "x")["error_code"] == "timeout"
+    for path in ("jobs/refresh_tw_prices.py", "jobs/refresh_us_prices.py", "jobs/refresh_corporate_actions.py"):
+        assert "'failure_details':failure_details" in Path(path).read_text(encoding="utf-8"), path
+
+
+def test_annual_valid_empty_response_is_degraded_not_broken():
+    from jobs.refresh_annual import NO_DATA_ERRORS
+    from app.providers import finmind_batch
+    source = Path(finmind_batch.__file__).read_text(encoding="utf-8")
+    assert all(message in source or message in Path("jobs/refresh_annual.py").read_text(encoding="utf-8")
+               for message in NO_DATA_ERRORS)
+    empty = {"state": "partial", "result": {"state": "partial", "failed_feeds": 1,
+             "failure_details": [{"error_code": "no_data"}]}}
+    assert step_health(empty) == "degraded"

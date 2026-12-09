@@ -6,6 +6,7 @@ from app.providers.annual_free import FINMIND
 from app.providers.corporate_actions import FEEDS, compact, request_parameters
 from app.providers.bounded_http import fetch_json
 from app.providers.finmind_batch import SourceRejected
+from app.providers.source_errors import describe
 from app.services.freshness import local_now
 from app.services.data_queue import requested, source_slot
 from app.services.accounts import member_users
@@ -17,7 +18,7 @@ def run(symbols=None, max_requests=2):
     init_db(); token=os.getenv('FINMIND_TOKEN','').strip()
     if not token:return {'state':'not_configured','action_requests':0}
     today=local_now().date();start=str(today-timedelta(days=180));end=str(today)
-    now=time.time();count=failed=0
+    now=time.time();count=failed=0;failure_details=[]
     with leased('corporate:worker',180) as owned:
         if not owned:return {'state':'busy','action_requests':0}
         market_symbol=None
@@ -54,11 +55,13 @@ def run(symbols=None, max_requests=2):
                          'source':'FinMind / '+feed,'as_of':end,'next_attempt':now+6*3600})
             except Exception as exc:
                 failed+=1
+                failure_details.append({'error_code':describe(exc,'除權息事件')['error_code']})
                 # Retain the old verified interval, but never extend it after failure.
                 put(key,{**old,'next_attempt':now+3600,'last_failure':type(exc).__name__})
                 if getattr(exc,'status',None) in (401,403,429):
                     put('annual:source:finmind',{'next_attempt':now+86400})
-        result={'state':'partial' if failed else 'finished','action_requests':count,'failed_feeds':failed}
+        result={'state':'partial' if failed else 'finished','action_requests':count,'failed_feeds':failed,
+                'failure_details':failure_details}
         if market_symbol and all(covers(get('corporate:feed:'+market_symbol+':'+f,{}).get('coverage_windows',[]),start,end) for f in FEEDS):
             put('corporate:market_cursor',{'value':(market_cursor+1)%len(universe)})
         put('jobs:corporate_actions',result)

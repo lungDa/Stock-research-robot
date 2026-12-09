@@ -18,7 +18,8 @@ STEP_TIMEOUT = max(15, int(os.getenv("REFRESH_STEP_TIMEOUT_SECONDS", "65")))
 # They are reported as warnings, not as a failed workflow, so a red run means
 # something needs a code or configuration change.
 DEGRADED_STATES = {"partial", "limited", "cooldown", "busy"}
-TRANSIENT_CODES = {"timeout", "connection", "budget", "http_403", "http_408", "http_429"}
+# no_data: a valid official/FinMind response without rows for that symbol.
+TRANSIENT_CODES = {"timeout", "connection", "budget", "no_data", "http_402", "http_403", "http_408", "http_429"}
 
 
 def _error_codes(value):
@@ -50,13 +51,26 @@ def step_health(entry):
     value = entry.get("result")
     if value is None:
         return "broken"
-    if (isinstance(value, dict) and value.get("stop_reason") == "feed_cooldown"
-            and not value.get("failed_feeds") and not value.get("failures")):
-        return "ok"  # every task succeeded recently and is waiting for its next window
-    for code in _error_codes(value):
+    codes = _error_codes(value)
+    for code in codes:
         if not (code in TRANSIENT_CODES or (code.startswith("http_5") and len(code) == 8)):
             return "broken"  # contract/json/unknown: the source format needs attention
-    if isinstance(value, dict) and value.get("state") not in DEGRADED_STATES | {"finished", None}:
+    inner = value.get("state") if isinstance(value, dict) else None
+    if isinstance(value, list):
+        # Every failed feed must carry its own cause; one transient code must
+        # not hide a separate failure that has none.
+        for row in value:
+            if isinstance(row, dict) and str(row.get("status", "")).startswith("failed:") and not _error_codes(row):
+                return "broken"
+    failed = (inner == "failed" or (isinstance(value, dict) and (value.get("failed_feeds") or value.get("failures"))))
+    if failed and not codes:
+        return "broken"  # a failure without a recorded cause cannot be shown to be transient
+    total = value.get("total_tasks") if isinstance(value, dict) else None
+    if (isinstance(value, dict) and not failed
+            and "feed_cooldown" in (value.get("stop_reason"), value.get("reason"))
+            and isinstance(total, int) and total > 0 and value.get("skipped_feed_cooldown") == total):
+        return "ok"  # nothing was due: every task is waiting for its next window
+    if isinstance(value, dict) and inner not in DEGRADED_STATES | {"failed", "finished", None}:
         return "broken"
     return "degraded"
 
@@ -96,11 +110,12 @@ def run():
                         if isinstance(value, dict) and (
                             value.get("state") in ("failed", "partial", "busy", "limited", "cooldown")
                             or value.get("failed_feeds", 0)
-                            
+                            or value.get("failures")
                         ):
                             state = "partial"
                         if name == "fundamentals" and isinstance(value, list) and any(
-                            isinstance(row, dict) and str(row.get("status", "")).startswith("failed:") for row in value
+                            isinstance(row, dict) and (str(row.get("status", "")).startswith("failed:")
+                                                       or row.get("failure")) for row in value
                         ):
                             state = "partial"
                         entry = {"state": state, "result": value}

@@ -16,6 +16,11 @@ PERIOD_SCHEMA=1
 TW_EPS_SCHEMA=1
 
 
+# Only FinMind's structurally valid empty array (status 200, data == []).
+# SEC empties stay contract failures: sec_records() cannot tell a missing
+# concept from a malformed payload.
+NO_DATA_ERRORS={'No source data; retain old snapshot'}
+
 def compact(dataset, records, code):
     # Persist only needed columns; do not cache the full financial statements.
     if not isinstance(records,list): raise ValueError('Invalid data array')
@@ -137,7 +142,7 @@ def _run(symbols=None,max_requests=8,seconds=48,query=False):
     # Network time budget starts after market/watchlist discovery and task construction.
     # Otherwise slow database reads can consume the entire budget before the first HTTP request.
     started=time.monotonic()
-    count=0; touched=set(); failures=0
+    count=0; touched=set(); failures=0; failure_codes=[]
     skipped_source_cooldown=0; skipped_feed_cooldown=0; skipped_budget=0
     def download(url,params=None,headers=None):
         nonlocal count, skipped_budget
@@ -241,6 +246,10 @@ def _run(symbols=None,max_requests=8,seconds=48,query=False):
             break
         except Exception as exc:
             failures+=1
+            from app.providers.source_errors import describe
+            # A valid FinMind response with no rows (new listing, ETF)
+            # is a data gap, not a format failure; it still shows as a warning.
+            failure_codes.append('no_data' if str(exc) in NO_DATA_ERRORS else describe(exc,'年度資料')['error_code'])
             code=getattr(exc,'status',None) or getattr(getattr(exc,'response',None),'status_code',None)
             if code in (401,403,429):
                 source_states['annual:source:'+source]={'next_attempt':now+86400}
@@ -255,6 +264,7 @@ def _run(symbols=None,max_requests=8,seconds=48,query=False):
             print('年度資料來源未完成：'+symbol+' / '+feed+'；保留舊快取並冷卻一天。')
     if next_cursor!=cursor or scanned:put(cursor_key,{'value':next_cursor})
     summary={'annual_requests':count,'updated_symbols':len(touched),'failed_feeds':failures,
+        'failure_details':[{'error_code':c} for c in failure_codes[:20]],
         'skipped_source_cooldown':skipped_source_cooldown,
         'skipped_feed_cooldown':skipped_feed_cooldown,
         'skipped_budget':skipped_budget,'scanned_tasks':scanned,'total_tasks':len(tasks),

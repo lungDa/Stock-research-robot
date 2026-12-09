@@ -38,7 +38,7 @@ def run(symbols=None,max_requests=2):
         # One personal slot first; a gap is selected next and may consume the
         # second slot. Cooling personal tasks must not block the gap.
         if gap:plan.insert(1 if plan else 0,(gap,None))
-        gap_requests=0
+        gap_requests=0;failure_details=[]
         for symbol,next_cursor in plan:
             if count>=max_requests or now<get('annual:source:finmind',{}).get('next_attempt',0):break
             key='twdaily:state:'+symbol
@@ -65,9 +65,10 @@ def run(symbols=None,max_requests=2):
                 failed+=1;status=getattr(exc,'status',None) or getattr(getattr(exc,'response',None),'status_code',None)
                 if status in (401,403,429):put('annual:source:finmind',{'next_attempt':now+86400})
                 detail=describe(exc,'台股備援日線')
-                if isinstance(exc,SourceRejected):detail={'error_code':'source_rejected','stage':'台股備援日線','reason':'FinMind拒絕本次資料集請求'}
+                if isinstance(exc,SourceRejected) and not detail['error_code'].startswith('http_'):detail={'error_code':'source_rejected','stage':'台股備援日線','reason':'FinMind拒絕本次資料集請求'}
+                failure_details.append({'error_code':detail['error_code']})
                 put(key,{'status':'failed','next_attempt':now+3600,'last_attempt':now,**detail})
-        return {'state':'partial' if failed else 'finished','tw_price_requests':count,'updated_symbols':updated,'failed_feeds':failed,'market_gap_requests':gap_requests}
+        return {'state':'partial' if failed else 'finished','tw_price_requests':count,'updated_symbols':updated,'failed_feeds':failed,'failure_details':failure_details,'market_gap_requests':gap_requests}
 
 
 def next_gap(personal,now):
