@@ -107,3 +107,10 @@ def test_tracked_etf_or_invalid_symbol_does_not_claim_the_turn():
     now = time.time()
     put('quote:0050.TW', {'kind': 'ETF'})
     assert tracked_feeds_due(['0050.TW', 'AAPL'], now) is False
+
+
+def test_background_cap_ignores_non_ascii_digits(monkeypatch):
+    from app.services.data_queue import background_cap
+    monkeypatch.setenv('BACKGROUND_SOURCE_CAPS', 'mopsfin=²,finmind=٣0')
+    assert background_cap('mopsfin', 48) == 48
+    assert background_cap('finmind', 80) == 80

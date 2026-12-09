@@ -39,7 +39,7 @@ def background_cap(source, cap):
     import os
     for item in os.getenv('BACKGROUND_SOURCE_CAPS', '').split(','):
         name, _, value = item.partition('=')
-        if name.strip() == source and value.strip().isdigit():
+        if name.strip() == source and value.strip().isascii() and value.strip().isdigit():
             return min(cap, int(value.strip()))
     return cap
 
