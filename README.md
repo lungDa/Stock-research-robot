@@ -1,41 +1,14 @@
-# 股海燈塔：台股個股財務補強（嚴格核對）
+# 股海燈塔（Stock Research Robot）
 
-Day Trader 的隔離整合驗收與發版檢查：[Phase 08 驗收程序](docs/DAY_TRADER_INTEGRATION.md#release-candidate-acceptance-phase-08)。
+台股／美股研究助理：FastAPI 後端（Render）、Streamlit 網站、GitHub Actions 排程續補與盤後掃描、PostgreSQL 共用資料庫，以及 LINE 官方帳號查詢與推播。
 
-台股行情改按最近應有收盤日核對，技術均線採公司行動核對後的最新價格基準還原；免費事件來源、首次續補及缺資料行為見 [行情有效性與還原價格](docs/PRICE_INTEGRITY.md)。
+## 文件索引
 
-LINE 無回覆與免費後端休眠改善：新增獨立每 10 分鐘的 Render 健康檢查；設定、驗證與排程限制見 [LINE 回覆可用性](docs/LINE_AVAILABILITY.md)。
-
-全台股年度現金股利支出自動續補已加入：官方現金流量表備援、公司／年度／單位核對、分批輪替與畫面進度。詳見 [CASH_DIVIDENDS_AUTO.md](CASH_DIVIDENDS_AUTO.md)。全市場分批處理，不代表每檔已驗收齊全。
-
-本次依確認調整近一年EPS：可採近四個完整季度的基本EPS合計，與嚴格TTM分欄標示；詳見 [QUARTERLY_EPS_UPDATE.md](QUARTERLY_EPS_UPDATE.md)。舊版曾丟棄EPS欄位，部署後需執行一次資料續補。
-
-EPS PDF逾時修正見 [EPS_TIMEOUT_FIX.md](EPS_TIMEOUT_FIX.md)：放寬原2秒連線／讀取設定；短暫連線失敗改用漸進冷卻，保留舊成功資料。
-
-2330正式環境故障追查與修正請先讀 [TW_RUNTIME_RECOVERY.md](TW_RUNTIME_RECOVERY.md)。本地測試不代表正式網站全欄齊全。
-
-本次程式缺漏修正請先讀 [PROGRAM_GAPS_FIXES.md](PROGRAM_GAPS_FIXES.md)：保留免費來源，修正欄位辨識、待補佇列、分批續跑、日線回補與舊行情標示。
-
-本版保留前一輪行情、評分及背景續補改善，新增上市／上櫃年度 EPS、年度 ROE 官方備援及嚴格 TTM 核對流程。ZIP 為完整專案；請保留相對路徑，將根目錄內的檔案覆蓋至原 GitHub 專案。部署步驟見 [UPGRADE_GUIDE.md](UPGRADE_GUIDE.md)。
-
-## 這版會有什麼不同
-
-- 新增公開資訊觀測站「財務比較 E 點通」全年 EPS／ROE 來源，涵蓋上市及上櫃，不需要 FinMind token。只查第4季累計／全年，核對公司、期間、單位及來源欄位，不取第四季單季值。
-- 新增嚴格 TTM EPS 獲利與股數核對計算：四個完整單季、普通股可分配損益、加權平均股數、統一拆配股基準與來源都須明示。程式驗證算式；財報內容由使用者核對，保留人工來源標示。
-- 台股 TTM 需為連續12個月、以季末結束；只有同一明確12個月的報告值可直接使用，不把年度EPS滾成今天的TTM，不加總不同基準的季度EPS。
-- ROE 保留淨利、期初／期末權益及計算範圍，畫面可查看；官方年度ROE與FinMind計算ROE保留各自的來源。
-- 新增手動官方來源驗證工作 **Verify Taiwan annual EPS and ROE source**，最多四次唯讀請求，不修改資料或發LINE。
-
-- 公開行情快取到期後，會在既有限額內嘗試更新；來源失敗或額度用完時保留舊資料，顯示原因及原本時間。
-- 必要條件缺資料，或行情過舊／不完整時，不取得「買／強力買」；已有資料的分數仍會保留，並另外顯示完整度。
-- 網站先取得行情，再安排背景基本面批次；每 4 秒查看狀態，批次結束後刷新結果並提醒。
-- 網站、LINE、個人追蹤、掃描及通知共用多因子計算。近一年簡易檢核另行標示，不代表個人多因子分級。
-- 上市個股加入證交所公司資料 PDF 的完整年度 EPS 來源；驗證股票代號、產製日期、表頭及年度欄位，遇格式不符保留舊值。
-- 官方 Q4 年度 EPS 快照會累積保存，新的季度快照不會把先前年度紀錄擠掉；個人補登仍優先於共用資料。
-- 新增每天四次的獨立續補排程，不必等盤後掃描，也不會藉此發送 LINE 訊息或加入個人追蹤。
-- 資料庫工作鎖防止不同程序同時修改年度下載狀態；來源請求使用共用每日計數器。
-- 新增逐欄缺漏原因、管理者狀態頁、資料庫就緒檢查及過期暫存紀錄清理。
-- 個股及 ETF 的近 365 天配息率會從發放事件重新計算；不重用過期的百分比，也不因重建財報而把舊配息來源當成新資料。
+- LINE：[助理指令](docs/LINE_ASSISTANT_README.md)、[登入設定](docs/LINE_LOGIN_SETUP.md)、[回覆可用性與外部喚醒](docs/LINE_AVAILABILITY.md)、[價格提醒](docs/LINE_PRICE_ALERTS.md)
+- 資料：[行情有效性與還原價格](docs/PRICE_INTEGRITY.md)、[混合行情來源](docs/HYBRID_MARKET_DATA.md)
+- 排名與報表：[四模式排名](docs/FOUR_MODE_RANKING.md)、[雙報表格式](docs/DUAL_REPORT_FORMATS.md)
+- Day Trader：[整合與驗收](docs/DAY_TRADER_INTEGRATION.md)
+- 歷次版本說明（已封存，僅供追溯）：[docs/archive/releases](docs/archive/releases/)、[AI 代理管理各階段](docs/archive/agent-manager/)
 
 ## 必要設定
 
@@ -74,16 +47,11 @@ Render 與 GitHub Actions 必須指向同一個 PostgreSQL `DATABASE_URL`。
 - 查詢下載共用每分鐘 2 批、每日 30 批；同標的 5 分鐘內不重複安排。
 - 公開行情更新沿用每分鐘 2 次、每日 20 次限制；有舊資料時限額用完仍顯示舊資料與原因。
 - 本系統年度／美股日線下載共用 FinMind 每日 100 次、SEC 每日 60 次；TWSE EPS PDF 每日 12 次、新增官方年度財務來源每日48次。這是本系統上限，不代表供應商帳號的實際可用額度。
-- 獨立續補排程：台灣時間 03:41、09:41、15:41、21:41。GitHub 排程可能延遲。
+- 獨立續補排程：台灣時間 06:11、12:11、18:11、23:11；財務背景續補每小時 :03／:33，股利續補 :15／:45。GitHub 高頻排程實際常被延遲或丟棄，每次觸發會在時間上限內多跑幾批以補償。
 - 每次獨立續補另加入最多4次官方年度財務請求，並保留最多 2 個官方基本面端點、2 份 EPS PDF、8 次年度來源請求、2 檔指定美股日線及 1 份已支援配息頁；沒有待處理工作就略過。
 - 查詢需求最多保留 100 檔、14 天；官方／年度來源快取與冷卻繼續限制重試頻率。
 - 下載時間為軟預算；資料庫、連線及 PDF 解析可能延長實際時間。前景不等待基本面下載，頁面關閉或服務重啟後，由後續排程恢復續補。
 
-## 驗證與部署界線
+## 驗證
 
-本地 Python 3.12.14：282 項測試通過，含 Streamlit 模擬操作、FastAPI、資料完整度與並行工作鎖／額度測試。詳見 [VALIDATION.md](VALIDATION.md)。
-
-尚未更新你的 GitHub、Render、Streamlit 或正式資料庫。新官方入口的原始JSON回應尚未能在本環境取得，請部署後執行手動驗證工作；PostgreSQL線上環境也須核對；不可把模擬測試視為正式行情已更新。
-
-本次增量說明、來源公式及限制見 [TW_FINANCIALS_UPDATE.md](TW_FINANCIALS_UPDATE.md)。
-
+每次推送與 PR 由 GitHub Actions **Tests** 工作流程執行完整 pytest。本地測試與模擬不代表正式網站、Render 或正式資料庫已更新；正式狀態請看 Actions 紀錄與管理者狀態頁。
