@@ -141,6 +141,21 @@ Render 與 GitHub Actions 必須指向同一個 PostgreSQL `DATABASE_URL`。
 
 MOPS、TWSE、TPEx 官方來源不需要 token。
 
+### 進階選用設定
+
+以下設定預設關閉或沿用內建值，一般部署不需要設定。
+
+| 設定 | 放在哪裡 | 用途 |
+| --- | --- | --- |
+| `BACKGROUND_SOURCE_CAPS` | GitHub Actions 環境，選用 | 背景續補降低每日來源額度，例如 `mopsfin=36,finmind=70`；只能調低、不能調高來源上限，格式錯誤的項目會被忽略 |
+| `LINE_QUEUE_STARTUP_WATCH` | Render，選用 | 預設 `1`：啟動後一分鐘內接手部署切換時舊實例未完成的 LINE 回覆；設 `0` 停用 |
+| `AGENT_MANAGER_ENABLED` | Render，選用 | 設 `1` 才開放管理者用的 `/admin/agents`（影子模式，不執行實際動作）；未設定時回 404 |
+| `AGENT_MANAGER_<名稱>` | Render，選用 | 搭配上一項，設 `1` 個別啟用 `SYSTEM_MONITOR`、`DATA_AUDITOR`、`NOTIFICATION`、`RECOVERY`、`RESEARCH`、`RISK` |
+| `AGENT_MANAGER_UI_ENABLED` | Streamlit，選用 | 設 `1` 才在網站對管理者顯示 Agent 管理頁 |
+| `AGENT_NOTIFICATION_DB_READ` | Render，選用 | 設 `1` 允許通知 Agent 唯讀查詢資料庫證據 |
+| `AGENT_NOTIFICATION_GITHUB_READ` | Render，選用 | 設 `1` 允許通知 Agent 唯讀查詢 GitHub 執行紀錄 |
+
+
 ## 資料涵蓋範圍
 
 | 欄位 | 來源與限制 |
