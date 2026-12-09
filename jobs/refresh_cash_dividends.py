@@ -89,7 +89,7 @@ def run(symbols=None,max_requests=2,years=5):
             put('cashflow:catalog_state',{'next_attempt':now+3600,'parser_version':2,**detail})
             code=getattr(getattr(exc,'response',None),'status_code',None)
             if code in (401,403,429):put('annual:source:mopsfin',{'next_attempt':now+86400,**detail})
-            result={**summary,'state':'failed','cash_requests':count,'failed_feeds':1,'reason':detail['reason']}
+            result={**summary,'state':'failed','cash_requests':count,'failed_feeds':1,'reason':detail['reason'],'error_code':detail['error_code']}
             put('jobs:cash_dividends',result);return result
         year_cursor=get('cashflow:year_cursor',{}).get('value',0)%len(requested_years)
         batch_size=max(1,min(20,get('cashflow:batch_size',{}).get('value',20)))

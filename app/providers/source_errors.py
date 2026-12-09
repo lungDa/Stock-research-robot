@@ -36,6 +36,12 @@ CONTRACTS={
  'Missing report date':'PDF缺少唯一產製日期',
  'Stale or future report':'PDF產製日期過舊或在未來',
  'Invalid PDF':'回應不是允許的PDF',
+ '沒有可解析的基本面資料':'回應有資料但沒有可辨識的代號、日期或EPS欄位（欄位名稱可能已變更）',
+ '市場來源未回傳JSON陣列':'來源沒有回傳JSON陣列，可能是錯誤頁或格式已變更',
+ '市場資料必須為JSON物件陣列':'JSON陣列內不是物件紀錄',
+ '市場JSON紀錄缺少分隔逗號':'JSON紀錄格式不完整',
+ '市場JSON陣列末尾有多餘逗號':'JSON紀錄格式不完整',
+ '市場JSON陣列後有額外內容':'JSON陣列後有多餘內容',
 }
 
 def describe(exc,stage):
