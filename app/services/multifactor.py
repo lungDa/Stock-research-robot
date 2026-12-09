@@ -97,6 +97,13 @@ def annual_rows(user,symbol,documents=None):
             current[field]=row[field]
             current.setdefault('field_sources',{})[field]=copy.deepcopy(source)
             if field=='eps' and 'notes' in current:current['notes']=[n for n in current['notes'] if 'EPS未直接' not in n]
+        # MOPS all-market summaries: fill absent revenue / resolved cash
+        # dividends only; existing and personal values keep priority.
+        for field in ('revenue','cash_dividend_per_share'):
+            if field not in row or current.get(field) is not None or current.get('currency') not in (None,'TWD'):continue
+            if not current:current.update({k:v for k,v in row.items() if k not in ('eps','roe_pct','revenue','cash_dividend_per_share','field_sources')})
+            current[field]=row[field]
+            current.setdefault('field_sources',{})[field]=copy.deepcopy(row.get('field_sources',{}).get(field,{}))
     # Automatic paid-dividend backup fills absent fields only; personal values
     # retain priority, and a confirmed zero is never treated as missing.
     for year,row in read('cashflow:official:'+symbol,{}).get('rows',{}).items():
