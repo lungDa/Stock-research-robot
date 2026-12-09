@@ -4,7 +4,7 @@ import os
 import subprocess
 import sys
 from datetime import datetime, timezone
-from app.db import init_db, put, leased
+from app.db import init_db, get, put, leased
 
 STEPS = [
     "maintenance", "market_metadata", "universe", "tw_prices", "history", "corporate_actions", "fundamentals",
@@ -41,11 +41,18 @@ def _error_codes(value):
     return found
 
 
-def step_health(entry):
-    """Return ok, degraded (source temporarily unavailable) or broken."""
+def step_health(entry, previous=None):
+    """Return ok, degraded (source temporarily unavailable) or broken.
+
+    previous: the same step's entry from the last run. One hard subprocess
+    timeout is usually a slow source and keeps existing data; the same step
+    timing out on two consecutive runs is treated as a hang needing a fix.
+    """
     state = entry.get("state")
     if state == "finished":
         return "ok"
+    if state == "timeout":
+        return "broken" if isinstance(previous, dict) and previous.get("state") == "timeout" else "degraded"
     if state != "partial":
         return "broken"  # failed, timeout, missing structured result
     value = entry.get("result")
@@ -87,6 +94,9 @@ def run():
         if not owned:
             print("Refresh skipped: another worker owns data:scheduled", flush=True)
             return {"state": "busy"}
+        previous_steps = get("jobs:data_refresh", {}).get("steps", {})
+        if not isinstance(previous_steps, dict):
+            previous_steps = {}
         result = {"state": "running", "started_at": utcnow(), "steps": {}}
         put("jobs:data_refresh", result)
         for name in STEPS:
@@ -138,7 +148,7 @@ def run():
             put("jobs:data_refresh", result)
             print(f"END {name}: {entry['state']} ({len(result['steps'])}/{len(STEPS)})", flush=True)
         result["state"] = ("finished" if all(x["state"] == "finished" for x in result["steps"].values()) else "partial")
-        health = {name: step_health(entry) for name, entry in result["steps"].items()}
+        health = {name: step_health(entry, previous_steps.get(name)) for name, entry in result["steps"].items()}
         result["health"] = ("broken" if "broken" in health.values() else
                             "degraded" if "degraded" in health.values() else "ok")
         result["step_health"] = health

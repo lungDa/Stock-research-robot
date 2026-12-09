@@ -30,7 +30,10 @@ def test_contract_failure_and_crash_are_broken():
         {"market": "TWO", "status": "failed:ValueError", "failure": {"error_code": "contract"}}]}
     assert step_health(fundamentals) == "broken"
     assert step_health({"state": "failed", "exit_code": 1}) == "broken"
-    assert step_health({"state": "timeout", "timeout_seconds": 65}) == "broken"
+    # One hard timeout is a slow source; two in a row is a hang that needs a fix.
+    assert step_health({"state": "timeout", "timeout_seconds": 65}) == "degraded"
+    assert step_health({"state": "timeout"}, {"state": "finished"}) == "degraded"
+    assert step_health({"state": "timeout"}, {"state": "timeout"}) == "broken"
     assert step_health({"state": "partial", "result": None}) == "broken"
     assert step_health({"state": "partial", "result": {"state": "failed"}}) == "broken"
 

@@ -19,6 +19,20 @@ def failure_detail(exc,stage):
     return describe(exc,stage)
 
 
+def tracked_feeds_due(symbols,now):
+    """True when any tracked EPS/ROE feed may be attempted now.
+
+    A missing feed record counts as due, so an unknown symbol never hides
+    tracked work. When every tracked feed is cooling down, the tracked turn
+    would only scan cooldowns; the market cohort uses that turn instead.
+    """
+    keys=['mopsfin:feed:'+normalize(s)+':'+field for s in symbols if s.strip() for field in ('eps','roe_pct')]
+    if not keys:return False
+    states={}
+    for at in range(0,len(keys),80):states.update(get_many(keys[at:at+80]))
+    return any(now>=states.get(key,{}).get('next_attempt',0) for key in keys)
+
+
 def run(symbols=None,max_requests=4,seconds=24):
     started=time.monotonic();init_db();start=time.monotonic();now=time.time();count=0;touched=set();failed=0
     failures=[]
@@ -56,7 +70,7 @@ def run(symbols=None,max_requests=4,seconds=24):
                 if universe:
                     turn=get('mopsfin:market_turn',{}).get('value',0)%2
                     put('mopsfin:market_turn',{'value':1-turn})
-                    if turn or not symbols:
+                    if turn or not symbols or not tracked_feeds_due(symbols,now):
                         saved=get('mopsfin:market_batch',{})
                         cohort=saved.get('symbols',[])
                         if (not isinstance(cohort,list) or not cohort or len(cohort)>6

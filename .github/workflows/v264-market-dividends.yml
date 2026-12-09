@@ -13,7 +13,7 @@ concurrency:
 jobs:
   market-backfill:
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 14
     env:
       DATABASE_URL: ${{ secrets.DATABASE_URL }}
       USER_TOKENS_JSON: ${{ secrets.USER_TOKENS_JSON }}
@@ -31,5 +31,7 @@ jobs:
         run: python -m jobs.v26_official_catalog
       - name: Verify official ordinary-stock universe
         run: python -m jobs.v26_universe_audit
-      - name: Scan next verified ordinary-stock batch
-        run: python -m jobs.v264_market_dividend_backfill
+      # Repeat cursor batches until the source cools down or 7 minutes pass.
+      - name: Scan verified ordinary-stock batches (looped)
+        timeout-minutes: 8
+        run: python -m jobs.backfill_loop --seconds 420 v264
