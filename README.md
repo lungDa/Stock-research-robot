@@ -42,7 +42,7 @@ flowchart TB
 
 ## LINE 回覆流程
 
-LINE 平台只等 Webhook 2 秒。後端只把事件存進資料庫就回 200，再在背景處理指令並回覆，慢查詢不再造成 `request_timeout`。冷啟動仍可能超過 2 秒；入庫失敗回 503，讓 LINE 重送。
+LINE 平台只等 Webhook 2 秒。後端只把事件存進資料庫就回 200，指令與查詢移到背景處理後再回覆。冷啟動仍可能超過 2 秒；入庫失敗回 503，LINE Developers 有開 Webhook 重送時才會重送。
 
 ```mermaid
 sequenceDiagram
@@ -100,9 +100,9 @@ MOPS 彙總報表會補空欄、修訂或撤回自己寫過的值，不動其他
 | Daily scan and digest | 週一至五 18:17 | 盤後掃描、續補步驟、LINE 每日摘要 |
 | Replenish data | 每天 06:11、12:11、18:11、23:11 | 獨立續補與清理過期資料 |
 | MOPS all-market annual backfill | 每天 06:50、14:50、22:50 | 彙總報表續補，每輪預設最多請求 16 份 |
-| V2.6 財務背景續補 | 每小時 :03、:33 | 財務、現金股利、年度資料；迴圈預算 10 分鐘。全市場覆蓋率經驗證達 95% 後，台北 00:00～07:59 略過 |
+| V2.6 財務背景續補 | 每小時 :03、:33 | 財務、現金股利、年度資料；迴圈預算 10 分鐘。若 24 小時內已驗證的全母體覆蓋率達 95%，台北 00:00～07:59 該次略過 |
 | V2.6.4 已發股利續補 | 每小時 :15、:45 | 全市場已發股利；迴圈預算 7 分鐘。游標跨次延續，名單變動從下一檔接續 |
-| Personal market top 10 | 週一至五 11:30、19:30 | Top 10 推播；12:07～23:37 每 30 分鐘及上述排程跑完後補檢查，已送出就略過 |
+| Personal market top 10 | 週一至五 11:30、19:30 | Top 10 推播；12:07～23:37 每 30 分鐘補檢查；Daily、Replenish、兩個背景續補、Render 與 Streamlit 檢查在 main 排程跑完後也會觸發；已送出就略過 |
 | Render 健康檢查 | 目標每 10 分鐘 | 只打 `/health`，盡力而為 |
 | Streamlit 檢查 | 每 4 小時 | 網站與後端可用性 |
 | 防禦策略 | 歷史每 2 小時 :43；風險每小時 :25 | 風險檢查需開 `DEFENSIVE_RISK_ENABLED` |
@@ -136,7 +136,7 @@ Render 與 GitHub Actions 必須指向同一個 PostgreSQL `DATABASE_URL`。
 | LINE Login 設定 | Render | 見 [登入設定](docs/LINE_LOGIN_SETUP.md) |
 | `API_BASE_URL` | Streamlit Secrets | 指向 Render API，勿用 localhost |
 | `ADMIN_LINE_USER_IDS` | Render，選用 | 可看系統狀態的 LINE userId，逗號分隔；未設定則無人有管理權限 |
-| `PUBLIC_APP_URL` | GitHub Variables | Streamlit 首頁網址，供網站檢查與推播連結 |
+| `PUBLIC_APP_URL` | Render + GitHub Variables | Streamlit 首頁網址：LINE Login 返回網址、網站檢查、推播連結 |
 | `RENDER_HEALTH_URL` | GitHub Variables，選用 | 健康檢查網址，預設 `https://stock-research-robot.onrender.com/health` |
 
 MOPS、TWSE、TPEx 官方來源不需要 token。
@@ -150,7 +150,7 @@ MOPS、TWSE、TPEx 官方來源不需要 token。
 | 年度營收 | MOPS 彙總損益表 Q4 全年累計 |
 | 已決議現金股利 | MOPS 股利分派，只收最終決議（股東會，或符合條件的董事會），期間須覆蓋完整會計年度；配息連續性計算時，同年有實付總額以實付為準 |
 | TTM EPS | 明確 12 個月報告值，或以同基準加權股數核算；沒有可信資料留白 |
-| TTM ROE | 四個連續單季合併淨利／期初期末權益平均；缺值不算 |
+| TTM ROE | 台股：四個連續單季合併淨利／期初期末權益平均；美股：SEC 年度或年初至今重建；缺值不算 |
 | 台股近 365 天已發殖利率 | 有完整發放日、幣別與股價時才算；有拆股／配股風險時留白 |
 | FCF、年度殖利率 | MOPS 彙總續補未提供（缺資本支出、年底股價），仍靠逐檔來源 |
 | 美股已發配息日期 | 目前只有 AAPL |
