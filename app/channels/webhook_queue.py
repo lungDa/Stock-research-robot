@@ -15,9 +15,9 @@ Idempotency is unchanged: app.channels.webhook.deliver keeps its per-event
 lease and its stored response, so a redelivered event never repeats a
 watchlist or notification change.
 """
-import json
 import logging
 import time
+import uuid
 
 from app.db import documents_with_prefix, get, put_many
 from app.channels import webhook
@@ -42,7 +42,8 @@ def enqueue(events, now=None):
     entries = {}
     for event in events if isinstance(events, list) else []:
         if webhook.supported(event):
-            entries[PREFIX + event['webhookEventId']] = {'event': event, 'received_at': now}
+            entries[PREFIX + event['webhookEventId']] = {'event': event, 'received_at': now, 'at': now,
+                                                         'version': uuid.uuid4().hex}
     put_many(entries)
     return [key[len(PREFIX):] for key in entries]
 
@@ -54,19 +55,20 @@ def _maintenance():
         return None
 
 
-def _discard(event_id, received_at=None):
-    """Delete a queue entry; with received_at, only that exact delivery.
+def _discard(event_id, version=None):
+    """Delete a queue entry; with version, only that exact delivery.
 
-    A slower worker must not delete a redelivery stored after it started.
+    One conditional DELETE, so a redelivery stored while a slower worker was
+    still processing the previous copy is never removed by that worker.
     """
     from app.db import Session, Document
     from sqlalchemy import delete
+    condition = Document.key == PREFIX + event_id
+    if version is not None:
+        # The version is a random 32-hex token, unique inside the payload.
+        condition = condition & Document.payload.contains(version)
     with Session.begin() as session:
-        if received_at is not None:
-            row = session.get(Document, PREFIX + event_id)
-            if row is None or json.loads(row.payload).get('received_at') != received_at:
-                return
-        session.execute(delete(Document).where(Document.key == PREFIX + event_id))
+        session.execute(delete(Document).where(condition))
 
 
 def _expired(entry, now):
@@ -77,17 +79,22 @@ def _expired(entry, now):
     return type(stamp) in (int, float) and now - stamp / 1000 > ORIGINAL_EVENT_LIMIT
 
 
-def process_one(event_id, now=None):
-    """Try one stored event. Return 'done', 'retry' or 'expired'."""
+def process_one(event_id, now=None, seen=None):
+    """Try one stored event. Return 'done', 'retry' or 'expired'.
+
+    seen, if given, records the version of the entry this call handled.
+    """
     now = time.time() if now is None else now
     entry = get(PREFIX + event_id)
     if not isinstance(entry, dict) or not isinstance(entry.get('event'), dict):
         return 'done'
-    received = entry.get('received_at')
+    version = entry.get('version')
+    if seen is not None:
+        seen[event_id] = (version, entry.get('received_at', 0))
     if _expired(entry, now):
         # The token can no longer be used. Drop the stored message text.
         log.warning('LINE delivery stage=queue category=expired')
-        _discard(event_id, received)
+        _discard(event_id, version)
         return 'expired'
     event = entry['event']
     maintenance = _maintenance()
@@ -96,28 +103,32 @@ def process_one(event_id, now=None):
     if maintenance:
         if not webhook.notify_unavailable([event], webhook.MAINTENANCE):
             return 'retry'
-        _discard(event_id, received)
+        _discard(event_id, version)
         return 'done'
     notified = []
     if webhook.deliver([event], notified) or notified:
         # Either replied, or already told the user it failed: the token is used.
-        _discard(event_id, received)
+        _discard(event_id, version)
         return 'done'
     return 'retry'
 
 
 def process(ids, sleep=time.sleep, clock=time.time):
-    """Deliver the given events now, retrying briefly inside the reply window."""
+    """Deliver the given events now, retrying briefly inside the reply window.
+
+    sleep may return True to stop early (threading.Event.wait).
+    """
     pending = list(dict.fromkeys(ids))
+    seen = {}
     for delay in (0,) + RETRY_DELAYS:
         if not pending:
             return
-        if delay:
-            sleep(delay)
+        if delay and sleep(delay):
+            return
         remaining = []
         for event_id in pending:
             try:
-                if process_one(event_id, clock()) == 'retry':
+                if process_one(event_id, clock(), seen) == 'retry':
                     remaining.append(event_id)
             except Exception as exc:
                 webhook.report('queue_processing', exc)
@@ -126,11 +137,12 @@ def process(ids, sleep=time.sleep, clock=time.time):
     for event_id in pending:
         log.warning('LINE delivery stage=queue category=retries_exhausted')
         try:
-            # Past the reply window by now: do not keep message text. A newer
-            # redelivery of the same event is left for its own worker.
-            entry = get(PREFIX + event_id)
-            if isinstance(entry, dict) and _expired(entry, clock() + REPLY_WINDOW + 1):
-                _discard(event_id, entry.get('received_at'))
+            # Drop the copy this worker handled once its reply window is over.
+            # A newer redelivery has another version and its own worker; an
+            # entry still inside its window is left for that worker.
+            version, received = seen.get(event_id, (None, 0))
+            if version and clock() - received >= REPLY_WINDOW - 10:
+                _discard(event_id, version)
         except Exception as exc:
             webhook.report('queue_cleanup', exc)
 
@@ -147,10 +159,18 @@ def pending_ids(limit=50):
 def watch_after_start(stop, seconds=60, interval=10):
     """Cover a deploy overlap: the old instance may stop mid-reply after the
     new one started. Re-read the queue for one minute, then stop polling so
-    an idle service does not keep the database awake. stop: threading.Event."""
+    an idle service does not keep the database awake. stop: threading.Event.
+
+    Each pass makes one attempt per event and never sleeps between retries,
+    so one slow event cannot hold up the others; the next pass retries.
+    """
     for _ in range(max(1, seconds // interval)):
         if stop.wait(interval):
             return
-        ids = pending_ids()
-        if ids:
-            process(ids, sleep=stop.wait)
+        for event_id in pending_ids():
+            if stop.is_set():
+                return
+            try:
+                process_one(event_id)
+            except Exception as exc:
+                webhook.report('queue_processing', exc)

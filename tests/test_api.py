@@ -44,7 +44,9 @@ def test_one_event_failure_does_not_stop_next(monkeypatch):
     with TestClient(app) as c: assert c.post('/line/webhook',content=body,headers=headers).status_code==200
     assert calls==['ok']
     from app.db import documents_with_prefix
-    assert documents_with_prefix('line:queue:')=={}
+    # The answered event is gone; the failing one (retried instantly here) is
+    # still inside its reply window and is cleaned up once that window ends.
+    assert list(documents_with_prefix('line:queue:'))==['line:queue:0']
 def test_quote_failure_keeps_health_alive(monkeypatch):
     import app.api.server as server
     def fail(*args): raise RuntimeError('provider down')

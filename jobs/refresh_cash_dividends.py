@@ -99,7 +99,8 @@ def run(symbols=None,max_requests=2,years=5):
         visited_years=0
         failure_details=[]
         for offset in range(min(len(requested_years),2)):
-            if count>=max_requests or time.monotonic()>=deadline-12:break
+            if count>=max_requests:break
+            if time.monotonic()>=deadline-12:stop_reason='time_limit';break
             visited_years+=1
             slot=(year_cursor+offset)%len(requested_years);year=requested_years[slot]
             candidates=[]

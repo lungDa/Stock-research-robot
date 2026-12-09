@@ -98,8 +98,10 @@ def test_retries_are_bounded_and_drop_message_text(monkeypatch):
     attempts = []
     monkeypatch.setattr(webhook, 'deliver', lambda events, notified=None: attempts.append(1) or False)
     sleeps = []
-    queue.enqueue([event()])
-    queue.process(['e1'], sleep=sleeps.append)
+    now = time.time()
+    queue.enqueue([event()], now)
+    ticks = iter(range(0, 100, 7))  # ~45 s of retries; reply window is over at the end
+    queue.process(['e1'], sleep=sleeps.append, clock=lambda: now + next(ticks))
     assert len(attempts) == 1 + len(queue.RETRY_DELAYS)
     assert sleeps == list(queue.RETRY_DELAYS)
     assert get('line:queue:e1') is None
@@ -128,11 +130,38 @@ def test_startup_answers_events_left_by_a_stopped_instance(monkeypatch):
 def test_slow_worker_does_not_delete_a_newer_redelivery():
     now = time.time()
     queue.enqueue([event()], now)
+    first = get('line:queue:e1')['version']
     queue.enqueue([event()], now + 3)  # redelivered while the first was in flight
-    queue._discard('e1', now)
-    assert get('line:queue:e1')['received_at'] == now + 3
-    queue._discard('e1', now + 3)
+    second = get('line:queue:e1')['version']
+    assert first != second
+    queue._discard('e1', first)
+    assert get('line:queue:e1')['version'] == second
+    queue._discard('e1', second)
     assert get('line:queue:e1') is None
+
+
+def test_exhausted_retries_keep_a_newer_redelivery(monkeypatch):
+    def deliver(events, notified=None):
+        if not get('line:queue:e1').get('redelivered'):
+            # LINE redelivers while this worker keeps failing.
+            entry = get('line:queue:e1')
+            put('line:queue:e1', {**entry, 'version': 'f' * 32, 'redelivered': True,
+                                  'received_at': entry['received_at'] + 44})
+        return False
+    monkeypatch.setattr(webhook, 'deliver', deliver)
+    now = time.time()
+    queue.enqueue([event()], now)
+    ticks = iter(range(0, 100, 7))
+    queue.process(['e1'], sleep=lambda s: None, clock=lambda: now + next(ticks))
+    assert get('line:queue:e1')['version'] == 'f' * 32
+
+
+def test_stop_during_retries_ends_processing(monkeypatch):
+    attempts = []
+    monkeypatch.setattr(webhook, 'deliver', lambda events, notified=None: attempts.append(1) or False)
+    queue.enqueue([event()])
+    queue.process(['e1'], sleep=lambda s: True)
+    assert attempts == [1]
 
 
 def test_failed_maintenance_notice_is_retried(monkeypatch):
@@ -176,8 +205,31 @@ def test_post_start_watch_answers_late_events_then_stops(monkeypatch):
             if self.waits == 1:
                 queue.enqueue([event('late', 'tok-late')])
             return False
-    stop = Stop()
-    queue.watch_after_start(stop, seconds=30, interval=10)
+        def is_set(self):
+            return False
+    queue.watch_after_start(Stop(), seconds=30, interval=10)
     assert calls == ['tok-late']
     real = threading.Event(); real.set()
     queue.watch_after_start(real, seconds=60, interval=10)  # returns at once when stopped
+
+
+def test_post_start_watch_makes_one_attempt_per_pass(monkeypatch):
+    attempts = []
+    monkeypatch.setattr(webhook, 'deliver', lambda events, notified=None: attempts.append(1) or False)
+    queue.enqueue([event()])
+    class Stop:
+        def wait(self, seconds):
+            return False
+        def is_set(self):
+            return False
+    queue.watch_after_start(Stop(), seconds=20, interval=10)
+    assert attempts == [1, 1]
+
+
+def test_maintenance_removes_stale_queue_entries():
+    from jobs.maintenance import run
+    now = time.time()
+    queue.enqueue([event('old')], now - 7200)
+    queue.enqueue([event('new')], now)
+    run()
+    assert get('line:queue:old') is None and get('line:queue:new') is not None

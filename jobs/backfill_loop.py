@@ -83,7 +83,12 @@ def run_step(step, timeout, runner=subprocess.run):
     env.setdefault('BACKGROUND_SOURCE_CAPS', DEFAULT_BACKGROUND_CAPS)
     try:
         done = runner(COMMANDS[step], env=env, capture_output=True, text=True, timeout=timeout)
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as exc:
+        tail = exc.stderr or ''
+        if isinstance(tail, bytes):
+            tail = tail.decode('utf-8', 'replace')
+        if tail:
+            print(f'[{step}] timed out; stderr tail:\n' + tail[-1500:], file=sys.stderr, flush=True)
         return {'state': 'timeout'}
     if done.stderr:
         # Diagnostics go to the job log only; steps never log credentials.
