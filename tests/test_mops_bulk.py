@@ -550,3 +550,27 @@ def test_put_many_leased_requires_live_ownership():
     assert not put_many_leased({'test:mops:doc': {'v': 3}}, 'test:mops:lease', owner)
     assert get('test:mops:doc') == {'v': 1}
 
+
+
+def test_put_many_leased_rejects_writer_that_waited_past_expiry_on_sqlite():
+    import sqlite3
+    import threading
+    from app.db import engine, acquire_lease, put_many_leased, get
+    if engine.dialect.name != 'sqlite':
+        pytest.skip('SQLite write-lock wait')
+    owner = acquire_lease('test:mops:race', 1)
+    locked = threading.Event()
+
+    def hold():
+        conn = sqlite3.connect(engine.url.database)
+        conn.execute('BEGIN IMMEDIATE')
+        locked.set()
+        time.sleep(1.6)
+        conn.commit()
+        conn.close()
+    holder = threading.Thread(target=hold)
+    holder.start()
+    locked.wait(5)
+    assert not put_many_leased({'test:mops:race-doc': {'v': 1}}, 'test:mops:race', owner, seconds=1)
+    holder.join()
+    assert get('test:mops:race-doc') is None

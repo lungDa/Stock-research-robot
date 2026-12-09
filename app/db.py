@@ -154,8 +154,9 @@ def put_many_leased(documents, key, owner, seconds=180):
                 return False
             session.execute(update(Lease).where(Lease.key==key).values(expires_at=now+seconds))
         else:
-            # SQLite serialises writers: this first write statement takes the
-            # database lock, and its condition is evaluated under it.
+            # SQLite serialises writers. A no-op write takes the database
+            # write lock first (waiting if needed); only then read the clock.
+            session.execute(update(Lease).where(Lease.key==key).values(owner=Lease.owner))
             now=time.time()
             if not session.execute(update(Lease).where(Lease.key==key,Lease.owner==owner,Lease.expires_at>now)
                                    .values(expires_at=now+seconds)).rowcount:

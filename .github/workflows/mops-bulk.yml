@@ -11,18 +11,21 @@ on:
         required: false
         default: '16'
   schedule:
-    # 06:50 and 18:50 Taipei; after the official registry refresh.
-    - cron: '50 10,22 * * *'
+    # 06:50, 14:50 and 22:50 Taipei. Pages take ~25 s each, so a run downloads
+    # ~10-14 reports; the 44-report cold start completes in about two days.
+    - cron: '50 6,14,22 * * *'
 permissions:
   contents: read
+# Own group: writes to financial:official:* are serialised by the shared
+# 'annual:worker' DB lease and the universe is only read, so this never
+# holds up the Daily scan.
 concurrency:
-  group: lighthouse-scan
+  group: mops-bulk
   cancel-in-progress: false
-  queue: max
 jobs:
   mops-bulk:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     env:
       DATABASE_URL: ${{ secrets.DATABASE_URL }}
       USER_TOKENS_JSON: ${{ secrets.USER_TOKENS_JSON }}
@@ -37,12 +40,11 @@ jobs:
         run: |
           python -c "import os; assert os.getenv('DATABASE_URL','').startswith(('postgres','postgresql')), 'DATABASE_URL missing'"
           python -m jobs.maintenance_guard
-      - name: Refresh official TWSE and TPEx company registries
-        run: python -m jobs.v26_official_catalog
-      - name: Verify official ordinary-stock universe
-        run: python -m jobs.v26_universe_audit
+      # The verified universe (<48 h old) is maintained by the half-hourly
+      # backfill workflows; this job only reads it, so it can run outside
+      # the lighthouse-scan group. If it is stale the job exits without writing.
       - name: Download MOPS summary reports and fill missing annual fields
-        timeout-minutes: 11
+        timeout-minutes: 14
         run: |
           case "$MAX_REQUESTS" in ''|*[!0-9]*) echo "max_requests must be a number"; exit 2;; esac
-          python -m jobs.refresh_mops_bulk --seconds 540 --max-requests "$MAX_REQUESTS"
+          python -m jobs.refresh_mops_bulk --seconds 720 --max-requests "$MAX_REQUESTS"

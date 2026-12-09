@@ -87,7 +87,7 @@ def download(report, market, year, *, session=None):
     size = 0
     headers = {'User-Agent': 'Stock-Lighthouse/2.0', 'Accept': 'text/html',
                'Referer': BASE + '/mops/web/' + report.replace('sub', '_new' if report == 't05st09sub' else '')}
-    with http.post(BASE + PATHS[report], data=form, headers=headers, timeout=(5, 60),
+    with http.post(BASE + PATHS[report], data=form, headers=headers, timeout=(15, 60),
                    stream=True, allow_redirects=False) as response:
         response.raise_for_status()
         if response.status_code != 200:

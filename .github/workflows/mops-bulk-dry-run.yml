@@ -1,8 +1,8 @@
-name: Probe MOPS bulk reachability
+name: MOPS bulk dry run (no database)
+# Diagnostic: downloads and parses the MOPS summary reports from GitHub's
+# network and prints field counts and samples. Never touches the database.
 on:
-  push:
-    branches: [claude/project-thread-rzd5pd]
-    paths: [app/providers/mops_bulk.py, jobs/refresh_mops_bulk.py, .github/workflows/probe-mops-bulk.yml]
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
