@@ -574,3 +574,18 @@ def test_put_many_leased_rejects_writer_that_waited_past_expiry_on_sqlite():
     assert not put_many_leased({'test:mops:race-doc': {'v': 1}}, 'test:mops:race', owner, seconds=1)
     holder.join()
     assert get('test:mops:race-doc') is None
+
+
+
+def test_tw_financials_stops_when_its_lease_commit_is_refused(monkeypatch):
+    """The per-stock MOPSFIN writer also commits only under its live lease."""
+    from unittest.mock import Mock
+    import jobs.refresh_tw_financials as tw
+    from tests.test_tw_financial_diagnostics import seed_metadata, payload
+    from app.db import get
+    seed_metadata()
+    monkeypatch.setattr(tw, 'request', Mock(side_effect=[payload(), payload('roe_pct')]))
+    monkeypatch.setattr(tw, 'put_many_leased', lambda docs, key, owner: False)
+    result = tw.run(['6488.TWO'], max_requests=2)
+    assert result['stop_reason'] == 'lease_lost' and result['updated_symbols'] == 0
+    assert get('financial:official:6488.TWO') is None

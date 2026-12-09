@@ -101,9 +101,9 @@ def test_metadata_request_limit_is_not_success_and_resumes(monkeypatch):
 def test_busy_does_not_overwrite_active_worker_result(monkeypatch):
     from contextlib import contextmanager
     @contextmanager
-    def busy(*args):yield False
+    def busy(*args):yield None
     put('jobs:tw_financials',{'state':'active'})
-    monkeypatch.setattr(job,'leased',busy)
+    monkeypatch.setattr(job,'owned_lease',busy)
     result=job.run(['6488.TWO'])
     assert result['stop_reason']=='worker_busy'
     assert get('jobs:tw_financials')=={'state':'active'}

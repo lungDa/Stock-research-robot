@@ -1,7 +1,7 @@
 """Small resumable official annual EPS/ROE batches, without a paid data token."""
 import os,re,time,copy
 from datetime import datetime,timezone
-from app.db import init_db,get,get_many,put,put_many,leased
+from app.db import init_db,get,get_many,put,put_many,owned_lease,put_many_leased
 from app.services.data_queue import requested,source_slot
 from app.services.accounts import member_users
 from app.services.watchlist import watches
@@ -61,7 +61,7 @@ def run(symbols=None,max_requests=4,seconds=24):
         elif time.monotonic()-start>=seconds:stop_reason='time_limit'
         else:return False
         return True
-    with leased('annual:worker',180) as owned:
+    with owned_lease('annual:worker',180) as owned:
         if not owned:return finish('busy','worker_busy',persist=False)
         if symbols is None:
             symbols=list(requested())+[s for u in member_users() for s in watches(u)]
@@ -176,7 +176,10 @@ def run(symbols=None,max_requests=4,seconds=24):
                     current.update(row);current['field_sources']=sources
                 shared.update(updated_at=datetime.now(timezone.utc).isoformat(),status='partial',company_display=company['display'])
                 stage='年度'+field+'寫入'
-                put('financial:official:'+symbol,shared)
+                # Commit only while still holding the shared lease, so a
+                # stalled worker cannot overwrite another writer's fields.
+                if not put_many_leased({'financial:official:'+symbol:shared},'annual:worker',owned):
+                    stop_reason='lease_lost';break
                 put(key,{'status':'ok','at':now,'years':sorted(rows),'next_attempt':now+7*86400})
                 next_cursor=(i+1)%len(tasks)
                 put(cursor_key,{'value':next_cursor})
