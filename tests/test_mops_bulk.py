@@ -549,3 +549,4 @@ def test_put_many_leased_requires_live_ownership():
     release_lease('test:mops:lease', owner)
     assert not put_many_leased({'test:mops:doc': {'v': 3}}, 'test:mops:lease', owner)
     assert get('test:mops:doc') == {'v': 1}
+

@@ -138,19 +138,28 @@ def put_many_leased(documents, key, owner, seconds=180):
     The lease row is locked and extended in the same transaction as the
     write, so a writer whose lease lapsed can never commit stale documents."""
     import time
-    from sqlalchemy import select
+    from sqlalchemy import select, update
     if engine.dialect.name == 'postgresql':
         from sqlalchemy.dialects.postgresql import insert
     else:
         from sqlalchemy.dialects.sqlite import insert
-    now=time.time()
     with Session.begin() as session:
-        query=select(Lease).where(Lease.key==key,Lease.owner==owner,Lease.expires_at>now)
-        if engine.dialect.name=='postgresql':query=query.with_for_update()
-        lease=session.scalars(query).first()
-        if lease is None:
-            return False
-        lease.expires_at=now+seconds
+        if engine.dialect.name=='postgresql':
+            # Take the row lock first and only then read the clock: a writer
+            # that waited for the lock past its expiry must see it expired.
+            lease=session.execute(select(Lease.owner,Lease.expires_at).where(Lease.key==key)
+                                  .with_for_update()).first()
+            now=time.time()
+            if lease is None or lease.owner!=owner or not lease.expires_at>now:
+                return False
+            session.execute(update(Lease).where(Lease.key==key).values(expires_at=now+seconds))
+        else:
+            # SQLite serialises writers: this first write statement takes the
+            # database lock, and its condition is evaluated under it.
+            now=time.time()
+            if not session.execute(update(Lease).where(Lease.key==key,Lease.owner==owner,Lease.expires_at>now)
+                                   .values(expires_at=now+seconds)).rowcount:
+                return False
         rows=[{'key':k,'payload':json.dumps(v,ensure_ascii=False,allow_nan=False)} for k,v in sorted(documents.items())]
         for start in range(0,len(rows),80):
             statement=insert(Document).values(rows[start:start+80])
