@@ -100,7 +100,7 @@ def test_retries_are_bounded_and_drop_message_text(monkeypatch):
     sleeps = []
     now = time.time()
     queue.enqueue([event()], now)
-    ticks = iter(range(0, 100, 7))  # ~45 s of retries; reply window is over at the end
+    ticks = iter(range(0, 100, 8))  # retries span the reply window; it is over at the end
     queue.process(['e1'], sleep=sleeps.append, clock=lambda: now + next(ticks))
     assert len(attempts) == 1 + len(queue.RETRY_DELAYS)
     assert sleeps == list(queue.RETRY_DELAYS)

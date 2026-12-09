@@ -101,3 +101,21 @@ def test_cursor_holds_when_quota_cuts_the_batch_short(monkeypatch):
     _install_universe(now, symbols)
     result = job.run()
     assert result['advanced'] is False and result['cursor_after'] == 0
+
+
+def test_cash_worker_reports_time_limit_when_budget_runs_out(monkeypatch):
+    """Inner loops that stop on the deadline must surface time_limit."""
+    import jobs.refresh_cash_dividends as cash
+    real = cash.time.monotonic
+    start = real()
+    calls = {'n': 0}
+    def clock():
+        calls['n'] += 1
+        # Plenty of time for setup, then the budget is gone.
+        return start if calls['n'] < 4 else start + 1000
+    monkeypatch.setattr(cash.time, 'monotonic', clock)
+    monkeypatch.setattr(cash, 'universe', lambda: (['2330.TW', '2317.TW'], True))
+    from app.db import put
+    put('cashflow:catalog', {'at': __import__('time').time(), 'metric': 'x'})
+    result = cash.run(symbols=['2330.TW'])
+    assert result.get('stop_reason') == 'time_limit', result

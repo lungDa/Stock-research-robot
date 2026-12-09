@@ -189,6 +189,9 @@ def run(symbols=None,max_requests=2,years=5):
                 if status in (401,403,429):
                     put('annual:source:mopsfin',{'next_attempt':now+86400,**detail});break
         mark('backfill_work')
+        # Any of the inner loops may have stopped on the time budget; report it
+        # so a whole-market cursor does not skip companies it never reached.
+        if stop_reason is None and time.monotonic()>=deadline-12:stop_reason='time_limit'
         # Rotate years across runs even if the current slice had no eligible rows.
         put('cashflow:year_cursor',{'value':(year_cursor+max(1,visited_years))%len(requested_years)})
         result={**summary,'state':'partial' if failures or not complete else 'finished','cash_requests':count,

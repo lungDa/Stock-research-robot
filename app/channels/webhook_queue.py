@@ -141,7 +141,7 @@ def process(ids, sleep=time.sleep, clock=time.time):
             # A newer redelivery has another version and its own worker; an
             # entry still inside its window is left for that worker.
             version, received = seen.get(event_id, (None, 0))
-            if version and clock() - received >= REPLY_WINDOW - 10:
+            if version and clock() - received >= REPLY_WINDOW:
                 _discard(event_id, version)
         except Exception as exc:
             webhook.report('queue_cleanup', exc)
