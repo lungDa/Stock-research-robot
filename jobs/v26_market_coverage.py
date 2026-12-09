@@ -54,14 +54,17 @@ def batch_size(value, total):
         return 80
 
 
-def daily_history(previous, rolling_summary, today, keep=60):
+def daily_history(previous, rolling_summary, today, keep=60, full_pass=True):
     """Keep one fixed-denominator point per Taipei day for trend tracking.
 
     Only a pass that audited every symbol of a verified universe is recorded,
     so the series never mixes rotating samples with whole-market figures.
     """
-    rows = [r for r in (previous or {}).get('days', []) if isinstance(r, dict) and r.get('date') != today]
-    if rolling_summary.get('market_complete') and rolling_summary.get('universe_verified'):
+    rows = [r for r in (previous or {}).get('days', []) if isinstance(r, dict)]
+    # Only this run's own whole-universe pass may write today's point; a
+    # rotating sample (even with recent observations) leaves history as is.
+    if full_pass and rolling_summary.get('market_complete') and rolling_summary.get('universe_verified'):
+        rows = [r for r in rows if r.get('date') != today]
         rows.append({'date': today,
                      'coverage_ratio_market': rolling_summary.get('coverage_ratio_market'),
                      'markets': {m: {k: v.get(k) for k in ('universe_symbols', 'known_items',
@@ -204,7 +207,8 @@ def run():
               'v27:coverage:rolling_observations':rolling,
               'v27:coverage:rolling':rolling['summary'],
               'v27:coverage:daily_history':daily_history(get('v27:coverage:daily_history',{}),
-                                                          rolling['summary'],str(local_now().date()))})
+                                                          rolling['summary'],str(local_now().date()),
+                                                          full_pass=len(selected)==len(symbols))})
     return {**summary,'rolling':rolling['summary']}
 
 

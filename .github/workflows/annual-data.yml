@@ -7,7 +7,7 @@ concurrency:
   # Share the daily worker's group: do not race its checkpoints.
   group: lighthouse-scan
   cancel-in-progress: false
-  # Keep every waiting run; without this a later backfill replaces a pending Daily scan.
+  # Keep waiting runs (up to 100); without this a later backfill replaces a pending Daily scan.
   queue: max
 jobs:
   annual:

@@ -38,3 +38,13 @@ def test_daily_history_records_only_whole_market_passes():
     assert 'missing_by_factor_audited' not in history['days'][0]['markets']['TW']
     history = daily_history(history, full, '2026-12-10', keep=1)
     assert [d['date'] for d in history['days']] == ['2026-12-10']
+
+
+def test_rotating_sample_never_overwrites_todays_whole_market_point():
+    from jobs.v26_market_coverage import daily_history
+    full = {'market_complete': True, 'universe_verified': True, 'coverage_ratio_market': 0.12, 'markets': {}}
+    history = daily_history({}, full, '2026-12-09')
+    later = daily_history(history, {**full, 'coverage_ratio_market': 0.5}, '2026-12-09', full_pass=False)
+    assert [d['coverage_ratio_market'] for d in later['days']] == [0.12]
+    gone = daily_history(history, {'market_complete': False}, '2026-12-09')
+    assert len(gone['days']) == 1

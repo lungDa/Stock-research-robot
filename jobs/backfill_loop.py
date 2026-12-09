@@ -85,9 +85,14 @@ def run_step(step, timeout, runner=subprocess.run):
         done = runner(COMMANDS[step], env=env, capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         return {'state': 'timeout'}
+    if done.stderr:
+        # Diagnostics go to the job log only; steps never log credentials.
+        print(f'[{step}] stderr tail:\n' + done.stderr[-1500:], file=sys.stderr, flush=True)
     result = last_json(done.stdout)
     if result is None:
         return {'state': 'failed', 'returncode': done.returncode}
+    if done.returncode and isinstance(result, dict):
+        result = {**result, 'returncode': done.returncode}
     return result
 
 
@@ -107,6 +112,8 @@ def loop(steps, seconds, runner=subprocess.run, clock=time.monotonic):
             row['batches'] += 1
             row['requests'] += requests_made(step, result)
             row['last_state'] = result.get('state') if isinstance(result, dict) else None
+            if isinstance(result, dict) and result.get('returncode'):
+                row['last_returncode'] = result['returncode']
             ok, reason = keep_going(step, result)
             if not ok:
                 row['stopped'] = reason

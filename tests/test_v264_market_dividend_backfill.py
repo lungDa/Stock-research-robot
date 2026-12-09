@@ -89,3 +89,15 @@ def test_cursor_does_not_advance_on_cooldown(monkeypatch):
     for i in range(2):
         _install_universe(now + i, symbols)
         assert job.run()['cursor_before'] == 0
+
+
+def test_cursor_holds_when_quota_cuts_the_batch_short(monkeypatch):
+    import time
+    from jobs import v264_market_dividend_backfill as job
+    monkeypatch.setattr(job, 'refresh', lambda symbols, years, max_requests:
+                        {'state': 'partial', 'cash_requests': 0, 'stop_reason': 'source_quota'})
+    symbols = ['%04d.TW' % n for n in range(1000, 1050)]
+    now = time.time() - 60
+    _install_universe(now, symbols)
+    result = job.run()
+    assert result['advanced'] is False and result['cursor_after'] == 0

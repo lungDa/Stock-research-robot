@@ -98,3 +98,12 @@ def test_tracked_turn_yields_to_market_when_all_tracked_feeds_cool_down():
     # A feed with no record yet is due; never hide tracked work.
     assert tracked_feeds_due(['2330.TW', '2317.TW'], now) is True
     assert tracked_feeds_due([], now) is False
+
+
+def test_tracked_etf_or_invalid_symbol_does_not_claim_the_turn():
+    import time
+    from app.db import put
+    from jobs.refresh_tw_financials import tracked_feeds_due
+    now = time.time()
+    put('quote:0050.TW', {'kind': 'ETF'})
+    assert tracked_feeds_due(['0050.TW', 'AAPL'], now) is False

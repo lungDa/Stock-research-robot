@@ -26,7 +26,13 @@ def tracked_feeds_due(symbols,now):
     tracked work. When every tracked feed is cooling down, the tracked turn
     would only scan cooldowns; the market cohort uses that turn instead.
     """
-    keys=['mopsfin:feed:'+normalize(s)+':'+field for s in symbols if s.strip() for field in ('eps','roe_pct')]
+    eligible=sorted({normalize(s) for s in symbols if s.strip()})
+    eligible=[s for s in eligible if re.fullmatch(r'\d{4}\.(TW|TWO)',s)]
+    quotes={}
+    for at in range(0,len(eligible),80):quotes.update(get_many(['quote:'+s for s in eligible[at:at+80]]))
+    # The tracked turn skips ETFs; they must not keep claiming that turn.
+    eligible=[s for s in eligible if quotes.get('quote:'+s,{}).get('kind')!='ETF']
+    keys=['mopsfin:feed:'+s+':'+field for s in eligible for field in ('eps','roe_pct')]
     if not keys:return False
     states={}
     for at in range(0,len(keys),80):states.update(get_many(keys[at:at+80]))

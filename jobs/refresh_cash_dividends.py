@@ -72,9 +72,12 @@ def run(symbols=None,max_requests=2,years=5):
         if now<get('annual:source:mopsfin',{}).get('next_attempt',0):return {**summary,'state':'cooldown'}
         # Start the HTTP budget after expensive universe/classification reads.
         start=time.monotonic()
+        stop_reason=None
         def download(path,**kwargs):
-            nonlocal count
-            if count>=max_requests or time.monotonic()>=deadline-12 or not source_slot('mopsfin',48):raise StopIteration
+            nonlocal count,stop_reason
+            if count>=max_requests:stop_reason='request_limit';raise StopIteration
+            if time.monotonic()>=deadline-12:stop_reason='time_limit';raise StopIteration
+            if not source_slot('mopsfin',48):stop_reason='source_quota';raise StopIteration
             count+=1;return request(path,**kwargs)
         metric=get('cashflow:catalog',{})
         catalog_state=get('cashflow:catalog_state',{})
@@ -83,7 +86,7 @@ def run(symbols=None,max_requests=2,years=5):
             if now-metric.get('at',0)>7*86400 or not metric.get('metric'):
                 metric={'at':now,'metric':catalog(download('/'))};put('cashflow:catalog',metric)
                 put('cashflow:catalog_state',{'next_attempt':0})
-        except StopIteration:return {**summary,'state':'limited','cash_requests':count}
+        except StopIteration:return {**summary,'state':'limited','cash_requests':count,'stop_reason':stop_reason}
         except Exception as exc:
             detail=describe(exc,'現金流量表目錄')
             put('cashflow:catalog_state',{'next_attempt':now+3600,'parser_version':2,**detail})
@@ -190,7 +193,7 @@ def run(symbols=None,max_requests=2,years=5):
         result={**summary,'state':'partial' if failures or not complete else 'finished','cash_requests':count,
             'elapsed_request_budget_seconds':round(time.monotonic()-start,2),
             'elapsed_total_seconds':round(65-max(0,deadline-time.monotonic()),2),
-            'updated_fields':updated,'failed_feeds':failures,'missing_fields':missing,
+            'updated_fields':updated,'failed_feeds':failures,'missing_fields':missing,'stop_reason':stop_reason,
             'failure_details':failure_details,'missing_reasons':missing_reasons,'updated_samples':updated_samples,'phase_seconds':phases,'updated_at':datetime.now(timezone.utc).isoformat()}
         put('jobs:cash_dividends',result);return result
 

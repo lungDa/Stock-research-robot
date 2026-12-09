@@ -120,3 +120,20 @@ def test_annual_valid_empty_response_is_degraded_not_broken():
     empty = {"state": "partial", "result": {"state": "partial", "failed_feeds": 1,
              "failure_details": [{"error_code": "no_data"}]}}
     assert step_health(empty) == "degraded"
+
+
+def test_consecutive_timeout_survives_an_interrupted_run(monkeypatch):
+    import subprocess
+    from app.db import get, put
+    from jobs import refresh_data
+    monkeypatch.setattr(refresh_data, "STEPS", ["annual"])
+    def hang(*args, **kwargs):
+        raise subprocess.TimeoutExpired(args[0], 1)
+    monkeypatch.setattr(refresh_data.subprocess, "run", hang)
+    first = refresh_data.run()
+    assert first["step_health"]["annual"] == "degraded"
+    # A later run that was killed before reaching this step overwrote the run document.
+    put("jobs:data_refresh", {"state": "running", "steps": {}})
+    second = refresh_data.run()
+    assert second["step_health"]["annual"] == "broken"
+    assert get("jobs:data_refresh:last_steps")["annual"]["state"] == "timeout"

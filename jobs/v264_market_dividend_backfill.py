@@ -89,7 +89,9 @@ def run():
         outcome = refresh(symbols=batch, years=5, max_requests=4)
         state = outcome.get('state')
         # Do not skip a batch that could not run because of cooldown or lease.
-        advanced = state not in ('busy', 'cooldown', 'failed', 'limited')
+        # Nor one cut short by the daily source quota or the time budget.
+        advanced = (state not in ('busy', 'cooldown', 'failed', 'limited')
+                    and outcome.get('stop_reason') not in ('source_quota', 'time_limit'))
         next_offset = (offset + len(batch)) % len(symbols) if advanced else offset
         if advanced:
             put(CURSOR_KEY, {'offset': next_offset, 'snapshot_at': snapshot['at'],
@@ -104,6 +106,7 @@ def run():
                   'updated_fields': outcome.get('updated_fields', 0),
                   'failed_feeds': outcome.get('failed_feeds', 0),
                   'advanced': advanced,
+                  'stop_reason': outcome.get('stop_reason'),
                   'note': '游標輪詢不代表五年資料已補齊；逐年度仍以來源證明稽核為準'}
         put(PROGRESS_KEY, result)
         return result

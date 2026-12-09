@@ -58,7 +58,7 @@ def test_redelivery_keeps_new_token_without_repeating_command(monkeypatch):
     now = time.time()
     queue.enqueue([event(token='old')], now)
     assert queue.process_one('e1', now) == 'retry'
-    # LINE redelivers the same event with a new token.
+    # A redelivery (here with a different token) refreshes the stored entry.
     queue.enqueue([event(token='new')], now + 5)
     assert get('line:queue:e1')['event']['replyToken'] == 'new'
     assert queue.process_one('e1', now + 6) == 'done'
@@ -123,3 +123,61 @@ def test_startup_answers_events_left_by_a_stopped_instance(monkeypatch):
         pass
     assert calls == ['tok-left']
     assert documents_with_prefix('line:queue:') == {}
+
+
+def test_slow_worker_does_not_delete_a_newer_redelivery():
+    now = time.time()
+    queue.enqueue([event()], now)
+    queue.enqueue([event()], now + 3)  # redelivered while the first was in flight
+    queue._discard('e1', now)
+    assert get('line:queue:e1')['received_at'] == now + 3
+    queue._discard('e1', now + 3)
+    assert get('line:queue:e1') is None
+
+
+def test_failed_maintenance_notice_is_retried(monkeypatch):
+    monkeypatch.setattr(webhook, 'notify_unavailable', lambda events, message: False)
+    queue.enqueue([event()])
+    put('system:maintenance', {'enabled': True})
+    assert queue.process_one('e1') == 'retry'
+    assert get('line:queue:e1') is not None
+
+
+def test_redelivery_past_twenty_minutes_from_original_event_expires(monkeypatch):
+    calls = []
+    monkeypatch.setattr(line, 'reply', lambda *a: calls.append(a))
+    now = time.time()
+    old = {**event(), 'timestamp': int((now - 25 * 60) * 1000)}
+    queue.enqueue([old], now)
+    assert queue.process_one('e1', now + 1) == 'expired'
+    assert calls == []
+
+
+def test_batch_is_stored_atomically(monkeypatch):
+    import app.channels.webhook_queue as q
+    def boom(entries):
+        raise RuntimeError('db down')
+    monkeypatch.setattr(q, 'put_many', boom)
+    import pytest
+    with pytest.raises(RuntimeError):
+        q.enqueue([event('a'), event('b')])
+    assert documents_with_prefix('line:queue:') == {}
+
+
+def test_post_start_watch_answers_late_events_then_stops(monkeypatch):
+    import threading
+    calls = []
+    monkeypatch.setattr(line, 'reply', lambda token, text: calls.append(token))
+    class Stop:
+        def __init__(self):
+            self.waits = 0
+        def wait(self, seconds):
+            self.waits += 1
+            if self.waits == 1:
+                queue.enqueue([event('late', 'tok-late')])
+            return False
+    stop = Stop()
+    queue.watch_after_start(stop, seconds=30, interval=10)
+    assert calls == ['tok-late']
+    real = threading.Event(); real.set()
+    queue.watch_after_start(real, seconds=60, interval=10)  # returns at once when stopped
