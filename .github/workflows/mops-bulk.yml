@@ -1,0 +1,50 @@
+name: MOPS all-market annual backfill
+# One MOPS summary request covers a whole market-year (~1,000 companies), so
+# this fills EPS, ROE, revenue and resolved cash dividends far faster than the
+# per-stock MOPSFIN backfill (48 requests a day). Reports are re-downloaded
+# only when stale (latest two years: 3 days, older: 30 days).
+on:
+  workflow_dispatch:
+    inputs:
+      max_requests:
+        description: '本輪最多下載幾份彙總報表（冷啟動共 44 份）'
+        required: false
+        default: '16'
+  schedule:
+    # 06:50, 14:50 and 22:50 Taipei. Pages take ~25 s each, so a run downloads
+    # ~10-14 reports; the 44-report cold start completes in about two days.
+    - cron: '50 6,14,22 * * *'
+permissions:
+  contents: read
+# Own group: writes to financial:official:* are serialised by the shared
+# 'annual:worker' DB lease and the universe is only read, so this never
+# holds up the Daily scan.
+concurrency:
+  group: mops-bulk
+  cancel-in-progress: false
+jobs:
+  mops-bulk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      DATABASE_URL: ${{ secrets.DATABASE_URL }}
+      USER_TOKENS_JSON: ${{ secrets.USER_TOKENS_JSON }}
+      MAX_REQUESTS: ${{ inputs.max_requests || '16' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install --disable-pip-version-check -r requirements-worker.txt
+      - name: Check database and maintenance state
+        run: |
+          python -c "import os; assert os.getenv('DATABASE_URL','').startswith(('postgres','postgresql')), 'DATABASE_URL missing'"
+          python -m jobs.maintenance_guard
+      # The verified universe (<48 h old) is maintained by the half-hourly
+      # backfill workflows; this job only reads it, so it can run outside
+      # the lighthouse-scan group. If it is stale the job exits without writing.
+      - name: Download MOPS summary reports and fill missing annual fields
+        timeout-minutes: 14
+        run: |
+          case "$MAX_REQUESTS" in ''|*[!0-9]*) echo "max_requests must be a number"; exit 2;; esac
+          python -m jobs.refresh_mops_bulk --seconds 720 --max-requests "$MAX_REQUESTS"

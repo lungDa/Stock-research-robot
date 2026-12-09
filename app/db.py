@@ -122,6 +122,53 @@ def release_lease(key, owner):
     with Session.begin() as s:s.execute(delete(Lease).where(Lease.key==key,Lease.owner==owner))
 
 
+def renew_lease(key, owner, seconds=180):
+    """Extend a lease only while ``owner`` still holds it; False if it lapsed."""
+    import time
+    from sqlalchemy import update
+    now=time.time()
+    with Session.begin() as s:
+        return bool(s.execute(update(Lease).where(Lease.key==key,Lease.owner==owner,Lease.expires_at>now)
+                              .values(expires_at=now+seconds)).rowcount)
+
+
+def put_many_leased(documents, key, owner, seconds=180):
+    """Upsert documents only while ``owner`` holds lease ``key``, in one transaction.
+
+    The lease row is locked and extended in the same transaction as the
+    write, so a writer whose lease lapsed can never commit stale documents."""
+    import time
+    from sqlalchemy import select, update
+    if engine.dialect.name == 'postgresql':
+        from sqlalchemy.dialects.postgresql import insert
+    else:
+        from sqlalchemy.dialects.sqlite import insert
+    with Session.begin() as session:
+        if engine.dialect.name=='postgresql':
+            # Take the row lock first and only then read the clock: a writer
+            # that waited for the lock past its expiry must see it expired.
+            lease=session.execute(select(Lease.owner,Lease.expires_at).where(Lease.key==key)
+                                  .with_for_update()).first()
+            now=time.time()
+            if lease is None or lease.owner!=owner or not lease.expires_at>now:
+                return False
+            session.execute(update(Lease).where(Lease.key==key).values(expires_at=now+seconds))
+        else:
+            # SQLite serialises writers. A no-op write takes the database
+            # write lock first (waiting if needed); only then read the clock.
+            session.execute(update(Lease).where(Lease.key==key).values(owner=Lease.owner))
+            now=time.time()
+            if not session.execute(update(Lease).where(Lease.key==key,Lease.owner==owner,Lease.expires_at>now)
+                                   .values(expires_at=now+seconds)).rowcount:
+                return False
+        rows=[{'key':k,'payload':json.dumps(v,ensure_ascii=False,allow_nan=False)} for k,v in sorted(documents.items())]
+        for start in range(0,len(rows),80):
+            statement=insert(Document).values(rows[start:start+80])
+            session.execute(statement.on_conflict_do_update(index_elements=[Document.key],
+                                                            set_={'payload':statement.excluded.payload}))
+    return True
+
+
 def reserve_budget(key, cap):
     """Two statements, independent of the size of the daily quota."""
     import time
@@ -138,6 +185,15 @@ def reserve_budget(key, cap):
 
 
 from contextlib import contextmanager
+@contextmanager
+def owned_lease(key,seconds=180):
+    """Like leased(), but yields the owner token (or None) for renew_lease()."""
+    owner=acquire_lease(key,seconds)
+    try:yield owner
+    finally:
+        if owner:release_lease(key,owner)
+
+
 @contextmanager
 def leased(key,seconds=180):
     owner=acquire_lease(key,seconds)

@@ -36,7 +36,7 @@ STEP_ENV = {
 DEFAULT_BACKGROUND_CAPS = 'mopsfin=36,finmind=70'
 STOP_STATES = {'busy', 'idle', 'cooldown', 'failed', 'timeout', 'blocked_unverified_universe'}
 STOP_REASONS = {'source_quota', 'source_cooldown', 'feed_cooldown', 'worker_busy',
-                'no_symbols', 'catalog_failure'}
+                'no_symbols', 'catalog_failure', 'lease_lost'}
 # Leave room for the last batch to finish before the job's own timeout.
 MIN_REMAINING = 20
 
