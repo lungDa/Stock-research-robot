@@ -132,6 +132,33 @@ def renew_lease(key, owner, seconds=180):
                               .values(expires_at=now+seconds)).rowcount)
 
 
+def put_many_leased(documents, key, owner, seconds=180):
+    """Upsert documents only while ``owner`` holds lease ``key``, in one transaction.
+
+    The lease row is locked and extended in the same transaction as the
+    write, so a writer whose lease lapsed can never commit stale documents."""
+    import time
+    from sqlalchemy import select
+    if engine.dialect.name == 'postgresql':
+        from sqlalchemy.dialects.postgresql import insert
+    else:
+        from sqlalchemy.dialects.sqlite import insert
+    now=time.time()
+    with Session.begin() as session:
+        query=select(Lease).where(Lease.key==key,Lease.owner==owner,Lease.expires_at>now)
+        if engine.dialect.name=='postgresql':query=query.with_for_update()
+        lease=session.scalars(query).first()
+        if lease is None:
+            return False
+        lease.expires_at=now+seconds
+        rows=[{'key':k,'payload':json.dumps(v,ensure_ascii=False,allow_nan=False)} for k,v in sorted(documents.items())]
+        for start in range(0,len(rows),80):
+            statement=insert(Document).values(rows[start:start+80])
+            session.execute(statement.on_conflict_do_update(index_elements=[Document.key],
+                                                            set_={'payload':statement.excluded.payload}))
+    return True
+
+
 def reserve_budget(key, cap):
     """Two statements, independent of the size of the daily quota."""
     import time

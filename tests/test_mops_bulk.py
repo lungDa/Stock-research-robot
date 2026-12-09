@@ -183,6 +183,7 @@ class FakeDB(dict):
         super().__init__(*a, **k)
         self.lease_free = True
         self.renewable = True
+        self.committable = True
 
     def db(self):
         @contextmanager
@@ -193,7 +194,8 @@ class FakeDB(dict):
             yield 'owner' if self.lease_free else None
         return {'get': lambda k, d=None: self.get(k, d), 'get_many': lambda keys: {k: self[k] for k in keys if k in self},
                 'put': self.__setitem__, 'put_many': self.update, 'leased': leased,
-                'owned_lease': owned_lease, 'renew_lease': lambda key, owner, seconds: self.renewable}
+                'owned_lease': owned_lease, 'renew_lease': lambda key, owner, seconds: self.renewable,
+                'put_many_leased': lambda docs, key, owner: self.committable and (self.update(docs) or True)}
 
 
 def fake_fetch(pages):
@@ -514,3 +516,36 @@ def test_dividend_streak_prefers_paid_total_over_resolved_per_share():
     assert value_for({}, rows, 'dividend_streak', 10, date(2026, 12, 9)) == 2
     rows['2023'].pop('field_sources')          # a declared/personal per-share value keeps priority
     assert value_for({}, rows, 'dividend_streak', 10, date(2026, 12, 9)) == 10
+
+
+def test_legacy_snapshots_without_schema_are_ignored():
+    store = FakeDB({job.SNAPSHOT_KEY.format(report='t163sb04', market='sii', year=2024): {
+                        'at': 1, 'as_of': '2025-01-01', 'data': {'2330': {'eps': 99.0, 'revenue_thousand': 1.0}}},
+                    job.SNAPSHOT_KEY.format(report='t05st09sub', market='sii', year=2024): {
+                        'at': 1, 'as_of': '2025-01-01', 'data': {'final': {}, 'rejected': []}}})
+    result = job.run(db=store.db(), fetch=fake_fetch({('t05st09sub', 'sii', 2024): dividends(*TSMC_2024)}),
+                     today=date(2025, 12, 9), now=1e9, allowed=universe('2330.TW'), sleep=lambda s: None)
+    row = store['financial:official:2330.TW']['rows']['2024']
+    assert 'eps' not in row and row['cash_dividend_per_share'] == 17.0
+    assert result['contract_errors'] > 0      # other years had no pages in this fake
+
+
+def test_commit_refused_after_lease_lapse_writes_nothing():
+    store = FakeDB()
+    store.committable = False
+    result = job.run(db=store.db(), fetch=fake_fetch(VERIFIED), today=date(2025, 12, 9), now=1e9,
+                     allowed=universe('2330.TW'), sleep=lambda s: None, max_requests=2)
+    assert 'financial:official:2330.TW' not in store
+    assert result['written']['complete'] is False and result['state'] == 'limited'
+
+
+def test_put_many_leased_requires_live_ownership():
+    from app.db import acquire_lease, release_lease, put_many_leased, get
+    owner = acquire_lease('test:mops:lease', 60)
+    assert owner
+    assert put_many_leased({'test:mops:doc': {'v': 1}}, 'test:mops:lease', owner)
+    assert get('test:mops:doc') == {'v': 1}
+    assert not put_many_leased({'test:mops:doc': {'v': 2}}, 'test:mops:lease', 'someone-else')
+    release_lease('test:mops:lease', owner)
+    assert not put_many_leased({'test:mops:doc': {'v': 3}}, 'test:mops:lease', owner)
+    assert get('test:mops:doc') == {'v': 1}

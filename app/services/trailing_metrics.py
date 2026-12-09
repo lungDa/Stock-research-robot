@@ -2,11 +2,11 @@
 import copy,time
 from datetime import date,timedelta
 from app.providers.annual_free import finite
-from app.services.freshness import local_now
+from app.services import freshness
 
 
 def attach(data,shared,paid=None,manual=None,today=None):
-    data=copy.deepcopy(data);today=today or local_now().date()
+    data=copy.deepcopy(data);today=today or freshness.local_now().date()  # looked up per call
     if data.get('kind') not in ('STOCK','ETF'):return data
     details=copy.deepcopy(shared.get('trailing',{}));manual=manual or {}
     details.pop('paid_yield_pct',None)  # Always recompute the rolling window at the current price.
