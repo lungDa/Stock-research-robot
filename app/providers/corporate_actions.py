@@ -90,20 +90,25 @@ def compact_catalog(feed, records, start, end):
     if not isinstance(records, list) or not records:raise ValueError('whole-market event catalog is empty or invalid')
     before, after = FEEDS[feed]
     events, invalid = {}, set()
+    valid_rows = 0
     for row in records:
         if not isinstance(row, dict) or not str(row.get('stock_id') or '').strip():
             raise ValueError('invalid event row')
         code = str(row['stock_id']).strip()
+        # Validate every row, in or out of the window, so a changed schema can
+        # never pass as "no events in this period".
         try:
             day = date.fromisoformat(row['date']).isoformat()
-            if not start <= day <= end:continue
             event = {'date':day,'before':positive(row[before]),'after':positive(row[after]),'feed':feed}
         except (KeyError, TypeError, ValueError):
             invalid.add(code);continue
+        valid_rows += 1
+        if not start <= day <= end:continue
         company = events.setdefault(code, {})
         if day in company and company[day] != event:
             invalid.add(code);continue
         company[day] = event
+    if not valid_rows:raise ValueError('whole-market event catalog has no valid rows')
     return ({code:list(days.values()) for code,days in events.items() if code not in invalid}, sorted(invalid))
 
 

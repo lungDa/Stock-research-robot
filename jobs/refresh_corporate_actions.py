@@ -84,7 +84,7 @@ def run(symbols=None, max_requests=None, seconds=None):
         # Within each tier the oldest coverage goes first, so one symbol that
         # keeps failing cannot starve the rest; failures wait an hour.
         symbol_tasks=sorted(((s,f) for s in ordered for f in SYMBOL_FEEDS),
-                            key=lambda t:(tier[t[0]],_coverage_end(states[t]),ordered.index(t[0])))
+                            key=lambda t:(tier[t[0]],_coverage_end(states[t]),states[t].get('attempted_at',0),ordered.index(t[0])))
         # Shared catalogs first: one request each serves every symbol.
         tasks=[(None,f) for f in CATALOG_FEEDS]+symbol_tasks
         checked=0;failed_symbols=set()
@@ -105,7 +105,7 @@ def run(symbols=None, max_requests=None, seconds=None):
             if not source_slot('finmind_corporate',CORPORATE_DAILY_SHARE):stop_reason='corporate_share';checked-=1;stale-=1;break
             if not source_slot('finmind',100):stop_reason='source_quota';checked-=1;stale-=1;break
             count+=1
-            put(key,{**old,'next_attempt':now+3600})
+            put(key,{**old,'next_attempt':now+3600,'attempted_at':now})
             # Catalogs are requested from CATALOG_SINCE so a valid answer is never empty.
             params=request_parameters(feed, symbol or '0000.TW', min(start,CATALOG_SINCE) if symbol is None else start, end)
             try:
@@ -117,11 +117,12 @@ def run(symbols=None, max_requests=None, seconds=None):
                 if symbol is None:
                     events,invalid=compact_catalog(feed,payload.get('data'),start,end)
                     put(key,{'status':'ok','events':events,'invalid':invalid,'coverage_windows':[window],
-                             'catalog_contract':CATALOG_CONTRACT,'source':'FinMind / '+feed,'as_of':end,'next_attempt':0})
+                             'catalog_contract':CATALOG_CONTRACT,'source':'FinMind / '+feed,'as_of':end,'next_attempt':0,
+                             'attempted_at':now})
                 else:
                     events=compact(feed,payload.get('data'),symbol,start,end)
                     states[(symbol,feed)]={'status':'ok','events':events,'coverage_windows':[window],
-                             'source':'FinMind / '+feed,'as_of':end,'next_attempt':0}
+                             'source':'FinMind / '+feed,'as_of':end,'next_attempt':0,'attempted_at':now}
                     put(key,states[(symbol,feed)])
                 refreshed+=1
             except Exception as exc:
@@ -130,7 +131,7 @@ def run(symbols=None, max_requests=None, seconds=None):
                 code=describe(exc,'除權息事件')['error_code']
                 failure_details.append({'error_code':code})
                 # Retain the old verified interval, but never extend it after failure.
-                put(key,{**old,'next_attempt':now+3600,'last_failure':type(exc).__name__})
+                put(key,{**old,'next_attempt':now+3600,'attempted_at':now,'last_failure':type(exc).__name__})
                 if code in COOLDOWN_CODES:
                     put('annual:source:finmind',{'next_attempt':now+86400})
                     stop_reason='source_cooldown';break
@@ -138,16 +139,20 @@ def run(symbols=None, max_requests=None, seconds=None):
         pending=stale-refreshed+(len(tasks)-checked)
         priority_pending=sum(1 for (symbol,feed),state in states.items()
                              if tier[symbol]==0 and not covers(state.get('coverage_windows',[]),start,end))
-        catalogs_ok=all(feed_state(get,ordered[0],f).get('status')=='ok' and covers(
-            feed_state(get,ordered[0],f).get('coverage_windows',[]),start,end) for f in CATALOG_FEEDS)
+        catalogs={f:get(catalog_key(f),{}) or {} for f in CATALOG_FEEDS}
+        catalogs_ok=all(c.get('status')=='ok' and c.get('catalog_contract')==CATALOG_CONTRACT and
+                        covers(c.get('coverage_windows',[]),start,end) for c in catalogs.values())
+        # Companies whose catalog rows failed validation stay unverified; more
+        # requests cannot fix that, so they are reported and skipped by rotation.
+        catalog_invalid=sorted({s for s in ordered for c in catalogs.values() if s.split('.')[0] in (c.get('invalid') or [])})
         limited=(priority_pending>0 or not catalogs_ok) and stop_reason is not None
         result={'state':'partial' if failed else 'limited' if limited else 'finished',
                 'priority_pending_feeds':priority_pending,'certified_end':end,'action_requests':count,'failed_feeds':failed,
                 'failure_details':failure_details,'skipped_fresh':skipped_fresh,'pending_feeds':pending,
-                'symbols':len(ordered),'stop_reason':stop_reason}
+                'symbols':len(ordered),'stop_reason':stop_reason,'catalog_invalid_symbols':catalog_invalid[:20]}
         # Advance past the rotating market symbol once covered, or after a
         # failed attempt (it is retried on a later rotation).
-        market_failed=market_symbol in failed_symbols
+        market_failed=market_symbol in failed_symbols or market_symbol in catalog_invalid
         if market_symbol and (market_failed or all(covers(feed_state(get,market_symbol,f).get('coverage_windows',[]),start,end) for f in FEEDS)):
             put('corporate:market_cursor',{'value':(market_cursor+1)%len(universe)})
         put('jobs:corporate_actions',result)

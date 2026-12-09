@@ -235,3 +235,52 @@ def test_corporate_requests_respect_their_daily_share(monkeypatch):
     monkeypatch.setattr(worker, 'fetch_json', Mock(side_effect=finmind_stub))
     result = worker.run(['2330.TW', '2317.TW'], max_requests=30)
     assert result['action_requests'] == 3 and result['stop_reason'] == 'corporate_share'
+
+
+def test_catalog_with_only_malformed_history_is_rejected():
+    from app.providers.corporate_actions import compact_catalog
+    with pytest.raises(ValueError):
+        compact_catalog('TaiwanStockSplitPrice', [{'stock_id': '2330', 'date': '2020-01-01'}], '2026-06-01', '2026-12-09')
+    events, invalid = compact_catalog('TaiwanStockSplitPrice',
+        [{'stock_id': '2330', 'date': '2020-01-01'},
+         {'stock_id': '1101', 'date': '2020-01-01', 'before_price': 10, 'after_price': 5}], '2026-06-01', '2026-12-09')
+    assert events == {} and invalid == ['2330']
+
+
+def test_failing_symbol_yields_after_cooldown_on_real_schedule(monkeypatch):
+    import time as clock
+    from jobs import refresh_corporate_actions as worker
+    from tests.test_price_integrity import finmind_stub
+    monkeypatch.setenv('FINMIND_TOKEN', 'test')
+    seen = []
+    def flaky(url, params, **kw):
+        seen.append(params.get('data_id'))
+        if params.get('data_id') == '2330':
+            raise TimeoutError()
+        return finmind_stub(url, params, **kw)
+    monkeypatch.setattr(worker, 'fetch_json', Mock(side_effect=flaky))
+    worker.run(['2330.TW', '2317.TW'], max_requests=4)  # catalogs + 2330 fails
+    later = clock.time() + 5 * 3600
+    monkeypatch.setattr(worker.time, 'time', lambda: later)
+    worker.run(['2330.TW', '2317.TW'], max_requests=2)
+    assert seen[-2:] == ['2317', '2317']
+
+
+def test_catalog_invalid_market_symbol_releases_cursor(monkeypatch):
+    from jobs import refresh_corporate_actions as worker
+    from app.providers.corporate_actions import CATALOG_FEEDS, FEEDS
+    monkeypatch.setenv('FINMIND_TOKEN', 'test')
+    def stub(url, params, **kw):
+        if params['dataset'] in CATALOG_FEEDS:
+            b, a = FEEDS[params['dataset']]
+            return {'status': 200, 'data': [{'stock_id': '9999', 'date': '2016-01-04', b: 10, a: 5},
+                                            {'stock_id': '1101', 'date': '2016-01-04', b: 0, a: 5}]}
+        return {'status': 200, 'data': []}
+    monkeypatch.setattr(worker, 'fetch_json', Mock(side_effect=stub))
+    monkeypatch.setattr(worker, 'requested', lambda: [])
+    monkeypatch.setattr(worker, 'member_users', lambda: [])
+    monkeypatch.setattr('app.providers.universe.load', lambda: ['1101.TW', '2330.TW'])
+    put('corporate:market_cursor', {'value': 0})
+    result = worker.run(max_requests=10)
+    assert result['catalog_invalid_symbols'] == ['1101.TW']
+    assert get('corporate:market_cursor')['value'] == 1
