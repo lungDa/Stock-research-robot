@@ -81,6 +81,24 @@ def feeds(prices):
     return {f:{'status':'ok','events':[],'coverage_windows':[{'start':prices[0]['date'],'end':prices[-1]['date']}]} for f in FEEDS}
 
 
+def stored(source, symbol='2330.TW'):
+    """Database documents for per-symbol states: catalog feeds become shared catalogs."""
+    from app.providers.corporate_actions import CATALOG_FEEDS, CATALOG_CONTRACT, FEED_CONTRACT, catalog_key
+    docs={}
+    for feed,state in source.items():
+        if feed in CATALOG_FEEDS:
+            docs[catalog_key(feed)]={**state,'events':{symbol.split('.')[0]:state.get('events',[])},'invalid':[],
+                                     'catalog_contract':CATALOG_CONTRACT}
+        else:
+            docs['corporate:feed:'+symbol+':'+feed]={**state,'feed_contract':FEED_CONTRACT}
+    return docs
+
+
+def action_reader(source, symbol='2330.TW'):
+    docs=stored(source, symbol)
+    return lambda k,d=None:docs.get(k,d)
+
+
 @pytest.mark.parametrize('before,after,feed',[(100,95,'TaiwanStockDividendResult'),
     (100,25,'TaiwanStockSplitPrice'),(100,500,'TaiwanStockSplitPrice'),
     (100,10,'TaiwanStockParValueChange'),(100,125,'TaiwanStockCapitalReductionReferencePrice')])
@@ -120,7 +138,7 @@ def test_unverified_adjustments_never_produce_technicals(fault):
     if fault=='bad_preclose':event['before']=110
     if fault=='missing_event_day':prices.pop(40)
     if fault=='negative':event['after']=-1
-    read=lambda k,d=None:source.get(k.rsplit(':',1)[-1],d)
+    read=action_reader(source)
     result=attach({'symbol':'2330.TW','price':prices[-1]['close'],'date':prices[-1]['date'],
                    'history':prices,'ma20':100,'ma60':100},read)
     assert result['adjustment_status']=='missing' and result['ma20'] is None and result['ma60'] is None
@@ -134,14 +152,24 @@ def test_compaction_uses_event_reference_and_identity():
     with pytest.raises(ValueError):compact('TaiwanStockDividendResult',[{**event,'stock_id':'2317'}],'2330.TW','2026-08-01','2026-10-01')
 
 
+def finmind_stub(url, params, **kwargs):
+    """Whole-market catalogs always hold rows; per-company feeds may be empty."""
+    from app.providers.corporate_actions import CATALOG_FEEDS, FEEDS
+    if params['dataset'] in CATALOG_FEEDS:
+        before, after = FEEDS[params['dataset']]
+        return {'status':200,'data':[{'stock_id':'9999','date':'2016-01-04',before:10,after:5}]}
+    return {'status':200,'data':[]}
+
+
 def test_worker_resumes_all_four_feeds_with_shared_budget(monkeypatch):
     from jobs import refresh_corporate_actions as worker
     monkeypatch.setenv('FINMIND_TOKEN','test')
-    loader=Mock(return_value={'status':200,'data':[]})
+    loader=Mock(side_effect=finmind_stub)
     monkeypatch.setattr(worker,'fetch_json',loader)
-    assert worker.run(['2330.TW'])['action_requests']==2
-    assert worker.run(['2330.TW'])['action_requests']==2
-    assert worker.run(['2330.TW'])['action_requests']==0
+    # Two shared catalogs first, then the two per-company feeds; all fresh afterwards.
+    assert worker.run(['2330.TW'],max_requests=2)['action_requests']==2
+    assert worker.run(['2330.TW'],max_requests=2)['action_requests']==2
+    assert worker.run(['2330.TW'],max_requests=2)['action_requests']==0
     assert {c.args[1]['dataset'] for c in loader.call_args_list}==set(FEEDS)
     params = {c.args[1]['dataset']:c.args[1] for c in loader.call_args_list}
     assert params['TaiwanStockSplitPrice'] == {'dataset':'TaiwanStockSplitPrice'}
@@ -154,7 +182,8 @@ def test_worker_resumes_all_four_feeds_with_shared_budget(monkeypatch):
 def test_failed_refresh_does_not_extend_coverage_or_erase_success(monkeypatch):
     from jobs import refresh_corporate_actions as worker
     monkeypatch.setenv('FINMIND_TOKEN','test')
-    key='corporate:feed:2330.TW:'+next(iter(FEEDS))
+    from app.providers.corporate_actions import SYMBOL_FEEDS
+    key='corporate:feed:2330.TW:'+SYMBOL_FEEDS[0]
     old={'status':'ok','events':[],'coverage_windows':[{'start':'2026-01-01','end':'2026-02-01'}]}
     put(key,old)
     monkeypatch.setattr(worker,'fetch_json',Mock(side_effect=TimeoutError()))
@@ -163,7 +192,7 @@ def test_failed_refresh_does_not_extend_coverage_or_erase_success(monkeypatch):
 
 
 def test_attach_is_idempotent_and_refuses_incomplete_history():
-    prices=rows();source=feeds(prices);read=lambda k,d=None:source.get(k.rsplit(':',1)[-1],d)
+    prices=rows();source=feeds(prices);read=action_reader(source)
     raw={'symbol':'2330.TW','date':prices[-1]['date'],'price':100,'history':prices}
     first=attach(raw,read);second=attach(first,read)
     assert first==second and first['ma60']==100
@@ -181,7 +210,7 @@ def test_query_ratings_and_market_collection_share_adjusted_averages(monkeypatch
     prices[-1]['close']=26
     source=feeds(prices)
     source['TaiwanStockSplitPrice']['events']=[{'date':prices[40]['date'],'before':100,'after':25}]
-    for feed,state in source.items():put('corporate:feed:2330.TW:'+feed,state)
+    for key,state in stored(source).items():put(key,state)
     now=datetime.fromisoformat(prices[-1]['date']).replace(hour=19,tzinfo=TAIPEI)
     monkeypatch.setattr(freshness,'local_now',lambda:now)
     monkeypatch.setattr('app.services.multifactor.local_now',lambda:now)

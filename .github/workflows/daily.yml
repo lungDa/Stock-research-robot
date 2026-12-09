@@ -16,7 +16,7 @@ jobs:
     runs-on: ubuntu-latest
     # Backfill steps are best-effort (continue-on-error) with 13 minutes of
     # combined ceilings; keep room for install (4) and the scan step (3).
-    timeout-minutes: 23
+    timeout-minutes: 25
     env:
       DATABASE_URL: ${{ secrets.DATABASE_URL }}
       USER_TOKENS_JSON: ${{ secrets.USER_TOKENS_JSON }}
@@ -64,6 +64,18 @@ jobs:
         run: |
           python -m jobs.maintenance_guard
           python -m jobs.refresh_history
+      - name: Refresh corporate-action events for tracked symbols
+        timeout-minutes: 2
+        # Technical averages need event coverage up to today's close; the
+        # four-times-daily data refresh alone cannot keep every tracked symbol
+        # current. Best-effort: a source timeout must not skip the scan or LINE digest.
+        continue-on-error: true
+        env:
+          CORPORATE_MAX_REQUESTS: '24'
+          CORPORATE_SECONDS: '75'
+        run: |
+          python -m jobs.maintenance_guard
+          python -m jobs.refresh_corporate_actions
       - name: Refresh official annual EPS and ROE (TWSE and TPEx)
         timeout-minutes: 1
         # Best-effort backfill: a source timeout must not skip the scan or LINE digest.

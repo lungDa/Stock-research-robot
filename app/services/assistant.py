@@ -3,6 +3,7 @@ from app.db import get,put,get_many
 from app.services.multifactor import rated_many
 from app.services.watchlist import watches
 from app.services.freshness import format_updated_at
+from app.services.grade_text import grade_text
 DEFAULT={'daily_brief':True,'empty_reminder':True}
 
 def preferences(user):return {**DEFAULT,**get('assistant:prefs:'+user,{})}
@@ -33,14 +34,14 @@ def summary(user, *, compact=False):
     if compact:
         lines = ['追蹤重點（非即時）']
         for d in rows[:3]:
-            line = f"{d['name']}｜{display_symbol(d['symbol'])}｜{d['rating']['grade']}｜{d['date']}"
+            line = f"{d['name']}｜{display_symbol(d['symbol'])}｜{grade_text(d)}｜{d['date']}"
             lines.append(line + ('（舊快取）' if d.get('data_status') == 'stale' else ''))
         if len(rows) < len(codes):
             lines.append(f'另 {len(codes)-len(rows)} 檔暫無行情快取。')
         return '\n'.join(lines)
     lines=['我的追蹤重點（快取，非即時）：']
     for d in rows[:3]:
-        lines.append(f"{d['name']}｜{display_symbol(d['symbol'])}：{d['rating']['grade']}，完整度{d['rating']['coverage']}%｜行情日{d['date']}"+('（舊快取）' if d.get('data_status')=='stale' else ''))
+        lines.append(f"{d['name']}｜{display_symbol(d['symbol'])}：{grade_text(d)}，完整度{d['rating']['coverage']}%｜行情日{d['date']}"+('（舊快取）' if d.get('data_status')=='stale' else ''))
     missing=sum(d['rating']['grade']=='資料不足' for d in rows)
     if missing:lines.append(f'{missing}檔尚缺部分資料；可在網頁查看缺項或匯入核對過的年度資料。')
     if len(rows)<len(codes):lines.append(f'另有{len(codes)-len(rows)}檔尚未建立行情快取。')

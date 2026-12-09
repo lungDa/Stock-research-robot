@@ -281,7 +281,7 @@ def _annual_state(symbol,documents):
     return {k:shared[k] for k in ('updated_at','status','notes') if k in shared}
 
 def _rating_keys(items,user):
-    from app.providers.corporate_actions import FEEDS
+    from app.providers.corporate_actions import state_keys
     keys=['strategy:'+user]+['annual:'+user+':'+d['symbol'] for d in items]
     keys+=['annual:shared:'+d['symbol'] for d in items]
     keys+=['cashflow:official:'+d['symbol'] for d in items if d['symbol'].endswith(('.TW','.TWO'))]
@@ -292,7 +292,7 @@ def _rating_keys(items,user):
     keys+=['annual:query_result:'+d['symbol'] for d in items]
     markets={d['symbol'].rsplit('.',1)[-1] for d in items if d['symbol'].endswith(('.TW','.TWO'))}
     keys+=['fundamentals:index:'+market for market in sorted(markets)]+['annual:source:finmind','annual:source:sec','annual:source:mopsfin']
-    keys+=['corporate:feed:'+d['symbol']+':'+feed for d in items if d['symbol'].endswith(('.TW','.TWO')) for feed in FEEDS]
+    keys+=[k for d in items if d['symbol'].endswith(('.TW','.TWO')) for k in state_keys(d['symbol'])]
     return list(dict.fromkeys(keys))
 
 
