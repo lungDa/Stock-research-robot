@@ -15,3 +15,4 @@ def test_stage_one_defaults_and_single_admin_row():
         assert limits.normal_daily_limit==0
         assert limits.emergency_daily_limit==0
         assert admin.initialized is False
+    engine.dispose()
