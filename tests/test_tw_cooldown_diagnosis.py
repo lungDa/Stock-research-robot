@@ -9,8 +9,9 @@ from scripts import diagnose_tw_cooldowns as diag
 NOW = 1794895200
 
 
-def test_selection_and_snapshot_are_read_only():
+def test_selection_and_snapshot_are_read_only(request):
     engine = create_engine('sqlite://')
+    request.addfinalizer(engine.dispose)
     with engine.begin() as conn:
         conn.execute(text('CREATE TABLE documents (key TEXT PRIMARY KEY, payload TEXT)'))
         conn.execute(text('CREATE TABLE watchlist ("user" TEXT, symbol TEXT)'))
@@ -40,7 +41,6 @@ def test_selection_and_snapshot_are_read_only():
         assert 'private-user' not in diag.render(rows, source, last, NOW)
         with pytest.raises(Exception):
             conn.execute(text('DELETE FROM documents'))
-    engine.dispose()
 
 
 def test_safe_summary_distinguishes_success_failure_expiry_and_missing():
