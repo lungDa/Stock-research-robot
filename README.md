@@ -147,8 +147,8 @@ MOPS、TWSE、TPEx 官方來源不需要 token。
 
 | 設定 | 放在哪裡 | 用途 |
 | --- | --- | --- |
-| `BACKGROUND_SOURCE_CAPS` | GitHub Actions workflow 的 `env:`，選用 | 背景續補（`jobs.backfill_loop`）的每日來源額度，未設定時自動用 `mopsfin=36,finmind=70`。設定後整串取代預設值，沒列到的來源回到一般上限，所以要寫完整字串；只能調低、不能調高來源上限，格式錯誤的項目會被忽略。目前 workflow 未帶入 repository variable，要用須自行在 workflow 加 `env:` |
-| `LINE_QUEUE_STARTUP_WATCH` | Render，選用 | 預設 `1`：啟動後一分鐘內持續檢查並接手部署切換時舊實例未完成的 LINE 回覆；設 `0` 只停用這一分鐘的輪詢，啟動當下已在佇列的事件仍會處理 |
+| `BACKGROUND_SOURCE_CAPS` | GitHub Actions workflow 的 `env:`，選用 | 背景續補（`jobs.backfill_loop`）的每日來源額度，未設定時自動用 `mopsfin=36,finmind=70`。設定後整串取代預設值，沒列到的來源回到一般上限，想保留其他來源的背景額度就要一併列出；只能調低、不能調高來源上限，格式錯誤的項目會被忽略。目前 workflow 未帶入 repository variable，要用須自行在 workflow 加 `env:` |
+| `LINE_QUEUE_STARTUP_WATCH` | Render，選用 | 預設 `1`：啟動後一分鐘內持續檢查並接手部署切換時舊實例未完成的 LINE 回覆；設 `0` 只停用這一分鐘的輪詢，啟動當下仍會讀取一批（最多 50 筆）待處理事件並嘗試處理 |
 | `AGENT_MANAGER_ENABLED` | Render，選用 | 設 `1` 才開放管理者用的 `/admin/agents`（影子模式，不執行實際動作）；未設定時回 404 |
 | `AGENT_MANAGER_<名稱>` | Render，選用 | 搭配上一項，設 `1` 個別啟用 `SYSTEM_MONITOR`、`DATA_AUDITOR`、`NOTIFICATION`、`RECOVERY`、`RESEARCH`、`RISK` |
 | `AGENT_MANAGER_UI_ENABLED` | Streamlit，選用 | 設 `1` 才在網站對管理者顯示 Agent 管理頁 |
