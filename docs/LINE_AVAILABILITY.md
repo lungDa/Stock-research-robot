@@ -1,5 +1,26 @@
 # LINE 回覆可用性（維持免費方案）
 
+## 2026-12 實測與改善重點
+
+- **GitHub 排程不足以保持喚醒**：2026-12-02～12-08 這支每 10 分鐘的健康檢查實際只觸發 16 次（應有約 1,008 次），Render 一天冷啟動 3～5 次。GitHub 官方說明高負載時排程會延遲或被丟棄。
+- **LINE 只等 2 秒**：LINE 平台在 2 秒內沒收到 HTTP 回應就記為 `request_timeout`；reply token 約 1 分鐘內有效。舊版要等指令、回覆、寫入都完成才回應，暖機時實測 0.9～1.9 秒。
+- **現在的做法**：Webhook 驗簽後只把事件寫入資料庫（`line:queue:<webhookEventId>`）就回 200，接著在背景執行指令並回覆；同一事件重送不會重複執行追蹤或通知變更。服務重啟時會補回覆仍在 50 秒內的事件，超過就丟棄並清除訊息內容。不做持續輪詢，閒置時不會讓資料庫一直醒著。
+
+## 外部喚醒（建議，需使用者自行建立免費帳號）
+
+GitHub 排程無法保證頻率，建議另用 [cron-job.org](https://cron-job.org/)（免費）定時請求 `/health`：
+
+1. 註冊並登入 cron-job.org，按 **Create cronjob**。
+2. URL 填 `https://stock-research-robot.onrender.com/health`（若服務網址不同，以 Render 頁面顯示為準）。
+3. 排程選自訂：每 10 分鐘；**時區選 Asia/Taipei，時段只勾 07～23 時**。
+4. 通知可設定「連續失敗才通知」，避免單次冷啟動誤報。
+5. 不需要任何 Token 或密碼；這個網址只回傳存活狀態，不讀資料庫、不發 LINE。
+
+**為什麼只在 07:00～24:00**：Render 免費方案每個 workspace 每月共用 750 小時，這個 workspace 目前有 3 個免費服務。這個服務全天不睡約用 744 小時，會吃光其他服務的額度；只在 07～24 時保持喚醒約 527 小時，留約 220 小時給其他服務。深夜第一則訊息仍可能等 1 分鐘喚醒，但背景回覆仍在 reply token 有效期內完成的機率較高。
+
+GitHub 的健康檢查排程保留不動：Top 10 推播把它的完成事件當作備援觸發之一（`recommendations.yml` 只接受上游 `schedule` 事件）。
+
+
 ## 後端健康檢查
 
 `.github/workflows/render-health.yml` 獨立檢查 Render，每小時的第 7、17、27、37、47、57 分排程一次，目標間隔 10 分鐘。
@@ -20,7 +41,7 @@
 1. 在 Actions 開啟 **Check Render backend every 10 minutes (best effort)**，查看最近實際執行時間與回應秒數；必要時用 Run workflow 手動檢查。
 2. 到 LINE 官方帳號傳送「功能選單」。只有實際收到回覆才能驗證完整通路。
 3. 若健康檢查成功仍無回覆，查看 LINE Developers Webhook 錯誤統計與 Render Logs 中的 `LINE delivery stage=... category=...`。核對 Webhook URL、啟用狀態與授權；勿將 Token 貼到日誌或對話。
-4. `/ready` 可供手動確認資料庫；不要用高頻資料查詢替代單純後端檢查。Webhook 目前仍等待指令與回覆完成才回傳成功，因此資料庫／LINE API 延遲仍可能造成逾時。
+4. `/ready` 可供手動確認資料庫；不要用高頻資料查詢替代單純後端檢查。Webhook 只等事件寫入資料庫就回應；Render Logs 搜尋 `LINE delivery stage=queue` 可看到逾期（expired）或重試用盡（retries_exhausted）的背景回覆。
 
 ## 免費額度與限制
 
