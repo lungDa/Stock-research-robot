@@ -37,8 +37,14 @@ def test_one_event_failure_does_not_stop_next(monkeypatch):
     monkeypatch.setattr(line,'reply',reply)
     events=[{'type':'message','webhookEventId':str(i),'source':{'type':'user','userId':'Ualice'},'replyToken':token,'message':{'type':'text','text':'我的清單'}} for i,token in enumerate(['fail','ok'])]
     body,headers=signed({'events':events})
-    with TestClient(app) as c: assert c.post('/line/webhook',content=body,headers=headers).status_code==503
+    import app.channels.webhook_queue as queue
+    monkeypatch.setattr(queue,'RETRY_DELAYS',(0,0))
+    # LINE needs a 2-second answer: the webhook acknowledges stored events and
+    # replies afterwards, so one failing reply no longer turns into HTTP 503.
+    with TestClient(app) as c: assert c.post('/line/webhook',content=body,headers=headers).status_code==200
     assert calls==['ok']
+    from app.db import documents_with_prefix
+    assert documents_with_prefix('line:queue:')=={}
 def test_quote_failure_keeps_health_alive(monkeypatch):
     import app.api.server as server
     def fail(*args): raise RuntimeError('provider down')
