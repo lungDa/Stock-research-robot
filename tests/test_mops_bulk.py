@@ -37,14 +37,15 @@ DIV_HEAD = """<tr class='tblHead'><th rowspan='2'>公司代號\t\t名稱</th><th
 
 def div_row(code, progress, period, a, b='0.0', c='0.0', agm=None):
     if agm is None:
-        agm = '不適用' if progress == '董事會決議' else '114/05/21'
+        agm = '不適用' if progress.startswith('董事會') else '114/05/21'
     return (f"<tr><td>{code}</td><td>{progress}</td><td>x</td><td>{period}</td><td>1</td><td>114/02/12</td>"
             f"<td>{agm}</td><td>{a}</td><td>{b}</td><td>{c}</td><td></td></tr>")
 
 
-def dividends(*rows, year=113):
+def dividends(*rows, year=113, filler=True):
+    pad = ''.join(div_row(f'{c} - X', '股東會確認', f'{year}/01/01~{year}/12/31', '1.0') for c in FILLER) if filler else ''
     return (f"<html><body><center>股利分派情形彙總表 股利所屬年度:{year}</center><table>" + DIV_HEAD
-            + ''.join(rows) + "</table></body></html>")
+            + ''.join(rows) + pad + "</table></body></html>")
 
 
 def test_income_parses_eps_and_revenue_across_industry_tables():
@@ -54,7 +55,7 @@ def test_income_parses_eps_and_revenue_across_industry_tables():
     assert out['2801'] == {'eps': 1.33, 'revenue_thousand': None}  # banks have no 營業收入
 
 
-FILLER = range(9000, 9060)
+FILLER = range(9000, 9250)
 
 
 def income_page(market='sii', eps_2330='45.25'):
@@ -121,7 +122,7 @@ def test_dividends_final_only_preferred_excluded():
         div_row('2002 - 中鋼', '董事會決議', '113/01/01~113/12/31', '0.35', agm='114/06/20'),  # needs AGM
         div_row('2412 - 中華電', '董事會擬議', '113/01/01~113/12/31', '4.7'),
         div_row('2884 - 玉山金', '現金股利經董事會決議、增資配股經股東會確認', '113/01/01~113/12/31', '0.5', '0.1'),
-    )
+        filler=False)
     parsed = mb.parse_dividends(html, 'sii', 2024)
     assert {i['code'] for i in parsed['items']} == {'1101', '2330', '2884'}
     years = mb.fiscal_year_dividends(parsed, 2024)
@@ -173,17 +174,26 @@ def test_form_is_allowlisted():
         mb.form_for('t163sb04', 'rotc', 2024)
 
 
+def universe(*symbols):
+    return set(symbols) | {f'{c}.TW' for c in FILLER} | {f'{c}.TWO' for c in FILLER}
+
+
 class FakeDB(dict):
     def __init__(self, *a, **k):
         super().__init__(*a, **k)
         self.lease_free = True
+        self.renewable = True
 
     def db(self):
         @contextmanager
         def leased(key, seconds):
             yield self.lease_free
+        @contextmanager
+        def owned_lease(key, seconds):
+            yield 'owner' if self.lease_free else None
         return {'get': lambda k, d=None: self.get(k, d), 'get_many': lambda keys: {k: self[k] for k in keys if k in self},
-                'put': self.__setitem__, 'put_many': self.update, 'leased': leased}
+                'put': self.__setitem__, 'put_many': self.update, 'leased': leased,
+                'owned_lease': owned_lease, 'renew_lease': lambda key, owner, seconds: self.renewable}
 
 
 def fake_fetch(pages):
@@ -198,8 +208,9 @@ VERIFIED = {('t163sb04', 'sii', 2024): income_page(), ('t51sb02', 'sii', 2024): 
 def test_job_ignores_income_whose_year_cannot_be_verified():
     store = FakeDB()
     result = job.run(db=store.db(), fetch=fake_fetch({('t163sb04', 'sii', 2024): income_page()}),
-                     today=date(2025, 12, 9), now=1e9, allowed={'2330.TW'}, sleep=lambda s: None)
-    assert result['income_year_unverified'] == ['sii|2024']
+                     today=date(2025, 12, 9), now=1e9, allowed=universe('2330.TW'), sleep=lambda s: None)
+    assert {'job': 't163sb04|sii|2024', 'error': 'pending_year_binding'} in result['failures']
+    assert store[job.STATE_KEY]['t163sb04|sii|2024']['status'] == 'pending'
     assert 'financial:official:2330.TW' not in store
 
 
@@ -208,9 +219,9 @@ def test_job_fills_absent_fields_and_never_overwrites_existing():
     store = FakeDB({'financial:official:2330.TW': {'rows': {'2024': {
         'eps': 45.25, 'field_sources': {'eps': {'provenance': 'MOPSFIN_annual'}}}}}})
     pages = {('t163sb04', 'sii', 2024): income_page(), ('t51sb02', 'sii', 2024): ratio_page(),
-             ('t51sb02', 'otc', 2024): RATIOS}
+             ('t51sb02', 'otc', 2024): ratio_page('otc')}
     result = job.run(db=store.db(), fetch=fake_fetch(pages), today=today, now=1e9,
-                     allowed={'2330.TW', '1101.TW', '6488.TWO'}, sleep=lambda s: None)
+                     allowed=universe('2330.TW', '1101.TW', '6488.TWO'), sleep=lambda s: None)
     rows = store['financial:official:2330.TW']['rows']['2024']
     assert rows['eps'] == 45.25 and rows['field_sources']['eps']['provenance'] == 'MOPSFIN_annual'
     assert rows['revenue'] == 2894307699000.0
@@ -226,7 +237,7 @@ def test_job_counts_disagreement_without_overwriting():
     store = FakeDB({'financial:official:1101.TW': {'rows': {'2024': {
         'eps': 9.99, 'field_sources': {'eps': {'provenance': 'MOPSFIN_annual'}}}}}})
     result = job.run(db=store.db(), fetch=fake_fetch(VERIFIED), today=date(2025, 12, 9),
-                     now=1e9, allowed={'1101.TW'}, sleep=lambda s: None, max_requests=2)
+                     now=1e9, allowed=universe('1101.TW'), sleep=lambda s: None, max_requests=2)
     assert store['financial:official:1101.TW']['rows']['2024']['eps'] == 9.99
     assert result['written']['mismatches'] == {'eps': 1}
 
@@ -234,7 +245,7 @@ def test_job_counts_disagreement_without_overwriting():
 def test_job_skips_foreign_currency_rows():
     store = FakeDB({'financial:official:1101.TW': {'rows': {'2024': {'currency': 'USD', 'roe_pct': 1}}}})
     result = job.run(db=store.db(), fetch=fake_fetch(VERIFIED), today=date(2025, 12, 9),
-                     now=1e9, allowed={'1101.TW'}, sleep=lambda s: None, max_requests=2)
+                     now=1e9, allowed=universe('1101.TW'), sleep=lambda s: None, max_requests=2)
     assert 'eps' not in store['financial:official:1101.TW']['rows']['2024']
     assert result['written']['incomparable'] >= 1
 
@@ -247,7 +258,7 @@ def test_job_dividends_written_revised_and_retracted():
         div_row('1101 - 台泥', '股東會確認', '113/01/01~113/12/31', '1.0'))
     store = FakeDB()
     job.run(db=store.db(), fetch=fake_fetch({('t05st09sub', 'sii', 2024): first}), today=today, now=1e9,
-            allowed={'2330.TW', '1101.TW'}, sleep=lambda s: None)
+            allowed=universe('2330.TW', '1101.TW'), sleep=lambda s: None)
     row = store['financial:official:2330.TW']['rows']['2024']
     assert row['cash_dividend_per_share'] == 17.0
     assert row['field_sources']['cash_dividend_per_share']['basis'] == 'resolved_cash_dividend_for_fiscal_year'
@@ -256,7 +267,7 @@ def test_job_dividends_written_revised_and_retracted():
     second = dividends(div_row('1101 - 台泥', '股東會確認', '113/01/01~113/12/31', '1.0'),
                        div_row('1101 - 台泥', '股東會決議', '113/01/01~113/12/31', '1.2'))
     result = job.run(db=store.db(), fetch=fake_fetch({('t05st09sub', 'sii', 2024): second}), today=today,
-                     now=1e9 + 31 * 86400, allowed={'2330.TW', '1101.TW'}, sleep=lambda s: None)
+                     now=1e9 + 31 * 86400, allowed=universe('2330.TW', '1101.TW'), sleep=lambda s: None)
     assert 'cash_dividend_per_share' not in store['financial:official:1101.TW']['rows']['2024']
     assert 'cash_dividend_per_share' not in store['financial:official:2330.TW']['rows']['2024']
     assert result['written']['retracted'] == 2
@@ -266,18 +277,18 @@ def test_job_never_retracts_other_sources():
     store = FakeDB({'financial:official:1101.TW': {'rows': {'2024': {
         'cash_dividend_per_share': 1.0, 'field_sources': {'cash_dividend_per_share': {'provenance': 'user_import'}}}}}})
     job.run(db=store.db(), fetch=fake_fetch({('t05st09sub', 'sii', 2024): dividends()}), today=date(2025, 12, 9),
-            now=1e9, allowed={'1101.TW'}, sleep=lambda s: None)
+            now=1e9, allowed=universe('1101.TW'), sleep=lambda s: None)
     assert store['financial:official:1101.TW']['rows']['2024']['cash_dividend_per_share'] == 1.0
 
 
 def test_failed_refetch_keeps_last_good_snapshot():
     store = FakeDB()
     job.run(db=store.db(), fetch=fake_fetch(VERIFIED), today=date(2025, 12, 9),
-            now=1e9, allowed={'2330.TW'}, sleep=lambda s: None)
+            now=1e9, allowed=universe('2330.TW'), sleep=lambda s: None)
     key = job.SNAPSHOT_KEY.format(report='t163sb04', market='sii', year=2024)
     before = store[key]
     job.run(db=store.db(), fetch=fake_fetch({}), today=date(2025, 12, 9), now=1e9 + 40 * 86400,
-            allowed={'2330.TW'}, sleep=lambda s: None)
+            allowed=universe('2330.TW'), sleep=lambda s: None)
     assert store[key] == before
     assert store['financial:official:2330.TW']['rows']['2024']['eps'] == 45.25
 
@@ -287,10 +298,10 @@ def test_job_blocked_source_cools_down_and_stops():
         raise mb.SourceBlocked('MOPS security page')
     store = FakeDB()
     result = job.run(db=store.db(), fetch=fetch, today=date(2025, 12, 9), now=1e9,
-                     allowed={'2330.TW'}, sleep=lambda s: None)
+                     allowed=universe('2330.TW'), sleep=lambda s: None)
     assert result['state'] == 'cooldown' and result['requests'] == 1
     again = job.run(db=store.db(), fetch=fetch, today=date(2025, 12, 9), now=1e9 + 60,
-                    allowed={'2330.TW'}, sleep=lambda s: None)
+                    allowed=universe('2330.TW'), sleep=lambda s: None)
     assert again['state'] == 'cooldown' and again['requests'] == 0
 
 
@@ -298,14 +309,14 @@ def test_job_skips_fresh_reports_and_respects_leases():
     store = FakeDB()
     pages = VERIFIED
     job.run(db=store.db(), fetch=fake_fetch(pages), today=date(2025, 12, 9), now=1e9,
-            allowed={'2330.TW'}, sleep=lambda s: None)
+            allowed=universe('2330.TW'), sleep=lambda s: None)
     calls = []
     job.run(db=store.db(), fetch=lambda *a: calls.append(a) or '', today=date(2025, 12, 9), now=1e9 + 7 * 3600,
-            allowed={'2330.TW'}, sleep=lambda s: None)
+            allowed=universe('2330.TW'), sleep=lambda s: None)
     assert ('t163sb04', 'sii', 2024) not in calls and ('t163sb04', 'sii', 2023) in calls
     store.lease_free = False
     assert job.run(db=store.db(), fetch=fake_fetch(pages), today=date(2025, 12, 9), now=1e9 + 7200,
-                   allowed={'2330.TW'}, sleep=lambda s: None)['state'] == 'busy'
+                   allowed=universe('2330.TW'), sleep=lambda s: None)['state'] == 'busy'
 
 
 def test_write_waits_for_shared_financial_lease():
@@ -313,11 +324,11 @@ def test_write_waits_for_shared_financial_lease():
     db = store.db()
 
     @contextmanager
-    def leased(key, seconds):
-        yield key != job.WRITE_LEASE_KEY
-    db['leased'] = leased
+    def owned_lease(key, seconds):
+        yield None
+    db['owned_lease'] = owned_lease
     result = job.run(db=db, fetch=fake_fetch(VERIFIED), today=date(2025, 12, 9),
-                     now=1e9, allowed={'2330.TW'}, sleep=lambda s: None, max_requests=2)
+                     now=1e9, allowed=universe('2330.TW'), sleep=lambda s: None, max_requests=2)
     assert result['written'] == 'deferred_busy' and 'financial:official:2330.TW' not in store
     assert job.SNAPSHOT_KEY.format(report='t163sb04', market='sii', year=2024) in store
 
@@ -375,4 +386,131 @@ def test_annual_rows_fill_revenue_and_dividends_without_overriding_personal():
     assert rows['2024']['cash_dividend_per_share'] == 2.0
     assert rows['2024']['revenue'] == doc['rows']['2024']['revenue']
     assert rows['2025']['revenue'] == 1.0                     # personal value wins
+    assert value_for({}, rows, 'dividend_streak', 10, date(2026, 12, 9)) == 10
+
+
+def test_write_stops_before_shared_lease_lapses():
+    ticks = iter(range(0, 10000, 100))
+    updates = {f'{c}.TW': {2024: {'eps': (1.0, job.source('t163sb04', 2024, 'TWD_PER_SHARE', 'b', 'x'))}}
+               for c in range(1000, 1200)}
+    store = FakeDB()
+    out = job.write(updates, {}, set(updates), store.db(), seconds=150, clock=lambda: next(ticks))
+    assert out['complete'] is False and 0 < out['documents_written'] < 200
+
+
+TSMC_2024 = [div_row('2330 - 台積電', '董事會決議', p, v) for p, v in (
+    ('113/01/01~113/03/31', '4.0'), ('113/04/01~113/06/30', '4.0'),
+    ('113/07/01~113/09/30', '4.5'), ('113/10/01~113/12/31', '4.5'))]
+
+
+def _seed_dividends(store):
+    job.run(db=store.db(), fetch=fake_fetch({('t05st09sub', 'sii', 2024): dividends(*TSMC_2024)}),
+            today=date(2025, 12, 9), now=1e9, allowed=universe('2330.TW'), sleep=lambda s: None)
+    assert store['financial:official:2330.TW']['rows']['2024']['cash_dividend_per_share'] == 17.0
+
+
+def test_form_queries_dividends_by_fiscal_year():
+    assert mb.form_for('t05st09sub', 'sii', 2024)['qryType'] == '2'
+
+
+def test_foreign_market_dividend_page_is_rejected_and_retracts_nothing():
+    store = FakeDB()
+    _seed_dividends(store)
+    foreign = dividends(*[div_row(f'{c} - Y', '股東會確認', '113/01/01~113/12/31', '1.0') for c in range(5000, 5300)],
+                        filler=False)
+    result = job.run(db=store.db(), fetch=fake_fetch({('t05st09sub', 'sii', 2024): foreign}),
+                     today=date(2025, 12, 9), now=1e9 + 31 * 86400, allowed=universe('2330.TW'), sleep=lambda s: None)
+    assert any(f.get('detail') == 'companies do not match the market registry' for f in result['failures'])
+    assert store['financial:official:2330.TW']['rows']['2024']['cash_dividend_per_share'] == 17.0
+
+
+def test_shrunken_dividend_page_is_rejected():
+    store = FakeDB()
+    _seed_dividends(store)
+    partial = dividends(*[div_row(f'{c} - X', '股東會確認', '113/01/01~113/12/31', '1.0') for c in range(9000, 9200)],
+                        filler=False)
+    result = job.run(db=store.db(), fetch=fake_fetch({('t05st09sub', 'sii', 2024): partial}),
+                     today=date(2025, 12, 9), now=1e9 + 31 * 86400, allowed=universe('2330.TW'), sleep=lambda s: None)
+    assert any(f.get('detail') == 'page shrank against the previous snapshot' for f in result['failures'])
+    assert store['financial:official:2330.TW']['rows']['2024']['cash_dividend_per_share'] == 17.0
+
+
+def test_agm_final_needs_a_valid_meeting_date_after_the_period():
+    html = dividends(div_row('1101 - 台泥', '股東會確認', '113/01/01~113/12/31', '1.0', agm=''),
+                     div_row('1102 - 亞泥', '股東會確認', '113/01/01~113/12/31', '1.0', agm='113/05/01'),
+                     div_row('1103 - 嘉泥', '股東會決議', '113/01/01~113/12/31', '1.0', agm='114/06/30'),
+                     filler=False)
+    parsed = mb.parse_dividends(html, 'sii', 2024)
+    assert set(parsed['rejected']) == {'1101', '1102'}
+    assert set(mb.fiscal_year_dividends(parsed, 2024)) == {'1103'}
+
+
+def test_dividend_year_caption_is_exact():
+    html = dividends(div_row('1101 - 台泥', '股東會確認', '113/01/01~113/12/31', '1.0'), filler=False)
+    with pytest.raises(mb.ContractError):
+        mb.parse_dividends(html.replace('股利所屬年度:113', '股利所屬年度:1131'), 'sii', 2024)
+
+
+def test_unbound_income_refetch_keeps_last_verified_snapshot():
+    store = FakeDB()
+    job.run(db=store.db(), fetch=fake_fetch(VERIFIED), today=date(2025, 12, 9), now=1e9,
+            allowed=universe('2330.TW'), sleep=lambda s: None)
+    key = job.SNAPSHOT_KEY.format(report='t163sb04', market='sii', year=2024)
+    before = store[key]
+    wrong_year = income_page().replace('<td>1.00</td></tr>', '<td>3.00</td></tr>')
+    pages = {('t163sb04', 'sii', 2024): wrong_year}
+    result = job.run(db=store.db(), fetch=fake_fetch(pages), today=date(2025, 12, 9), now=1e9 + 4 * 86400,
+                     allowed=universe('2330.TW'), sleep=lambda s: None)
+    assert store[key] == before
+    assert store[job.STATE_KEY]['t163sb04|sii|2024']['status'] == 'failed'
+    assert result['contract_errors'] >= 1
+
+
+def test_deferred_write_completes_next_run_without_refetch():
+    store = FakeDB()
+    db = store.db()
+
+    @contextmanager
+    def busy(key, seconds):
+        yield None
+    db['owned_lease'] = busy
+    job.run(db=db, fetch=fake_fetch(VERIFIED), today=date(2025, 12, 9), now=1e9,
+            allowed=universe('2330.TW'), sleep=lambda s: None, max_requests=2)
+    assert 'financial:official:2330.TW' not in store
+    calls = []
+    job.run(db=store.db(), fetch=lambda *a: calls.append(a) or '', today=date(2025, 12, 9), now=1e9 + 60,
+            allowed=universe('2330.TW'), sleep=lambda s: None, max_requests=0)
+    assert not calls
+    assert store['financial:official:2330.TW']['rows']['2024']['revenue'] == 2894307699000.0
+
+
+def test_lost_lease_stops_writing_and_next_run_resumes_from_cursor():
+    updates = {f'{c}.TW': {2024: {'eps': (1.0, job.source('t163sb04', 2024, 'TWD_PER_SHARE', 'b', 'x'))}}
+               for c in range(1000, 1200)}
+    store = FakeDB()
+    grants = iter([True, False])
+    first = job.write(updates, {}, set(updates), store.db(), renew=lambda: next(grants))
+    assert first['complete'] is False and first['documents_written'] == 80
+    assert store[job.CURSOR_KEY]['value'] == 80
+    second = job.write(updates, {}, set(updates), store.db())
+    assert second['complete'] is True and second['documents_written'] == 120
+    assert all(f'financial:official:{c}.TW' in store for c in range(1000, 1200))
+
+
+def test_foreign_currency_row_is_never_retracted_or_revised():
+    store = FakeDB({'financial:official:2330.TW': {'rows': {'2024': {
+        'currency': 'USD', 'cash_dividend_per_share': 9.0,
+        'field_sources': {'cash_dividend_per_share': {'provenance': 'MOPS_bulk_t05st09'}}}}}})
+    job.run(db=store.db(), fetch=fake_fetch({('t05st09sub', 'sii', 2024): dividends()}),
+            today=date(2025, 12, 9), now=1e9, allowed=universe('2330.TW'), sleep=lambda s: None)
+    assert store['financial:official:2330.TW']['rows']['2024']['cash_dividend_per_share'] == 9.0
+
+
+def test_dividend_streak_prefers_paid_total_over_resolved_per_share():
+    from app.services.multifactor import value_for
+    resolved = {'cash_dividend_per_share': {'basis': 'resolved_cash_dividend_for_fiscal_year'}}
+    rows = {str(y): {'cash_dividend_per_share': 1.0, 'field_sources': resolved} for y in range(2016, 2026)}
+    rows['2023']['cash_dividends_paid'] = 0.0
+    assert value_for({}, rows, 'dividend_streak', 10, date(2026, 12, 9)) == 2
+    rows['2023'].pop('field_sources')          # a declared/personal per-share value keeps priority
     assert value_for({}, rows, 'dividend_streak', 10, date(2026, 12, 9)) == 10

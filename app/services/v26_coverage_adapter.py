@@ -57,7 +57,8 @@ def _record(row, field, year):
                 and meta.get('unit')=='TWD' and str(meta.get('url','')).startswith('https://')
                 and meta.get('period_start')==f'{year}-01-01' and meta.get('period_end')==f'{year}-12-31'
                 and meta.get('basis') in ('reported_full_year_cash_dividend_outflow','reported_Q4_year_to_date_cash_dividend_outflow')):
-            return {'value':value,'year':year,'source_url':meta['url'],'unit':'TWD','period_end':meta['period_end']}
+            return {'value':value,'year':year,'source_url':meta['url'],'unit':'TWD','period_end':meta['period_end'],
+                    'dividend_basis':meta['basis']}
         # A resolved (AGM-approved, or board-approved interim) cash dividend
         # per share whose periods tile the fiscal year also observes the year.
         meta=_source(row,'cash_dividend_per_share')
@@ -66,7 +67,8 @@ def _record(row, field, year):
                 and meta.get('unit')=='TWD_PER_SHARE' and str(meta.get('url','')).startswith('https://')
                 and meta.get('period_start')==f'{year}-01-01' and meta.get('period_end')==f'{year}-12-31'
                 and meta.get('basis')=='resolved_cash_dividend_for_fiscal_year'):
-            return {'value':value,'year':year,'source_url':meta['url'],'unit':'TWD_PER_SHARE','period_end':meta['period_end']}
+            return {'value':value,'year':year,'source_url':meta['url'],'unit':'TWD_PER_SHARE','period_end':meta['period_end'],
+                    'dividend_basis':'resolved_cash_dividend_for_fiscal_year'}
         return None
     if field == 'fcf' and row.get('fcf') is None:
         return _derived_fcf(row, year)

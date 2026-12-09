@@ -212,7 +212,7 @@ def records(html, first_column='公司代號'):
             index += 1
             if columns is None or not row or row[0][0] != 'td':
                 continue
-            if any(c[2] != 1 for c in row):
+            if len(row) == 1:
                 continue  # Note rows spanning the table, not company data.
             if len(row) != len(columns):
                 raise ContractError('Data row width mismatch')
@@ -323,7 +323,8 @@ def parse_dividends(html, market, year):
     A company whose row cannot be read is rejected as a whole (never zeroed).
     """
     caption = _caption(html)
-    if '股利分派情形彙總表' not in caption or '股利所屬年度:' + roc_year(year) not in caption:
+    shown = re.search(r'股利所屬年度:(\d+)', caption)
+    if '股利分派情形彙總表' not in caption or not shown or shown[1] != roc_year(year):
         raise ContractError('Dividend caption or fiscal year mismatch')
     name_col = clean('公司代號名稱')
     progress_col = clean('決議（擬議）進度')
@@ -333,6 +334,7 @@ def parse_dividends(html, market, year):
              clean('資本公積發放之現金(元/股)')]
     items = []
     rejected = {}
+    codes = set()
     rows = 0
     for row in records(html, first_column='公司代號名稱'):
         rows += 1
@@ -343,6 +345,7 @@ def parse_dividends(html, market, year):
         if not match:
             continue  # Preferred shares (1101B), TDRs and other classes.
         code = match[1]
+        codes.add(code)
         period = PERIOD.fullmatch(clean(row[period_col]))
         try:
             if not period:
@@ -359,11 +362,19 @@ def parse_dividends(html, market, year):
             continue
         if not cash_final(row[progress_col], row[agm_col]):
             continue
+        if clean(row[progress_col]) in AGM_FINAL:
+            agm = re.fullmatch(r'(\d{2,3})/(\d{2})/(\d{2})', clean(row[agm_col]))
+            try:
+                if not agm or _roc_date(*agm.groups()) <= end:
+                    raise ValueError('AGM date')
+            except ValueError:
+                rejected[code] = 'AGM date invalid'
+                continue
         items.append({'code': code, 'start': start.isoformat(), 'end': end.isoformat(),
                       'components': values, 'progress': clean(row[progress_col])})
     if not rows:
         raise ContractError('No dividend rows')
-    return {'items': items, 'rejected': rejected}
+    return {'items': items, 'rejected': rejected, 'codes': sorted(codes)}
 
 
 def fiscal_year_dividends(parsed, year):

@@ -134,7 +134,16 @@ def value_for(data,rows,metric,years,today,*,market_check=None):
         if metric=='dividend_streak':
             # A directly reported paid common-dividend total also proves a year
             # paid dividends. A declared dividend never qualifies as paid.
-            vals=[r.get('cash_dividend_per_share',r.get('cash_dividends_paid')) for r in selected]
+            # The per-share dividend keeps priority, except a MOPS fiscal-year
+            # resolution (AGM/board-final, not yet a payment) yields to a
+            # paid total reported for the same year.
+            def paid_or_resolved(r):
+                paid=r.get('cash_dividends_paid')
+                basis=(r.get('field_sources') or {}).get('cash_dividend_per_share',{}).get('basis')
+                if basis=='resolved_cash_dividend_for_fiscal_year' and type(paid) in (int,float) and math.isfinite(paid):
+                    return paid
+                return r.get('cash_dividend_per_share',paid)
+            vals=[paid_or_resolved(r) for r in selected]
             if not all(type(v) in (int,float) and math.isfinite(v) for v in vals):vals=None
             return None if vals is None else sum(1 for _ in _positive_prefix(vals))
         key={'eps_latest':'eps','eps_avg':'eps','yield_avg':'cash_yield_pct','roe_avg':'roe_pct','revenue_cagr':'revenue'}.get(metric)

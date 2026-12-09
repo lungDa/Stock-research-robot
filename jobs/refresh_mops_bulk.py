@@ -27,6 +27,11 @@ WRITE_LEASE_KEY = 'annual:worker'
 HISTORY_YEARS = 6          # revenue CAGR needs end-5..end
 DIVIDEND_YEARS = 10
 PAUSE_SECONDS = 4
+WRITE_SECONDS = 140
+CURSOR_KEY = 'mops_bulk:write_cursor'
+MIN_CODES = 200            # a market page lists ~800-1,100 companies
+MARKET_SHARE = 0.9         # share of listed codes that must belong to the market
+KEEP_SHARE = 0.8           # a new dividend page must list >=80% of the previous one's codes
 FRESH = {'recent': 3 * 86400, 'old': 30 * 86400}
 FIELDS = ('eps', 'roe_pct', 'revenue', 'cash_dividend_per_share')
 PROVENANCE = {'t163sb04': 'MOPS_bulk_t163sb04', 't51sb02': 'MOPS_bulk_t51sb02',
@@ -41,7 +46,8 @@ def plan(today_year):
     for year in range(end, end - max(HISTORY_YEARS, DIVIDEND_YEARS), -1):
         for market in ('sii', 'otc'):
             if year > end - HISTORY_YEARS:
-                jobs += [('t163sb04', market, year), ('t51sb02', market, year)]
+                # Ratios first: their caption names the year that binds the income page.
+                jobs += [('t51sb02', market, year), ('t163sb04', market, year)]
             jobs.append(('t05st09sub', market, year))
     return jobs
 
@@ -71,7 +77,38 @@ def snapshot_data(report, market, year, html):
     if report == 't51sb02':
         return mb.parse_ratios(html, market, year)
     parsed = mb.parse_dividends(html, market, year)
-    return {'final': mb.fiscal_year_dividends(parsed, year), 'rejected': sorted(parsed['rejected'])}
+    return {'final': mb.fiscal_year_dividends(parsed, year), 'rejected': sorted(parsed['rejected']),
+            'codes': parsed['codes']}
+
+
+def snapshot_codes(report, data):
+    return set(data['codes']) if report == 't05st09sub' else set(data)
+
+
+def accept(report, market, year, data, previous, ratios, allowed):
+    """Decide whether a parsed page may replace the stored snapshot.
+
+    Returns None when accepted, 'pending' when it cannot be checked yet, or a
+    contract-error reason. A rejected page never replaces the last good one,
+    so absence on a wrong, partial or foreign-market page cannot retract data."""
+    codes = snapshot_codes(report, data)
+    if len(codes) < MIN_CODES:
+        return 'too few companies'
+    if not isinstance(allowed, _AllCodes):
+        suffix = SUFFIX[market]
+        inside = sum(1 for c in codes if f'{c}.{suffix}' in allowed)
+        if inside < MARKET_SHARE * len(codes):
+            return 'companies do not match the market registry'
+    if report == 't163sb04':
+        if not ratios:
+            return 'pending'
+        ok, agreeing, compared = mb.year_verified(data, ratios)
+        if not ok:
+            return f'year not bound ({agreeing}/{compared} EPS agree)'
+    if report == 't05st09sub' and previous:
+        if len(codes) < KEEP_SHARE * len(snapshot_codes(report, previous)):
+            return 'page shrank against the previous snapshot'
+    return None
 
 
 def observations(report, market, year, data, as_of):
@@ -107,6 +144,9 @@ def merge(document, year, fields, retract, counters):
     another source. ``retract`` lists our own fields the source no longer supports."""
     rows = document.setdefault('rows', {})
     row = rows.setdefault(str(year), {})
+    if row.get('currency') not in (None, 'TWD') or row.get('period_end') not in (None, f'{year}-12-31'):
+        counters['incomparable'] += 1   # another currency or fiscal calendar: never touch
+        return False
     changed = False
     sources = row.setdefault('field_sources', {})
     for field in retract:
@@ -127,15 +167,9 @@ def merge(document, year, fields, retract, counters):
                     sources[field] = meta
                     changed = True
                 continue
-            if row.get('currency') not in (None, 'TWD') or row.get('period_end') not in (None, f'{year}-12-31'):
-                counters['incomparable'] += 1
-                continue
             if abs(old - value) > max(0.011, abs(old) * 0.001):
                 counters['mismatches'].setdefault(field, 0)
                 counters['mismatches'][field] += 1
-            continue
-        if row.get('currency') not in (None, 'TWD'):
-            counters['incomparable'] += 1
             continue
         if not any(k for k in row if k != 'field_sources'):
             row.update({'currency': 'TWD', 'period_start': f'{year}-01-01', 'period_end': f'{year}-12-31',
@@ -146,6 +180,8 @@ def merge(document, year, fields, retract, counters):
         changed = True
     if not sources:
         row.pop('field_sources', None)
+    if not row:
+        rows.pop(str(year), None)
     return changed
 
 
@@ -153,14 +189,8 @@ def collect(snapshots):
     """Replay stored snapshots into per-symbol updates and dividend retractions."""
     updates = {}
     retract = {}
-    unverified = []
     for (report, market, year), snap in snapshots.items():
         as_of = snap.get('as_of', '')
-        if report == 't163sb04':
-            ratios = snapshots.get(('t51sb02', market, year), {}).get('data', {})
-            if not mb.year_verified(snap.get('data', {}), ratios)[0]:
-                unverified.append(f'{market}|{year}')
-                continue
         suffix = SUFFIX[market]
         seen = set()
         for code, fields in observations(report, market, year, snap.get('data', {}), as_of).items():
@@ -170,16 +200,29 @@ def collect(snapshots):
             # A fresh fiscal-year snapshot without a final full-year value for a
             # company withdraws any value this job wrote earlier for that year.
             retract.setdefault((suffix, year), set()).update(seen)
-    return updates, retract, unverified
+    return updates, retract
 
 
-def write(updates, retract, allowed, db):
-    """Field-level merge into financial:official:*. Returns counters."""
+def write(updates, retract, allowed, db, seconds=WRITE_SECONDS, clock=time.monotonic, renew=lambda: True):
+    """Field-level merge into financial:official:*. Returns counters.
+
+    Stops before the 180 s shared lease can lapse; replay makes the rest of
+    the work idempotent for the next run."""
     counters = {'documents_written': 0, 'filled': 0, 'revised': 0, 'retracted': 0,
-                'incomparable': 0, 'mismatches': {}}
+                'incomparable': 0, 'mismatches': {}, 'complete': True}
+    deadline = clock() + seconds
     dividend_years = {key for key in retract}
     symbols = allowed_symbols(updates, allowed)
+    # Resume where an interrupted write stopped, so late symbols are not starved.
+    cursor = (db['get'](CURSOR_KEY, {}) or {}).get('value', 0)
+    cursor = cursor if type(cursor) is int and 0 <= cursor < len(symbols) else 0
+    symbols = symbols[cursor:] + symbols[:cursor]
+    done = 0
     for at in range(0, len(symbols), 80):
+        # Re-check ownership before every read-modify-write batch.
+        if clock() > deadline or not renew():
+            counters['complete'] = False
+            break
         chunk = symbols[at:at + 80]
         keys = ['financial:official:' + s for s in chunk]
         current = db['get_many'](keys)
@@ -206,6 +249,9 @@ def write(updates, retract, allowed, db):
         if out:
             db['put_many'](out)
             counters['documents_written'] += len(out)
+        done += len(chunk)
+    total = len(symbols)
+    db['put'](CURSOR_KEY, {'value': 0 if counters['complete'] or not total else (cursor + done) % total})
     return counters
 
 
@@ -220,9 +266,10 @@ def allowed_symbols(updates, allowed):
 
 def run(seconds=600, max_requests=60, db=None, fetch=None, now=None, today=None, allowed=None, sleep=time.sleep):
     if db is None:
-        from app.db import get, get_many, put, put_many, init_db, leased
+        from app.db import get, get_many, put, put_many, init_db, leased, owned_lease, renew_lease
         init_db()
-        db = {'get': get, 'get_many': get_many, 'put': put, 'put_many': put_many, 'leased': leased}
+        db = {'get': get, 'get_many': get_many, 'put': put, 'put_many': put_many, 'leased': leased,
+              'owned_lease': owned_lease, 'renew_lease': renew_lease}
     if today is None:
         from app.services.freshness import local_now
         today = local_now().date()
@@ -253,7 +300,8 @@ def run(seconds=600, max_requests=60, db=None, fetch=None, now=None, today=None,
                 result.update(state='limited', stop_reason='request_budget')
                 break
             # Leave time for the request itself and the write phase.
-            if time.monotonic() - started > max(0, seconds - 120):
+            # Reserve one full download and the write phase inside the budget.
+            if time.monotonic() - started > max(0, seconds - mb.MAX_SECONDS - WRITE_SECONDS):
                 result.update(state='limited', stop_reason='time_budget')
                 break
             report, market, year = job
@@ -286,8 +334,23 @@ def run(seconds=600, max_requests=60, db=None, fetch=None, now=None, today=None,
                 state[label] = {**state.get(label, {}), 'status': 'failed', 'last_attempt': now,
                                 'next_attempt': now + 6 * 3600, 'error': type(exc).__name__}
                 continue
-            db['put'](SNAPSHOT_KEY.format(report=report, market=market, year=year),
-                      {'at': now, 'as_of': str(today), 'data': data})
+            key = SNAPSHOT_KEY.format(report=report, market=market, year=year)
+            previous = (db['get'](key, {}) or {}).get('data')
+            ratios = ((db['get'](SNAPSHOT_KEY.format(report='t51sb02', market=market, year=year), {}) or {})
+                      .get('data') if report == 't163sb04' else None)
+            problem = accept(report, market, year, data, previous, ratios, allowed)
+            if problem == 'pending':
+                result['failures'].append({'job': label, 'error': 'pending_year_binding'})
+                state[label] = {**state.get(label, {}), 'status': 'pending', 'last_attempt': now,
+                                'next_attempt': now + 6 * 3600}
+                continue
+            if problem:
+                result['contract_errors'] += 1
+                result['failures'].append({'job': label, 'error': 'rejected_page', 'detail': problem})
+                state[label] = {**state.get(label, {}), 'status': 'failed', 'last_attempt': now,
+                                'next_attempt': now + 6 * 3600, 'error': 'rejected_page'}
+                continue
+            db['put'](key, {'at': now, 'as_of': str(today), 'data': data})
             count = len(data['final']) if report == 't05st09sub' else len(data)
             result['parsed'][label] = count
             state[label] = {'status': 'ok', 'at': now, 'count': count}
@@ -298,16 +361,18 @@ def run(seconds=600, max_requests=60, db=None, fetch=None, now=None, today=None,
             stored.update(db['get_many'](keys[at:at + 40]))
         snapshots = {job: stored[key] for job, key in zip(jobs, keys) if isinstance(stored.get(key), dict)}
         result['snapshots'] = len(snapshots)
-        updates, retract, unverified = collect(snapshots)
-        result['income_year_unverified'] = unverified
+        updates, retract = collect(snapshots)
         result['outside_universe'] = sum(1 for s in updates if s not in allowed)
-        with db['leased'](WRITE_LEASE_KEY, 180) as writable:
-            if not writable:
+        with db['owned_lease'](WRITE_LEASE_KEY, 180) as owner:
+            if not owner:
                 result['written'] = 'deferred_busy'
                 if result['state'] == 'finished':
                     result.update(state='limited', stop_reason='write_lease_busy')
             else:
-                result['written'] = write(updates, retract, allowed, db)
+                result['written'] = write(updates, retract, allowed, db,
+                                          renew=lambda: db['renew_lease'](WRITE_LEASE_KEY, owner, 180))
+                if not result['written']['complete'] and result['state'] == 'finished':
+                    result.update(state='limited', stop_reason='write_budget')
     if result['failures'] and result['state'] == 'finished':
         result['state'] = 'partial'
     return result
@@ -322,8 +387,13 @@ class MemoryDB(dict):
         @contextmanager
         def leased(key, seconds):
             yield True
+
+        @contextmanager
+        def owned_lease(key, seconds):
+            yield 'dry-run'
         return {'get': lambda k, d=None: self.get(k, d), 'get_many': lambda keys: {k: self[k] for k in keys if k in self},
-                'put': self.__setitem__, 'put_many': self.update, 'leased': leased}
+                'put': self.__setitem__, 'put_many': self.update, 'leased': leased,
+                'owned_lease': owned_lease, 'renew_lease': lambda key, owner, seconds: True}
 
 
 def dry_run_summary(store, years):

@@ -122,6 +122,16 @@ def release_lease(key, owner):
     with Session.begin() as s:s.execute(delete(Lease).where(Lease.key==key,Lease.owner==owner))
 
 
+def renew_lease(key, owner, seconds=180):
+    """Extend a lease only while ``owner`` still holds it; False if it lapsed."""
+    import time
+    from sqlalchemy import update
+    now=time.time()
+    with Session.begin() as s:
+        return bool(s.execute(update(Lease).where(Lease.key==key,Lease.owner==owner,Lease.expires_at>now)
+                              .values(expires_at=now+seconds)).rowcount)
+
+
 def reserve_budget(key, cap):
     """Two statements, independent of the size of the daily quota."""
     import time
@@ -138,6 +148,15 @@ def reserve_budget(key, cap):
 
 
 from contextlib import contextmanager
+@contextmanager
+def owned_lease(key,seconds=180):
+    """Like leased(), but yields the owner token (or None) for renew_lease()."""
+    owner=acquire_lease(key,seconds)
+    try:yield owner
+    finally:
+        if owner:release_lease(key,owner)
+
+
 @contextmanager
 def leased(key,seconds=180):
     owner=acquire_lease(key,seconds)
