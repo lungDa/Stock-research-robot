@@ -2,7 +2,7 @@ name: Probe MOPS bulk reachability
 on:
   push:
     branches: [claude/project-thread-rzd5pd]
-    paths: [scripts/probe_mops_bulk.py, app/providers/mops_bulk.py, jobs/refresh_mops_bulk.py, .github/workflows/probe-mops-bulk.yml]
+    paths: [app/providers/mops_bulk.py, jobs/refresh_mops_bulk.py, .github/workflows/probe-mops-bulk.yml]
 permissions:
   contents: read
 jobs:

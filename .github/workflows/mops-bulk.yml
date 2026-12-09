@@ -1,0 +1,48 @@
+name: MOPS all-market annual backfill
+# One MOPS summary request covers a whole market-year (~1,000 companies), so
+# this fills EPS, ROE, revenue and resolved cash dividends far faster than the
+# per-stock MOPSFIN backfill (48 requests a day). Reports are re-downloaded
+# only when stale (latest two years: 3 days, older: 30 days).
+on:
+  workflow_dispatch:
+    inputs:
+      max_requests:
+        description: '本輪最多下載幾份彙總報表（冷啟動共 44 份）'
+        required: false
+        default: '16'
+  schedule:
+    # 06:50 and 18:50 Taipei; after the official registry refresh.
+    - cron: '50 10,22 * * *'
+permissions:
+  contents: read
+concurrency:
+  group: lighthouse-scan
+  cancel-in-progress: false
+  queue: max
+jobs:
+  mops-bulk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      DATABASE_URL: ${{ secrets.DATABASE_URL }}
+      USER_TOKENS_JSON: ${{ secrets.USER_TOKENS_JSON }}
+      MAX_REQUESTS: ${{ inputs.max_requests || '16' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install --disable-pip-version-check -r requirements-worker.txt
+      - name: Check database and maintenance state
+        run: |
+          python -c "import os; assert os.getenv('DATABASE_URL','').startswith(('postgres','postgresql')), 'DATABASE_URL missing'"
+          python -m jobs.maintenance_guard
+      - name: Refresh official TWSE and TPEx company registries
+        run: python -m jobs.v26_official_catalog
+      - name: Verify official ordinary-stock universe
+        run: python -m jobs.v26_universe_audit
+      - name: Download MOPS summary reports and fill missing annual fields
+        timeout-minutes: 11
+        run: |
+          case "$MAX_REQUESTS" in ''|*[!0-9]*) echo "max_requests must be a number"; exit 2;; esac
+          python -m jobs.refresh_mops_bulk --seconds 540 --max-requests "$MAX_REQUESTS"

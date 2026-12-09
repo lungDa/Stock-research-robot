@@ -21,7 +21,7 @@ BASE = 'https://mopsov.twse.com.tw'
 MARKETS = {'TW': 'sii', 'TWO': 'otc'}
 MARKET_LABEL = {'sii': '上市', 'otc': '上櫃'}
 MAX_BYTES = 8 * 1024 * 1024
-MAX_SECONDS = 60
+MAX_SECONDS = 150
 FORM = {'encodeURIComponent': '1', 'step': '1', 'firstin': '1', 'off': '1', 'isQuery': 'Y'}
 PATHS = {'t163sb04': '/mops/web/ajax_t163sb04', 't51sb02': '/mops/web/ajax_t51sb02',
          't05st09sub': '/server-java/t05st09sub'}
@@ -56,7 +56,8 @@ def form_for(report, market, year):
     if report == 't51sb02':
         return {**FORM, 'TYPEK': market, 'year': roc_year(year)}
     if report == 't05st09sub':
-        return {'step': '1', 'TYPEK': market, 'YEAR': roc_year(year), 'first': '', 'qryType': '1'}
+        # qryType=2: by fiscal year the dividend belongs to (1 = by board-decision year).
+        return {'step': '1', 'TYPEK': market, 'YEAR': roc_year(year), 'first': '', 'qryType': '2'}
     raise ValueError('Unknown report')
 
 
@@ -86,7 +87,7 @@ def download(report, market, year, *, session=None):
     size = 0
     headers = {'User-Agent': 'Stock-Lighthouse/2.0', 'Accept': 'text/html',
                'Referer': BASE + '/mops/web/' + report.replace('sub', '_new' if report == 't05st09sub' else '')}
-    with http.post(BASE + PATHS[report], data=form, headers=headers, timeout=(5, 30),
+    with http.post(BASE + PATHS[report], data=form, headers=headers, timeout=(5, 60),
                    stream=True, allow_redirects=False) as response:
         response.raise_for_status()
         if response.status_code != 200:
@@ -242,6 +243,8 @@ def parse_income(html, market, year):
     caption = _caption(html)
     if MARKET_LABEL[market] + '公司第四季資料' not in caption:
         raise ContractError('Income caption mismatch')
+    if '單位:新台幣仟元' not in caption:
+        raise ContractError('Income unit missing')
     out = {}
     eps_column = clean('基本每股盈餘（元）')
     revenue_column = clean('營業收入')
@@ -284,100 +287,133 @@ def parse_ratios(html, market, year):
     return out
 
 
-# Decision states, strongest first. Interim (quarter/half-year) board
-# resolutions are final under Company Act art. 228-1; annual ones need the AGM.
-FINAL_ANNUAL = ('股東會確認', '股東會決議')
-FINAL_INTERIM = ('董事會決議',)
+# A cash dividend is final when the shareholders' meeting approved it, or when
+# the board decided it and the source states that no shareholders' meeting is
+# required for it (quarterly/half-year distributions, Company Act art. 228-1,
+# or board-authorised cash distributions, art. 240). Proposals never count.
+AGM_FINAL = ('股東會確認', '股東會決議')
+BOARD_CASH_FINAL = ('現金股利經董事會決議',)
 PERIOD = re.compile(r'(\d{2,3})/(\d{2})/(\d{2})~(\d{2,3})/(\d{2})/(\d{2})')
+# Accepted ways to tile a fiscal year: annual, two halves, four quarters.
+TILINGS = {
+    (('01-01', '12-31'),),
+    (('01-01', '06-30'), ('07-01', '12-31')),
+    (('01-01', '03-31'), ('04-01', '06-30'), ('07-01', '09-30'), ('10-01', '12-31')),
+}
 
 
 def _roc_date(y, m, d):
     return date(int(y) + 1911, int(m), int(d))
 
 
-def parse_dividends(html, market):
-    """t05st09sub: list of resolved common-share cash dividend periods.
+def cash_final(progress, agm_date):
+    progress = clean(progress)
+    if progress in AGM_FINAL:
+        return True
+    if progress.startswith(BOARD_CASH_FINAL):
+        return True
+    return progress == '董事會決議' and clean(agm_date) == '不適用'
 
-    Each item: code, start, end, cash_per_share, progress, interim.
-    Preferred shares (e.g. 1101B) and undecided proposals are excluded.
+
+def parse_dividends(html, market, year):
+    """t05st09sub queried by fiscal year (qryType=2).
+
+    Returns {'items': [...], 'rejected': {code: reason}}. Each item is one
+    final common-share cash distribution period with its three components.
+    A company whose row cannot be read is rejected as a whole (never zeroed).
     """
     caption = _caption(html)
-    if '股利分派' not in caption and '股東配發內容' not in caption:
-        raise ContractError('Dividend caption mismatch')
+    if '股利分派情形彙總表' not in caption or '股利所屬年度:' + roc_year(year) not in caption:
+        raise ContractError('Dividend caption or fiscal year mismatch')
+    name_col = clean('公司代號名稱')
     progress_col = clean('決議（擬議）進度')
     period_col = clean('股利所屬期間')
+    agm_col = clean('股東會日期')
     parts = [clean('盈餘分配之現金股利(元/股)'), clean('法定盈餘公積發放之現金(元/股)'),
              clean('資本公積發放之現金(元/股)')]
     items = []
+    rejected = {}
     rows = 0
     for row in records(html, first_column='公司代號名稱'):
         rows += 1
-        missing = [c for c in (progress_col, period_col, *parts) if c not in row]
-        if missing:
+        if any(c not in row for c in (name_col, progress_col, period_col, agm_col, *parts)):
             raise ContractError('Dividend columns missing')
-        code = _code(row[clean('公司代號名稱')])
-        if code is None or not CODE.fullmatch(code):
-            continue
-        match = PERIOD.fullmatch(clean(row[period_col]))
+        raw = unicodedata.normalize('NFKC', row[name_col]).strip()
+        match = re.fullmatch(r'(\d{4})\s*-\s*\S.*', raw, flags=re.S)
         if not match:
-            raise ContractError('Dividend period format changed')
-        start = _roc_date(*match.groups()[:3])
-        end = _roc_date(*match.groups()[3:])
-        if not start <= end or (end - start).days > 366:
-            raise ContractError('Dividend period out of range')
-        interim = not (start.month == 1 and start.day == 1 and end.month == 12 and end.day == 31)
-        progress = clean(row[progress_col])
-        if progress not in (FINAL_INTERIM if interim else FINAL_ANNUAL):
+            continue  # Preferred shares (1101B), TDRs and other classes.
+        code = match[1]
+        period = PERIOD.fullmatch(clean(row[period_col]))
+        try:
+            if not period:
+                raise ValueError('period format')
+            start = _roc_date(*period.groups()[:3])
+            end = _roc_date(*period.groups()[3:])
+            if start.year != year or end.year != year or start > end:
+                raise ValueError('period outside fiscal year')
+            values = [number(row[c]) for c in parts]
+            if any(v is None or v < 0 for v in values):
+                raise ValueError('cash component missing')
+        except (ValueError, ContractError) as exc:
+            rejected[code] = str(exc)[:40]
             continue
-        values = [number(row[c]) for c in parts]
-        if any(v is None or v < 0 for v in values):
-            raise ContractError('Dividend amount missing or negative')
+        if not cash_final(row[progress_col], row[agm_col]):
+            continue
         items.append({'code': code, 'start': start.isoformat(), 'end': end.isoformat(),
-                      'cash_per_share': round(sum(values), 8), 'progress': progress,
-                      'interim': interim})
+                      'components': values, 'progress': clean(row[progress_col])})
     if not rows:
         raise ContractError('No dividend rows')
-    return items
+    return {'items': items, 'rejected': rejected}
 
 
-def fiscal_year_dividends(items):
-    """Combine resolved periods into calendar fiscal-year cash dividends per share.
+def fiscal_year_dividends(parsed, year):
+    """One fiscal year's resolved cash dividends per share, per company.
 
-    A year is accepted only when its periods tile 1 Jan..31 Dec exactly
-    (annual, two halves, or four quarters). Duplicate periods must agree.
-    Returns {code: {year: {'cash_per_share', 'periods', 'progress'}}}.
+    Accepted only when the final periods tile the year as annual, two halves
+    or four quarters. Duplicate periods must be identical in every component;
+    any conflict or rejected row blocks the company-year.
+    Returns {code: {'cash_per_share', 'periods', 'progress'}}.
     """
-    by_period = {}
-    conflicts = set()
-    for item in items:
-        key = (item['code'], item['start'], item['end'])
-        old = by_period.get(key)
-        if old is None:
-            by_period[key] = item
-        elif abs(old['cash_per_share'] - item['cash_per_share']) > 1e-9:
-            conflicts.add(key)
-    grouped = {}
-    for (code, start, end), item in by_period.items():
-        if (code, start, end) in conflicts:
-            continue
-        if start[:4] != end[:4]:
-            continue
-        grouped.setdefault(code, {}).setdefault(int(start[:4]), []).append(item)
+    by_code = {}
+    for item in parsed['items']:
+        by_code.setdefault(item['code'], []).append(item)
     out = {}
-    for code, years in grouped.items():
-        for year, periods in years.items():
-            periods.sort(key=lambda p: p['start'])
-            cursor = date(year, 1, 1)
-            ok = True
-            for p in periods:
-                if date.fromisoformat(p['start']) != cursor:
-                    ok = False
-                    break
-                cursor = date.fromordinal(date.fromisoformat(p['end']).toordinal() + 1)
-            if not ok or cursor != date(year + 1, 1, 1):
-                continue
-            out.setdefault(code, {})[year] = {
-                'cash_per_share': round(sum(p['cash_per_share'] for p in periods), 8),
-                'periods': [p['start'] + '~' + p['end'] for p in periods],
-                'progress': sorted({p['progress'] for p in periods})}
+    for code, items in by_code.items():
+        if code in parsed.get('rejected', {}):
+            continue
+        periods = {}
+        conflict = False
+        for item in items:
+            key = (item['start'], item['end'])
+            old = periods.get(key)
+            if old is None:
+                periods[key] = item
+            elif old['components'] != item['components']:
+                conflict = True
+        if conflict:
+            continue
+        shape = tuple(sorted((s[5:], e[5:]) for s, e in periods))
+        if shape not in TILINGS:
+            continue
+        ordered = [periods[k] for k in sorted(periods)]
+        out[code] = {'cash_per_share': round(sum(sum(p['components']) for p in ordered), 8),
+                     'periods': [p['start'] + '~' + p['end'] for p in ordered],
+                     'progress': sorted({p['progress'] for p in ordered})}
     return out
+
+
+def year_verified(income, ratios, minimum=0.8):
+    """The income summary page does not print its year; bind it to the year by
+    agreement with the same year's ratio summary (whose caption names the year).
+
+    Returns (verified, agreeing, compared).
+    """
+    compared = agreeing = 0
+    for code, row in income.items():
+        other = ratios.get(code, {}).get('eps')
+        if row.get('eps') is None or other is None:
+            continue
+        compared += 1
+        if abs(row['eps'] - other) <= 0.011:
+            agreeing += 1
+    return compared >= 50 and agreeing >= minimum * compared, agreeing, compared
