@@ -122,3 +122,32 @@ def test_tpex_contract_failure_selects_documented_alternative_later(monkeypatch)
     assert loader.call_args.args[0]==url+'A'
     assert get(key)['count']==1
     assert get('fundamentals:index:TWO')['6488']['fields']['eps']['source']==url+'A'
+
+
+def test_tpex_failing_alternative_returns_to_documented_endpoint(monkeypatch):
+    from jobs import refresh_fundamentals as job
+    from app.providers.fundamentals import OTC
+    url=OTC+'mopsfin_t187ap06_O_ci'
+    monkeypatch.setattr(job,'FEEDS',[('TWO','eps',url),('TW','eps','https://other.test')])
+    loader=Mock(side_effect=ValueError('沒有可解析的基本面資料'))
+    monkeypatch.setattr(job,'fetch_json',loader)
+    key='fundamentals:feed:'+url
+    job.run()
+    assert get(key)['source']==url+'A'
+    put(key,{**get(key),'next_attempt':0})
+    put('fundamentals:cursor',{'value':0})
+    job.run()
+    tpex=lambda:[c.args[0] for c in loader.call_args_list if c.args[0].startswith(url)]
+    assert tpex()==[url,url+'A']
+    assert 'source' not in get(key)
+    put(key,{**get(key),'next_attempt':0})
+    put('fundamentals:cursor',{'value':0})
+    job.run()
+    assert tpex()==[url,url+'A',url]
+
+
+def test_unparsed_fundamentals_reason_is_specific():
+    from app.providers.source_errors import describe
+    detail=describe(ValueError('沒有可解析的基本面資料'),'共享基本面')
+    assert detail['error_code']=='contract'
+    assert '欄位' in detail['reason']

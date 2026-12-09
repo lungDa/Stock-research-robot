@@ -59,8 +59,12 @@ def _run():
                     code is not None and 500 <= code < 600
                 ):
                     put(key, {**state, 'next_attempt': now + 3600})
-                elif alternative and source==url and detail['error_code']=='contract':
-                    put(key,{**state,'next_attempt':now+86400,'source':alternative})
+                elif alternative and detail['error_code']=='contract':
+                    # Alternate between the documented endpoint and its 'A'
+                    # variant; never stay on a failing alternative forever.
+                    other=alternative if source==url else url
+                    put(key,{**{k:v for k,v in state.items() if k!='source'},'next_attempt':now+86400,
+                             **({'source':other} if other!=url else {})})
                 logging.warning('基本面來源暫不可用，保留既有資料：%s %s',market,category)
         results.append({'market':market,'category':category,'status':status, **({'failure':detail} if detail else {})})
         put('fundamentals:cursor',{'value':(i+1)%len(FEEDS)})

@@ -14,6 +14,53 @@ STEPS = [
 STEP_TIMEOUT = max(15, int(os.getenv("REFRESH_STEP_TIMEOUT_SECONDS", "65")))
 
 
+# Source-side conditions that keep existing data and retry on a later run.
+# They are reported as warnings, not as a failed workflow, so a red run means
+# something needs a code or configuration change.
+DEGRADED_STATES = {"partial", "limited", "cooldown", "busy"}
+TRANSIENT_CODES = {"timeout", "connection", "budget", "http_403", "http_408", "http_429"}
+
+
+def _error_codes(value):
+    """Collect error_code values from a step result without trusting its shape."""
+    found = []
+    def visit(item, depth=0):
+        if depth > 4:
+            return
+        if isinstance(item, dict):
+            code = item.get("error_code")
+            if isinstance(code, str):
+                found.append(code)
+            for child in item.values():
+                visit(child, depth + 1)
+        elif isinstance(item, list):
+            for child in item[:50]:
+                visit(child, depth + 1)
+    visit(value)
+    return found
+
+
+def step_health(entry):
+    """Return ok, degraded (source temporarily unavailable) or broken."""
+    state = entry.get("state")
+    if state == "finished":
+        return "ok"
+    if state != "partial":
+        return "broken"  # failed, timeout, missing structured result
+    value = entry.get("result")
+    if value is None:
+        return "broken"
+    if (isinstance(value, dict) and value.get("stop_reason") == "feed_cooldown"
+            and not value.get("failed_feeds") and not value.get("failures")):
+        return "ok"  # every task succeeded recently and is waiting for its next window
+    for code in _error_codes(value):
+        if not (code in TRANSIENT_CODES or (code.startswith("http_5") and len(code) == 8)):
+            return "broken"  # contract/json/unknown: the source format needs attention
+    if isinstance(value, dict) and value.get("state") not in DEGRADED_STATES | {"finished", None}:
+        return "broken"
+    return "degraded"
+
+
 def utcnow():
     return datetime.now(timezone.utc).isoformat()
 
@@ -76,6 +123,10 @@ def run():
             put("jobs:data_refresh", result)
             print(f"END {name}: {entry['state']} ({len(result['steps'])}/{len(STEPS)})", flush=True)
         result["state"] = ("finished" if all(x["state"] == "finished" for x in result["steps"].values()) else "partial")
+        health = {name: step_health(entry) for name, entry in result["steps"].items()}
+        result["health"] = ("broken" if "broken" in health.values() else
+                            "degraded" if "degraded" in health.values() else "ok")
+        result["step_health"] = health
         result["updated_at"] = utcnow()
         put("jobs:data_refresh", result)
         return result
@@ -84,10 +135,13 @@ def run():
 if __name__ == "__main__":
     outcome = run()
     print(json.dumps(outcome, ensure_ascii=False, default=str), flush=True)
-    if outcome["state"] != "finished":
-        for name, entry in outcome.get("steps", {}).items():
-            if entry["state"] != "finished":
-                print(f"::warning::Refresh {name}: {entry['state']}", flush=True)
-        # Keep incomplete data visible in the Actions conclusion.
+    for name, health in outcome.get("step_health", {}).items():
+        if health == "degraded":
+            print(f"::warning::Refresh {name}: source temporarily unavailable; kept existing data", flush=True)
+        elif health == "broken":
+            print(f"::error::Refresh {name}: {outcome['steps'][name]['state']}", flush=True)
+    # Fail the run only when a step needs a code or configuration change.
+    # "busy" means another worker owns the lease and is not a failure.
+    if outcome.get("health") == "broken":
         sys.exit(1)
 
