@@ -1,7 +1,7 @@
 """Small resumable official annual EPS/ROE batches, without a paid data token."""
 import os,re,time,copy
 from datetime import datetime,timezone
-from app.db import init_db,get,get_many,put,put_many,leased
+from app.db import init_db,get,get_many,put,put_many,owned_lease,put_many_leased
 from app.services.data_queue import requested,source_slot
 from app.services.accounts import member_users
 from app.services.watchlist import watches
@@ -17,6 +17,26 @@ def failure_detail(exc,stage):
     if stage.endswith(('讀取','寫入')):
         return {'stage':stage,'error_code':'storage','reason':stage+'：資料庫操作失敗'}
     return describe(exc,stage)
+
+
+def tracked_feeds_due(symbols,now):
+    """True when any tracked EPS/ROE feed may be attempted now.
+
+    A missing feed record counts as due, so an unknown symbol never hides
+    tracked work. When every tracked feed is cooling down, the tracked turn
+    would only scan cooldowns; the market cohort uses that turn instead.
+    """
+    eligible=sorted({normalize(s) for s in symbols if s.strip()})
+    eligible=[s for s in eligible if re.fullmatch(r'\d{4}\.(TW|TWO)',s)]
+    quotes={}
+    for at in range(0,len(eligible),80):quotes.update(get_many(['quote:'+s for s in eligible[at:at+80]]))
+    # The tracked turn skips ETFs; they must not keep claiming that turn.
+    eligible=[s for s in eligible if quotes.get('quote:'+s,{}).get('kind')!='ETF']
+    keys=['mopsfin:feed:'+s+':'+field for s in eligible for field in ('eps','roe_pct')]
+    if not keys:return False
+    states={}
+    for at in range(0,len(keys),80):states.update(get_many(keys[at:at+80]))
+    return any(now>=states.get(key,{}).get('next_attempt',0) for key in keys)
 
 
 def run(symbols=None,max_requests=4,seconds=24):
@@ -41,7 +61,7 @@ def run(symbols=None,max_requests=4,seconds=24):
         elif time.monotonic()-start>=seconds:stop_reason='time_limit'
         else:return False
         return True
-    with leased('annual:worker',180) as owned:
+    with owned_lease('annual:worker',180) as owned:
         if not owned:return finish('busy','worker_busy',persist=False)
         if symbols is None:
             symbols=list(requested())+[s for u in member_users() for s in watches(u)]
@@ -56,7 +76,7 @@ def run(symbols=None,max_requests=4,seconds=24):
                 if universe:
                     turn=get('mopsfin:market_turn',{}).get('value',0)%2
                     put('mopsfin:market_turn',{'value':1-turn})
-                    if turn or not symbols:
+                    if turn or not symbols or not tracked_feeds_due(symbols,now):
                         saved=get('mopsfin:market_batch',{})
                         cohort=saved.get('symbols',[])
                         if (not isinstance(cohort,list) or not cohort or len(cohort)>6
@@ -156,7 +176,11 @@ def run(symbols=None,max_requests=4,seconds=24):
                     current.update(row);current['field_sources']=sources
                 shared.update(updated_at=datetime.now(timezone.utc).isoformat(),status='partial',company_display=company['display'])
                 stage='年度'+field+'寫入'
-                put('financial:official:'+symbol,shared)
+                # Commit only while still holding the shared lease, so a
+                # stalled worker cannot overwrite another writer's fields.
+                if not put_many_leased({'financial:official:'+symbol:shared},'annual:worker',owned):
+                    # Another worker may own the job now: write no progress at all.
+                    return finish('limited','lease_lost',persist=False)
                 put(key,{'status':'ok','at':now,'years':sorted(rows),'next_attempt':now+7*86400})
                 next_cursor=(i+1)%len(tasks)
                 put(cursor_key,{'value':next_cursor})

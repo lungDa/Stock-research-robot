@@ -2,6 +2,8 @@ import os,tempfile
 os.environ['DATABASE_URL']='sqlite:///'+tempfile.mktemp(suffix='.db')
 os.environ['USER_TOKENS_JSON']='{"aaaaaaaaaaaaaaaaaaaaaaaa":"Ualice","bbbbbbbbbbbbbbbbbbbbbbbb":"Ubob"}'
 os.environ['LINE_CHANNEL_SECRET']='test-secret'
+# The post-start LINE queue watcher is a production-only background thread.
+os.environ['LINE_QUEUE_STARTUP_WATCH']='0'
 import pytest
 from app.db import Base,engine,init_db
 @pytest.fixture(autouse=True)
