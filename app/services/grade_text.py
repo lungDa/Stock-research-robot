@@ -9,12 +9,13 @@ SHORT = {'eps_latest': 'EPS', 'eps_avg': 'EPS', 'yield_avg': '殖利率', 'divid
          'revenue_cagr': '營收成長', 'price_ma20': '還原均線', 'ma20_ma60': '還原均線',
          'etf_yield': 'ETF配息率', 'expense_pct': 'ETF費用率', 'volatility': '波動度'}
 # data_quality states that more retries cannot fill.
-NO_SOURCE = {'unsupported', 'not_configured'}
+NO_SOURCE = {'unsupported'}
+NOT_CONFIGURED = {'not_configured'}
 INSUFFICIENT = '資料不足'
 
 
 def gap_note(row):
-    """Return e.g. '待補 還原均線；無來源 ETF費用率', or None when not blocked."""
+    """Return e.g. '待補 還原均線；無自動來源 ETF費用率', or None when not blocked."""
     rating = (row or {}).get('rating') or {}
     if rating.get('grade', INSUFFICIENT) != INSUFFICIENT:
         return None
@@ -22,13 +23,14 @@ def gap_note(row):
     if not checks:
         return '商品分類未確認' if rating.get('reason') == '商品分類不明' else None
     states = {f.get('metric'): f.get('state') for f in ((row.get('data_quality') or {}).get('rule_fields') or [])}
-    pending, absent = [], []
+    pending, absent, unset = [], [], []
     for check in checks:
         if check.get('passed') is not None:
             continue
         metric = check.get('metric')
         name = SHORT.get(metric) or check.get('label') or str(metric)
-        target = absent if states.get(metric) in NO_SOURCE else pending
+        state = states.get(metric)
+        target = absent if state in NO_SOURCE else unset if state in NOT_CONFIGURED else pending
         if name not in target:
             target.append(name)
     parts = []
@@ -37,7 +39,9 @@ def gap_note(row):
     if pending:
         parts.append('待補 ' + '、'.join(pending))
     if absent:
-        parts.append('無來源 ' + '、'.join(absent))
+        parts.append('無自動來源 ' + '、'.join(absent))
+    if unset:
+        parts.append('未設定來源 ' + '、'.join(unset))
     return '；'.join(parts) or None
 
 

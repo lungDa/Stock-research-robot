@@ -49,6 +49,10 @@ def run():
                 return
             key='signal:state:'+user+':'+symbol;state=get(key,{})
             pending=state.get('pending')
+            if pending and pending.get('grade')=='資料不足':
+                # Retire a queued data-gap message from before this rule; the
+                # stored grade stays the last real one.
+                put(key,{k:v for k,v in state.items() if k!='pending'});pending=None;state=get(key,{})
             if pending:
                 # 不跨日或超過23小時重試，避免LINE去重期限過後重送。
                 if pending['day']!=day or now-pending['created_at']>23*3600:
@@ -66,15 +70,17 @@ def run():
                 # push nothing. A legacy 資料不足 baseline counts as no baseline.
                 if grade=='資料不足':
                     gaps+=1;continue
-                legacy_gap=previous=='資料不足'
-                if legacy_gap:previous=None
+                if previous=='資料不足':
+                    # Legacy baseline from a data gap: record the first real
+                    # grade silently instead of announcing a "recovery".
+                    put(key,{'grade':grade,'config_hash':revision});unchanged+=1;continue
                 # 儲存規則改變後建立新基準，不以規則修改冒充行情訊號。
                 if state and state.get('config_hash')!=revision:
                     put(key,{'grade':grade,'config_hash':revision});continue
                 changed=previous!=grade and (previous is not None or grade in ('買','強力買'))
                 if not changed:
                     unchanged+=1
-                    if not state or legacy_gap:put(key,{'grade':grade,'config_hash':revision})
+                    if not state:put(key,{'grade':grade,'config_hash':revision})
                     continue
                 if c['notify_direction']=='up' and RANK[grade]<=RANK.get(previous,-1):
                     put(key,{'grade':grade,'config_hash':revision});continue

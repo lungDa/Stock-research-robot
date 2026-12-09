@@ -83,11 +83,12 @@ def feeds(prices):
 
 def stored(source, symbol='2330.TW'):
     """Database documents for per-symbol states: catalog feeds become shared catalogs."""
-    from app.providers.corporate_actions import CATALOG_FEEDS, catalog_key
+    from app.providers.corporate_actions import CATALOG_FEEDS, CATALOG_CONTRACT, catalog_key
     docs={}
     for feed,state in source.items():
         if feed in CATALOG_FEEDS:
-            docs[catalog_key(feed)]={**state,'events':{symbol.split('.')[0]:state.get('events',[])},'invalid':[]}
+            docs[catalog_key(feed)]={**state,'events':{symbol.split('.')[0]:state.get('events',[])},'invalid':[],
+                                     'catalog_contract':CATALOG_CONTRACT}
         else:
             docs['corporate:feed:'+symbol+':'+feed]=state
     return docs
@@ -151,10 +152,19 @@ def test_compaction_uses_event_reference_and_identity():
     with pytest.raises(ValueError):compact('TaiwanStockDividendResult',[{**event,'stock_id':'2317'}],'2330.TW','2026-08-01','2026-10-01')
 
 
+def finmind_stub(url, params, **kwargs):
+    """Whole-market catalogs always hold rows; per-company feeds may be empty."""
+    from app.providers.corporate_actions import CATALOG_FEEDS, FEEDS
+    if params['dataset'] in CATALOG_FEEDS:
+        before, after = FEEDS[params['dataset']]
+        return {'status':200,'data':[{'stock_id':'9999','date':'2016-01-04',before:10,after:5}]}
+    return {'status':200,'data':[]}
+
+
 def test_worker_resumes_all_four_feeds_with_shared_budget(monkeypatch):
     from jobs import refresh_corporate_actions as worker
     monkeypatch.setenv('FINMIND_TOKEN','test')
-    loader=Mock(return_value={'status':200,'data':[]})
+    loader=Mock(side_effect=finmind_stub)
     monkeypatch.setattr(worker,'fetch_json',loader)
     # Two shared catalogs first, then the two per-company feeds; all fresh afterwards.
     assert worker.run(['2330.TW'],max_requests=2)['action_requests']==2

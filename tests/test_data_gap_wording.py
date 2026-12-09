@@ -18,7 +18,7 @@ def test_grade_text_names_pending_and_unsourced_items():
     r = row('資料不足', [check('eps_latest', True), check('price_ma20', None), check('ma20_ma60', None),
                         check('expense_pct', None)],
             {'price_ma20': 'adjustment_missing', 'ma20_ma60': 'adjustment_missing', 'expense_pct': 'unsupported'})
-    assert grade_text(r) == '資料不足（待補 還原均線；無來源 ETF費用率）'
+    assert grade_text(r) == '資料不足（待補 還原均線；無自動來源 ETF費用率）'
 
 
 def test_grade_text_leaves_real_grades_and_flags_stale_market():
@@ -82,13 +82,18 @@ def test_catalog_compaction_isolates_bad_company_rows():
 
 
 def test_feed_state_reads_shared_catalog_and_refuses_invalid_company():
-    from app.providers.corporate_actions import feed_state, catalog_key
-    docs = {catalog_key('TaiwanStockSplitPrice'): {'status': 'ok', 'coverage_windows': [{'start': 'a', 'end': 'b'}],
-            'events': {'2330': [{'date': 'x'}]}, 'invalid': ['2317']}}
+    from app.providers.corporate_actions import feed_state, catalog_key, CATALOG_CONTRACT
+    good = {'status': 'ok', 'coverage_windows': [{'start': 'a', 'end': 'b'}], 'catalog_contract': CATALOG_CONTRACT,
+            'events': {'2330': [{'date': 'x'}]}, 'invalid': ['2317']}
+    docs = {catalog_key('TaiwanStockSplitPrice'): good,
+            catalog_key('TaiwanStockParValueChange'): {**good, 'events': None}}
     read = lambda k, d=None: docs.get(k, d)
     assert feed_state(read, '2330.TW', 'TaiwanStockSplitPrice')['events'] == [{'date': 'x'}]
     assert feed_state(read, '1101.TW', 'TaiwanStockSplitPrice')['events'] == []
     assert feed_state(read, '2317.TW', 'TaiwanStockSplitPrice')['status'] == 'invalid'
+    # A document without the expected schema never means "no events".
+    assert feed_state(read, '2330.TW', 'TaiwanStockParValueChange') == {}
+    docs[catalog_key('TaiwanStockParValueChange')] = {**good, 'catalog_contract': None}
     assert feed_state(read, '2330.TW', 'TaiwanStockParValueChange') == {}
 
 
@@ -96,7 +101,8 @@ def test_worker_fetches_catalogs_once_for_many_symbols_and_skips_fresh(monkeypat
     from jobs import refresh_corporate_actions as worker
     from app.providers.corporate_actions import CATALOG_FEEDS
     monkeypatch.setenv('FINMIND_TOKEN', 'test')
-    loader = Mock(return_value={'status': 200, 'data': []})
+    from tests.test_price_integrity import finmind_stub
+    loader = Mock(side_effect=finmind_stub)
     monkeypatch.setattr(worker, 'fetch_json', loader)
     result = worker.run(['2330.TW', '2317.TW', '1101.TW'], max_requests=30)
     assert result['action_requests'] == 2 + 3 * 2 and result['pending_feeds'] == 0
@@ -109,17 +115,123 @@ def test_worker_fetches_catalogs_once_for_many_symbols_and_skips_fresh(monkeypat
 def test_worker_reports_pending_when_request_limit_stops_it(monkeypatch):
     from jobs import refresh_corporate_actions as worker
     monkeypatch.setenv('FINMIND_TOKEN', 'test')
-    monkeypatch.setattr(worker, 'fetch_json', Mock(return_value={'status': 200, 'data': []}))
+    from tests.test_price_integrity import finmind_stub
+    monkeypatch.setattr(worker, 'fetch_json', Mock(side_effect=finmind_stub))
     result = worker.run(['2330.TW', '2317.TW'], max_requests=3)
     assert result['action_requests'] == 3 and result['stop_reason'] == 'request_limit'
     assert result['pending_feeds'] == 3
 
 
-def test_worker_stops_on_source_rejection(monkeypatch):
+def test_empty_catalog_is_a_failure_and_never_certifies(monkeypatch):
     from jobs import refresh_corporate_actions as worker
-    from app.providers.finmind_batch import SourceRejected
+    from app.providers.corporate_actions import catalog_key, feed_state
     monkeypatch.setenv('FINMIND_TOKEN', 'test')
-    loader = Mock(return_value={'status': 402, 'data': []})
+    monkeypatch.setattr(worker, 'fetch_json', Mock(return_value={'status': 200, 'data': []}))
+    result = worker.run(['2330.TW'], max_requests=2)
+    assert result['failed_feeds'] == 2
+    assert feed_state(get, '2330.TW', 'TaiwanStockSplitPrice') == {}
+    assert 'coverage_windows' not in (get(catalog_key('TaiwanStockSplitPrice')) or {})
+
+
+@pytest.mark.parametrize('http', [True, False])
+def test_throttling_stops_the_run_and_sets_cooldown(monkeypatch, http):
+    import requests
+    from jobs import refresh_corporate_actions as worker
+    monkeypatch.setenv('FINMIND_TOKEN', 'test')
+    if http:
+        response = requests.Response(); response.status_code = 429
+        loader = Mock(side_effect=requests.HTTPError(response=response))
+    else:
+        loader = Mock(return_value={'status': 429, 'data': []})
     monkeypatch.setattr(worker, 'fetch_json', loader)
     result = worker.run(['2330.TW'], max_requests=10)
-    assert result['failed_feeds'] >= 1
+    assert loader.call_count == 1 and result['stop_reason'] == 'source_cooldown'
+    assert get('annual:source:finmind')['next_attempt'] > 0
+
+
+def test_morning_download_certifies_only_through_yesterday():
+    from datetime import datetime
+    from app.services.freshness import TAIPEI
+    from jobs.refresh_corporate_actions import certified_end
+    assert str(certified_end(datetime(2026, 12, 9, 6, tzinfo=TAIPEI))) == '2026-12-08'
+    assert str(certified_end(datetime(2026, 12, 9, 18, 17, tzinfo=TAIPEI))) == '2026-12-09'
+
+
+def test_failing_symbol_does_not_starve_others(monkeypatch):
+    from jobs import refresh_corporate_actions as worker
+    from tests.test_price_integrity import finmind_stub
+    monkeypatch.setenv('FINMIND_TOKEN', 'test')
+    def flaky(url, params, **kw):
+        if params.get('data_id') == '2330':
+            raise TimeoutError()
+        return finmind_stub(url, params, **kw)
+    monkeypatch.setattr(worker, 'fetch_json', Mock(side_effect=flaky))
+    first = worker.run(['2330.TW', '2317.TW'], max_requests=4)
+    assert first['failed_feeds'] == 2 and first['action_requests'] == 4
+    # 2330 waits an hour; the next run serves 2317 instead of retrying 2330.
+    second = worker.run(['2330.TW', '2317.TW'], max_requests=4)
+    assert second['failed_feeds'] == 0 and second['action_requests'] == 2
+
+
+@pytest.mark.parametrize('grade', ['觀望', '買', '強力買'])
+def test_legacy_gap_recovery_is_silent_for_every_grade(monkeypatch, grade):
+    from tests.test_jobs import setup_signals
+    from app.services.multifactor import DEFAULT, config_hash
+    notify = setup_signals(monkeypatch); calls = []
+    monkeypatch.setattr(notify, 'push', lambda *a: calls.append(a))
+    key = 'signal:state:Ualice:2330.TW'
+    put(key, {'grade': '資料不足', 'config_hash': config_hash(DEFAULT)})
+    monkeypatch.setattr(notify, 'rated', lambda d, u: {**d, 'rating': {'grade': grade, 'score': 90, 'coverage': 100, 'checks': []}})
+    notify.run()
+    assert not calls and get(key)['grade'] == grade
+
+
+def test_gap_between_real_grades_sends_once(monkeypatch):
+    from tests.test_jobs import setup_signals
+    from app.services.multifactor import DEFAULT, config_hash
+    notify = setup_signals(monkeypatch); calls = []
+    monkeypatch.setattr(notify, 'push', lambda *a: calls.append(a))
+    key = 'signal:state:Ualice:2330.TW'
+    put(key, {'grade': '觀望', 'config_hash': config_hash(DEFAULT)})
+    for grade in ('資料不足', '買', '買'):
+        monkeypatch.setattr(notify, 'rated', lambda d, u, g=grade: {**d, 'rating': {'grade': g, 'score': 70, 'coverage': 100, 'checks': []}})
+        notify.run()
+    assert len(calls) == 1 and '觀望 → 買' in calls[0][1]
+
+
+def test_queued_gap_message_is_retired(monkeypatch):
+    from tests.test_jobs import setup_signals
+    from app.services.multifactor import DEFAULT, config_hash
+    notify = setup_signals(monkeypatch); calls = []
+    monkeypatch.setattr(notify, 'push', lambda *a: calls.append(a))
+    key = 'signal:state:Ualice:2330.TW'
+    day = notify.local_now().date().isoformat()
+    import time
+    put(key, {'grade': '觀望', 'config_hash': config_hash(DEFAULT),
+              'pending': {'day': day, 'created_at': time.time(), 'retry_key': 'k', 'grade': '資料不足',
+                          'config_hash': config_hash(DEFAULT), 'text': 'x', 'last_attempt': 0}})
+    monkeypatch.setattr(notify, 'rated', lambda d, u: {**d, 'rating': {'grade': '觀望', 'score': 50, 'coverage': 100, 'checks': []}})
+    notify.run()
+    assert not calls and 'pending' not in get(key) and get(key)['grade'] == '觀望'
+
+
+def test_par_value_catalog_is_requested_from_fixed_history_start(monkeypatch):
+    from jobs import refresh_corporate_actions as worker
+    from app.providers.corporate_actions import CATALOG_SINCE
+    from tests.test_price_integrity import finmind_stub
+    monkeypatch.setenv('FINMIND_TOKEN', 'test')
+    loader = Mock(side_effect=finmind_stub)
+    monkeypatch.setattr(worker, 'fetch_json', loader)
+    worker.run(['2330.TW'], max_requests=2)
+    params = {c.args[1]['dataset']: c.args[1] for c in loader.call_args_list}
+    assert params['TaiwanStockParValueChange']['start_date'] == CATALOG_SINCE
+
+
+def test_corporate_requests_respect_their_daily_share(monkeypatch):
+    from jobs import refresh_corporate_actions as worker
+    from tests.test_price_integrity import finmind_stub
+    monkeypatch.setenv('FINMIND_TOKEN', 'test')
+    monkeypatch.setattr(worker, 'CORPORATE_DAILY_SHARE', 3)
+    monkeypatch.setattr(worker, 'fetch_json', Mock(side_effect=finmind_stub))
+    result = worker.run(['2330.TW', '2317.TW'], max_requests=30)
+    assert result['action_requests'] == 3 and result['stop_reason'] == 'corporate_share'

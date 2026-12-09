@@ -16,6 +16,10 @@ CATALOG_FEEDS = ('TaiwanStockSplitPrice', 'TaiwanStockParValueChange')
 # Per-company feeds; the two catalog feeds are fetched once per day for the
 # whole market and shared by every symbol (corporate:catalog:<feed>).
 SYMBOL_FEEDS = tuple(f for f in FEEDS if f not in CATALOG_FEEDS)
+CATALOG_CONTRACT = 'shared_catalog_v1'
+# Whole-market catalogs are requested from this date so a valid response is
+# never empty; an empty response is treated as a failed download.
+CATALOG_SINCE = '2015-01-01'
 
 
 def catalog_key(feed):
@@ -32,7 +36,8 @@ def feed_state(read, symbol, feed):
     if feed not in CATALOG_FEEDS:
         return read('corporate:feed:'+symbol+':'+feed, {}) or {}
     catalog = read(catalog_key(feed), {}) or {}
-    if catalog.get('status') != 'ok':
+    if (catalog.get('status') != 'ok' or catalog.get('catalog_contract') != CATALOG_CONTRACT
+            or not isinstance(catalog.get('events'), dict) or not isinstance(catalog.get('invalid'), list)):
         return {}
     code = symbol.split('.')[0]
     if code in catalog.get('invalid', []):
@@ -82,7 +87,7 @@ def compact_catalog(feed, records, start, end):
     A malformed row only invalidates its own company, which then stays
     unverified; the response as a whole must still be a list of rows."""
     if feed not in CATALOG_FEEDS:raise ValueError('not a catalog feed')
-    if not isinstance(records, list):raise ValueError('invalid event response')
+    if not isinstance(records, list) or not records:raise ValueError('whole-market event catalog is empty or invalid')
     before, after = FEEDS[feed]
     events, invalid = {}, set()
     for row in records:
