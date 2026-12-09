@@ -284,3 +284,26 @@ def test_catalog_invalid_market_symbol_releases_cursor(monkeypatch):
     result = worker.run(max_requests=10)
     assert result['catalog_invalid_symbols'] == ['1101.TW']
     assert get('corporate:market_cursor')['value'] == 1
+
+
+def test_recent_failures_go_behind_expired_coverage(monkeypatch):
+    import time as clock
+    from jobs import refresh_corporate_actions as worker
+    from app.providers.corporate_actions import SYMBOL_FEEDS
+    from tests.test_price_integrity import finmind_stub
+    monkeypatch.setenv('FINMIND_TOKEN', 'test')
+    worker_seen = []
+    def stub(url, params, **kw):
+        worker_seen.append(params.get('data_id'))
+        if params.get('data_id') == '2330':
+            raise TimeoutError()
+        return finmind_stub(url, params, **kw)
+    monkeypatch.setattr(worker, 'fetch_json', Mock(side_effect=stub))
+    for feed in SYMBOL_FEEDS:  # 2317 has expired (old) coverage
+        put('corporate:feed:2317.TW:' + feed, {'status': 'ok', 'events': [],
+            'coverage_windows': [{'start': '2026-01-01', 'end': '2026-02-01'}]})
+    worker.run(['2330.TW', '2317.TW'], max_requests=4)  # catalogs + 2330 fails
+    later = clock.time() + 2 * 3600
+    monkeypatch.setattr(worker.time, 'time', lambda: later)
+    worker.run(['2330.TW', '2317.TW'], max_requests=2)
+    assert worker_seen[-2:] == ['2317', '2317']

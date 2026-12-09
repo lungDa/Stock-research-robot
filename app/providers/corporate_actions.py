@@ -16,7 +16,7 @@ CATALOG_FEEDS = ('TaiwanStockSplitPrice', 'TaiwanStockParValueChange')
 # Per-company feeds; the two catalog feeds are fetched once per day for the
 # whole market and shared by every symbol (corporate:catalog:<feed>).
 SYMBOL_FEEDS = tuple(f for f in FEEDS if f not in CATALOG_FEEDS)
-CATALOG_CONTRACT = 'shared_catalog_v1'
+CATALOG_CONTRACT = 'shared_catalog_v2'
 # Whole-market catalogs are requested from this date so a valid response is
 # never empty; an empty response is treated as a failed download.
 CATALOG_SINCE = '2015-01-01'

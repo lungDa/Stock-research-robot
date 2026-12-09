@@ -81,10 +81,14 @@ def run(symbols=None, max_requests=None, seconds=None):
         if not ordered:return {'state':'idle','action_requests':0}
         tier={s:(1 if s==market_symbol and s not in priority_set(priority,normalize) else 0) for s in ordered}
         states={(s,f):get('corporate:feed:'+s+':'+f,{}) or {} for s in ordered for f in SYMBOL_FEEDS}
-        # Within each tier the oldest coverage goes first, so one symbol that
-        # keeps failing cannot starve the rest; failures wait an hour.
+        # Within each tier, feeds that failed in the last day go last, then the
+        # oldest coverage and the least recent attempt go first, so a symbol
+        # that keeps failing cannot starve the rest; failures wait an hour.
+        def recently_failed(state):
+            return bool(state.get('last_failure')) and now-state.get('attempted_at',0)<86400
         symbol_tasks=sorted(((s,f) for s in ordered for f in SYMBOL_FEEDS),
-                            key=lambda t:(tier[t[0]],_coverage_end(states[t]),states[t].get('attempted_at',0),ordered.index(t[0])))
+                            key=lambda t:(tier[t[0]],recently_failed(states[t]),_coverage_end(states[t]),
+                                          states[t].get('attempted_at',0),ordered.index(t[0])))
         # Shared catalogs first: one request each serves every symbol.
         tasks=[(None,f) for f in CATALOG_FEEDS]+symbol_tasks
         checked=0;failed_symbols=set()
