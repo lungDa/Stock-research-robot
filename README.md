@@ -1,6 +1,6 @@
 # 股海燈塔（Stock Research Robot）
 
-台股／美股研究助理。FastAPI 後端跑在 Render，Streamlit 網站給人看，GitHub Actions 負責排程續補與盤後掃描，三者共用同一個 PostgreSQL；使用者透過 LINE 官方帳號查詢與收推播。
+台股／美股研究助理。FastAPI 後端跑在 Render，GitHub Actions 負責排程續補與盤後掃描，兩者直接共用同一個 PostgreSQL；Streamlit 網站經由 Render API 讀寫。使用者透過 LINE 官方帳號查詢與收推播。
 
 ## 系統架構
 
@@ -42,7 +42,7 @@ flowchart TB
 
 ## LINE 回覆流程
 
-LINE 平台只等 Webhook 2 秒。後端先把事件存進資料庫就回 200，再在背景處理指令並回覆，避免暖機或慢查詢造成 `request_timeout`。
+LINE 平台只等 Webhook 2 秒。後端只把事件存進資料庫就回 200，再在背景處理指令並回覆，慢查詢不再造成 `request_timeout`。冷啟動仍可能超過 2 秒；入庫失敗回 503，讓 LINE 重送。
 
 ```mermaid
 sequenceDiagram
@@ -54,13 +54,13 @@ sequenceDiagram
 
     L->>A: Webhook 事件
     A->>A: 驗證簽名
-    A->>D: 寫入 line:queue:<事件 ID>（單一交易）
-    A-->>L: HTTP 200（2 秒內）
+    A->>D: 寫入 line:queue:事件ID（單一交易）
+    A-->>L: 入庫成功後回 HTTP 200
     A->>W: 交給背景處理
     W->>D: 執行指令、讀寫資料
     W->>L: reply token 回覆
     W->>D: 刪除佇列（比對版本）
-    Note over A,D: 重送的事件不重複執行<br/>重啟後補回覆 50 秒內的事件，逾時就丟棄
+    Note over A,D: 重送的事件不重複執行<br/>重啟時與其後 60 秒補回覆，收件超過 50 秒就丟棄
 ```
 
 Render 免費實例閒置 15 分鐘會休眠，GitHub 排程又常被延遲。建議另用 cron-job.org 在台北 07～24 時每 10 分鐘喚醒一次，做法見 [LINE 回覆可用性](docs/LINE_AVAILABILITY.md)。這一步需要你自己建立帳號，目前尚未設定。
@@ -83,15 +83,15 @@ flowchart LR
 
     SNAP[("已驗證快照<br/>mops_bulk:snap:*")]
     DOC[("年度財務資料<br/>financial:official:&lt;代號&gt; 等")]
-    COV["六因子覆蓋率診斷<br/>每日歷史紀錄"]
+    COV["六因子覆蓋率診斷<br/>每日最多記一筆"]
 
     B1 & B2 & B3 --> SNAP
-    SNAP -- "只補空欄，持有 annual:worker 租約" --> DOC
+    SNAP -- "不覆蓋其他來源，持有 annual:worker 租約" --> DOC
     P1 & P2 & P3 --> DOC
     DOC --> COV
 ```
 
-MOPS 彙總報表只填空欄，不覆蓋其他來源；版面不符、家數過少或股利頁比上次縮水 20% 以上就拒收並保留舊快照。逐檔續補由 `jobs/backfill_loop.py` 在單次觸發內重複跑有界批次，遇到忙碌、冷卻、額度用完或零進展就停。
+MOPS 彙總報表會補空欄、修訂或撤回自己寫過的值，不動其他來源的數值；正式寫入前須有 48 小時內驗證過的上市櫃普通股母體。版面不符、家數少於 200 或股利頁家數不到上次的 80% 就拒收，保留舊快照。逐檔續補由 `jobs/backfill_loop.py` 在單次觸發內重複跑有界批次，遇到忙碌、冷卻、額度用完或零進展就停。
 
 ## 排程（台北時間）
 
@@ -99,26 +99,27 @@ MOPS 彙總報表只填空欄，不覆蓋其他來源；版面不符、家數過
 | --- | --- | --- |
 | Daily scan and digest | 週一至五 18:17 | 盤後掃描、續補步驟、LINE 每日摘要 |
 | Replenish data | 每天 06:11、12:11、18:11、23:11 | 獨立續補與清理過期資料 |
-| MOPS all-market annual backfill | 每天 06:50、14:50、22:50 | 彙總報表續補，每輪最多 16 份 |
-| V2.6 財務背景續補 | 每小時 :03、:33 | 財務、現金股利、年度資料，每次最多 10 分鐘 |
-| V2.6.4 已發股利續補 | 每小時 :15、:45 | 全市場已發股利，每次最多 7 分鐘；游標跨次延續 |
-| Personal market top 10 | 週一至五 11:30、19:30 | Top 10 推播；12:07～23:37 每 30 分鐘補跑，已送出就略過 |
+| MOPS all-market annual backfill | 每天 06:50、14:50、22:50 | 彙總報表續補，每輪預設最多請求 16 份 |
+| V2.6 財務背景續補 | 每小時 :03、:33 | 財務、現金股利、年度資料；迴圈預算 10 分鐘。全市場覆蓋率經驗證達 95% 後，台北 00:00～07:59 略過 |
+| V2.6.4 已發股利續補 | 每小時 :15、:45 | 全市場已發股利；迴圈預算 7 分鐘。游標跨次延續，名單變動從下一檔接續 |
+| Personal market top 10 | 週一至五 11:30、19:30 | Top 10 推播；12:07～23:37 每 30 分鐘及上述排程跑完後補檢查，已送出就略過 |
 | Render 健康檢查 | 目標每 10 分鐘 | 只打 `/health`，盡力而為 |
 | Streamlit 檢查 | 每 4 小時 | 網站與後端可用性 |
+| 防禦策略 | 歷史每 2 小時 :43；風險每小時 :25 | 風險檢查需開 `DEFENSIVE_RISK_ENABLED` |
 
-GitHub 高頻排程實際觸發率很低（2026-12-02～12-08 健康檢查只跑 16/1,008 次），所以每次觸發都盡量多跑幾批補償。Daily、Replenish 與兩個背景續補共用 `lighthouse-scan` 群組並設 `queue: max`，續補不會擠掉等待中的每日掃描；MOPS 彙總用獨立群組。
+GitHub 高頻排程常被延遲或丟棄，所以每次觸發都盡量多跑幾批補償。Daily、Replenish、兩個背景續補與手動的年度、股利工作共用 `lighthouse-scan` 群組並設 `queue: max`，依序執行不互相擠掉；MOPS 彙總用獨立群組。
 
 ## 續補健康燈號
 
-`jobs/refresh_data.py` 把每一步分成三種狀態，只有程式或格式出問題才讓工作流程變紅。
+`jobs/refresh_data.py` 把每一步分成三種狀態，來源暫時不可用只發警告。
 
 | 狀態 | 判定 | 結果 |
 | --- | --- | --- |
-| ok | 成功，或所有任務都在冷卻中 | 綠燈 |
-| degraded | 每個失敗都有暫時性原因：逾時、連線、403／429／5xx、冷卻、額度上限；單一步驟逾時一次 | 黃燈警告，不中斷 |
-| broken | 程式崩潰、格式（contract／json）失敗、無原因的失敗、同一步連續兩次逾時 | 紅燈，exit 1 |
+| ok | 成功，或全部任務都因 `feed_cooldown` 略過且沒有失敗 | 綠燈 |
+| degraded | 每個失敗都有暫時性原因：逾時、連線、忙碌、403／408／429／5xx、冷卻、額度上限、FinMind 402 或合法空資料；單一步驟逾時一次 | Actions 警告，流程成功 |
+| broken | 程式崩潰、格式（contract／json）失敗、未知或缺少錯誤原因、同一步跨兩輪連續逾時 | 紅燈，exit 1 |
 
-Daily 的續補步驟設 `continue-on-error`，續補失敗不會擋住掃描與 LINE 摘要；掃描本身失敗才不發摘要。
+Daily 的 11 個續補步驟允許失敗；摘要 job 只依賴掃描 job 成功。
 
 ## 必要設定
 
@@ -131,9 +132,11 @@ Render 與 GitHub Actions 必須指向同一個 PostgreSQL `DATABASE_URL`。
 | `SEC_USER_AGENT` | Render + GitHub Secrets | SEC 美股財報，須含維護者 Email |
 | `LINE_CHANNEL_SECRET` | Render | Webhook 驗簽 |
 | `LINE_CHANNEL_ACCESS_TOKEN` | Render + GitHub Secrets | LINE 回覆與推播 |
-| `USER_TOKENS_JSON` | Render + GitHub Secrets | `{至少 24 字元的隨機金鑰: LINE userId}`，對應使用者與推播對象 |
+| `USER_TOKENS_JSON` | Render + GitHub Secrets | 舊版身分對照 `{至少 24 字元隨機金鑰: LINE userId}`，推播對象之一 |
+| LINE Login 設定 | Render | 見 [登入設定](docs/LINE_LOGIN_SETUP.md) |
 | `API_BASE_URL` | Streamlit Secrets | 指向 Render API，勿用 localhost |
 | `ADMIN_LINE_USER_IDS` | Render，選用 | 可看系統狀態的 LINE userId，逗號分隔；未設定則無人有管理權限 |
+| `PUBLIC_APP_URL` | GitHub Variables | Streamlit 首頁網址，供網站檢查與推播連結 |
 | `RENDER_HEALTH_URL` | GitHub Variables，選用 | 健康檢查網址，預設 `https://stock-research-robot.onrender.com/health` |
 
 MOPS、TWSE、TPEx 官方來源不需要 token。
@@ -142,17 +145,18 @@ MOPS、TWSE、TPEx 官方來源不需要 token。
 
 | 欄位 | 來源與限制 |
 | --- | --- |
-| 年度 EPS（上市、上櫃） | MOPS 彙總損益表為主；MOPS 財務比較 E 點通、TWSE PDF、TPEx 開放資料補充 |
-| 年度 ROE | MOPS 彙總財務分析；FinMind 全年淨利／平均權益為補充 |
+| 年度 EPS（上市、上櫃） | MOPS 財務比較 E 點通、TWSE PDF、TPEx 開放資料；MOPS 彙總損益表 Q4 全年累計補缺。TPEx 已能辨識空產業的佔位列 |
+| 年度 ROE | 官方全年財務分析、MOPS 彙總財務分析、FinMind 全年淨利／平均權益 |
 | 年度營收 | MOPS 彙總損益表 Q4 全年累計 |
-| 已決議現金股利 | MOPS 股利分派，只收股東會確認或決議的全年資料；同年有實付總額時以實付為準 |
-| TTM EPS／ROE | 明確 12 個月報告值，或四個連續單季計算；缺值不算 |
+| 已決議現金股利 | MOPS 股利分派，只收最終決議（股東會，或符合條件的董事會），期間須覆蓋完整會計年度；配息連續性計算時，同年有實付總額以實付為準 |
+| TTM EPS | 明確 12 個月報告值，或以同基準加權股數核算；沒有可信資料留白 |
+| TTM ROE | 四個連續單季合併淨利／期初期末權益平均；缺值不算 |
 | 台股近 365 天已發殖利率 | 有完整發放日、幣別與股價時才算；有拆股／配股風險時留白 |
-| FCF、年底殖利率 | 彙總報表沒有資本支出與年底價，尚未支援 |
+| FCF、年度殖利率 | MOPS 彙總續補未提供（缺資本支出、年底股價），仍靠逐檔來源 |
 | 美股已發配息日期 | 目前只有 AAPL |
 | ETF 總費用率 | 尚未接入可核對來源，不以管理費代替 |
 
-2026-12 GitHub Actions 實網 dry run（2024 年，1,992 檔）：EPS 1,986、ROE 1,970、營收 1,947、已決議股利 1,951。補齊 EPS、ROE、營收、股利後，六因子覆蓋率理論上限約 67.7%；實際提升以合併後的覆蓋率診斷為準。
+[PR #75](https://github.com/lungDa/Stock-research-robot/pull/75) 的 GitHub Actions 實網 dry run 共涵蓋 1,992 檔；其中 2024 年 EPS 1,986 檔、ROE 1,970、營收 1,947、已決議股利 1,951。依覆蓋率診斷的分母推算，只補這四項時六因子覆蓋率上限約 67.7%（FCF 與殖利率仍缺）；實際提升以合併後的診斷為準。
 
 ## 文件
 
