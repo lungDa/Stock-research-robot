@@ -13,7 +13,7 @@ from app.services.freshness import local_now
 from app.services.assistant import display_symbol
 from app.services.proactive import nudge
 log=logging.getLogger(__name__)
-RANK={'資料不足':-1,'觀望':0,'買':1,'強力買':2}
+RANK={"觀望":0,"買":1,"強力買":2}
 
 def slot(user,day,cap):
     for i in range(cap):
@@ -31,7 +31,7 @@ def message(d,previous):
 def run():
     init_db();deadline=time.monotonic()+95; now=time.time();day=local_now().date().isoformat()
     remaining=None
-    sent=failed=unchanged=0
+    sent=failed=unchanged=gaps=0
     users=subscribed()
     for user in users:
         if not can_use_personal(user):continue
@@ -62,13 +62,19 @@ def run():
                     if not 0<=(local_now().date()-datetime.fromisoformat(d['date']).date()).days<=7:continue
                 except (KeyError,ValueError):continue
                 d=rated(d,user);grade=d['rating']['grade'];previous=state.get('grade')
+                # A data gap is not a market signal: keep the last real grade and
+                # push nothing. A legacy 資料不足 baseline counts as no baseline.
+                if grade=='資料不足':
+                    gaps+=1;continue
+                legacy_gap=previous=='資料不足'
+                if legacy_gap:previous=None
                 # 儲存規則改變後建立新基準，不以規則修改冒充行情訊號。
                 if state and state.get('config_hash')!=revision:
                     put(key,{'grade':grade,'config_hash':revision});continue
                 changed=previous!=grade and (previous is not None or grade in ('買','強力買'))
                 if not changed:
                     unchanged+=1
-                    if not state:put(key,{'grade':grade,'config_hash':revision})
+                    if not state or legacy_gap:put(key,{'grade':grade,'config_hash':revision})
                     continue
                 if c['notify_direction']=='up' and RANK[grade]<=RANK.get(previous,-1):
                     put(key,{'grade':grade,'config_hash':revision});continue
@@ -102,7 +108,7 @@ def run():
         if next_symbol in symbols:put(cursor_key,{'next_symbol':None,'at':time.time()})
         if not symbols:
             remaining=nudge(user,day,now,remaining,c['daily_cap'],slot,push,deadline,local_now())
-    print({'status':'finished','subscribers':len(users),'sent':sent,'failed':failed,'unchanged':unchanged})
+    print({'status':'finished','subscribers':len(users),'sent':sent,'failed':failed,'unchanged':unchanged,'data_gaps':gaps})
 
 if __name__=='__main__':
     logging.basicConfig(level=logging.INFO);run()

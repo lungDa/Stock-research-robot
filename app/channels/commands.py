@@ -67,7 +67,8 @@ def _quote_warning(d):
 def format_quote(d):
     rating = d.get('rating', {})
     heading = f"{d['name']}（{assistant.display_symbol(d['symbol'])}）"
-    grade = f"規則分級 {rating.get('grade', '資料不足')}｜完整度 {rating.get('coverage', 0)}%"
+    from app.services.grade_text import grade_text
+    grade = f"規則分級 {grade_text(d)}｜完整度 {rating.get('coverage', 0)}%"
     if d.get('price') is None:
         note = '僅年度財報，暫無行情' if d.get('data_status') == 'fundamentals_only' else '暫無行情'
         return f"{heading}\n{note}\n{grade}"

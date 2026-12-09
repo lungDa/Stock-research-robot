@@ -92,13 +92,14 @@ def collect(symbols,snapshots,target,user,deadline):
     base = {**dict.fromkeys(base_keys, {}), **get_many(base_keys)}
     catalogs={market:registry(base['official:catalog:'+market],market) for market in ('TW','TWO')}
     stats.update(snapshot_quotes=0,backup_quotes=0,registry_classified=0,missing_price_symbols=[])
-    from app.providers.corporate_actions import FEEDS,attach as adjust_technicals
-    batch_size = 80 // (7 + len(FEEDS))
+    from app.providers.corporate_actions import SYMBOL_FEEDS,CATALOG_FEEDS,catalog_key,attach as adjust_technicals
+    base.update({**{catalog_key(f):{} for f in CATALOG_FEEDS},**get_many([catalog_key(f) for f in CATALOG_FEEDS])})
+    batch_size = 80 // (7 + len(SYMBOL_FEEDS))
     for offset in range(0,len(symbols),batch_size):
         if time.monotonic()>deadline:raise TimeoutError('全市場排名超過時間預算；不發送不完整批次')
         batch=symbols[offset:offset+batch_size];keys=[]
         for s in batch:keys+=['quote:'+s,'twdaily:quote:'+s,'annual:shared:'+s,'annual:'+user+':'+s,'eps:official:'+s,'financial:official:'+s,'cashflow:official:'+s]
-        keys+=['corporate:feed:'+s+':'+feed for s in batch for feed in FEEDS]
+        keys+=['corporate:feed:'+s+':'+feed for s in batch for feed in SYMBOL_FEEDS]
         docs={**base,**get_many(keys)}
         for s in batch:
             code,market=s.rsplit('.',1);meta=base['fundamentals:index:'+market].get(code,{})

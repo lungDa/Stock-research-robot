@@ -38,8 +38,15 @@ def verified_actions():
     from app.db import put
     from app.providers.corporate_actions import FEEDS
     def install(symbol,start,end):
+        from app.db import get
+        from app.providers.corporate_actions import CATALOG_FEEDS, catalog_key
         for feed in FEEDS:
-            put('corporate:feed:'+symbol+':'+feed,{'status':'ok','events':[],
-                'coverage_windows':[{'start':start,'end':end}]})
+            window={'start':start,'end':end}
+            if feed in CATALOG_FEEDS:
+                old=get(catalog_key(feed),{}) or {}
+                put(catalog_key(feed),{'status':'ok','events':old.get('events',{}),'invalid':[],
+                    'coverage_windows':old.get('coverage_windows',[])+[window]})
+            else:
+                put('corporate:feed:'+symbol+':'+feed,{'status':'ok','events':[],'coverage_windows':[window]})
     return install
 

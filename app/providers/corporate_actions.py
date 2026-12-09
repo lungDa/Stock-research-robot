@@ -13,6 +13,33 @@ FEEDS = {
 }
 BASIS = 'latest_price_adjusted'
 CATALOG_FEEDS = ('TaiwanStockSplitPrice', 'TaiwanStockParValueChange')
+# Per-company feeds; the two catalog feeds are fetched once per day for the
+# whole market and shared by every symbol (corporate:catalog:<feed>).
+SYMBOL_FEEDS = tuple(f for f in FEEDS if f not in CATALOG_FEEDS)
+
+
+def catalog_key(feed):
+    return 'corporate:catalog:' + feed
+
+
+def state_keys(symbol):
+    """Database keys that one symbol's adjustment check reads."""
+    return ['corporate:feed:'+symbol+':'+f for f in SYMBOL_FEEDS] + [catalog_key(f) for f in CATALOG_FEEDS]
+
+
+def feed_state(read, symbol, feed):
+    """Return one symbol's view of a feed; catalog feeds come from the shared copy."""
+    if feed not in CATALOG_FEEDS:
+        return read('corporate:feed:'+symbol+':'+feed, {}) or {}
+    catalog = read(catalog_key(feed), {}) or {}
+    if catalog.get('status') != 'ok':
+        return {}
+    code = symbol.split('.')[0]
+    if code in catalog.get('invalid', []):
+        # This company's catalog rows failed validation; never treat as "no events".
+        return {'status': 'invalid'}
+    return {'status': 'ok', 'coverage_windows': catalog.get('coverage_windows', []),
+            'events': (catalog.get('events') or {}).get(code, [])}
 
 
 def request_parameters(feed, symbol, start, end):
@@ -47,6 +74,32 @@ def compact(feed, records, symbol, start, end):
         if day in events and events[day] != event:raise ValueError('conflicting event references')
         events[day] = event
     return list(events.values())
+
+
+def compact_catalog(feed, records, start, end):
+    """Whole-market catalog: events grouped by company code.
+
+    A malformed row only invalidates its own company, which then stays
+    unverified; the response as a whole must still be a list of rows."""
+    if feed not in CATALOG_FEEDS:raise ValueError('not a catalog feed')
+    if not isinstance(records, list):raise ValueError('invalid event response')
+    before, after = FEEDS[feed]
+    events, invalid = {}, set()
+    for row in records:
+        if not isinstance(row, dict) or not str(row.get('stock_id') or '').strip():
+            raise ValueError('invalid event row')
+        code = str(row['stock_id']).strip()
+        try:
+            day = date.fromisoformat(row['date']).isoformat()
+            if not start <= day <= end:continue
+            event = {'date':day,'before':positive(row[before]),'after':positive(row[after]),'feed':feed}
+        except (KeyError, TypeError, ValueError):
+            invalid.add(code);continue
+        company = events.setdefault(code, {})
+        if day in company and company[day] != event:
+            invalid.add(code);continue
+        company[day] = event
+    return ({code:list(days.values()) for code,days in events.items() if code not in invalid}, sorted(invalid))
 
 
 def adjust(rows, feeds, symbol):
@@ -102,7 +155,7 @@ def attach(data, read=None):
         if not rows or max(r['date'] for r in rows) != data.get('date'):raise ValueError('日線尚未涵蓋行情日')
         latest = max(rows,key=lambda r:r['date'])
         if positive(latest['close']) != positive(data.get('price')):raise ValueError('行情與日線收盤價不符')
-        feeds = {f:read('corporate:feed:'+data['symbol']+':'+f,{}) for f in FEEDS}
+        feeds = {f:feed_state(read, data['symbol'], f) for f in FEEDS}
         adjusted, events = adjust(rows, feeds, data['symbol'])
         values = [r['adjusted_close'] for r in adjusted]
         # Unexplained residual jumps still block technical signals.
