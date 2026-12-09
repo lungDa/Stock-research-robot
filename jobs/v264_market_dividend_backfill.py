@@ -3,6 +3,8 @@
 Only the independently verified TWSE/TPEx ordinary-stock snapshot is eligible.
 The existing MOPS worker owns source budgets, retries, and per-year checkpoints.
 """
+import bisect
+import hashlib
 import json
 import time
 from app.db import get, init_db, put
@@ -36,6 +38,31 @@ def verified_symbols(snapshot, audit, now=None):
     return sorted(symbols)
 
 
+def universe_id(symbols):
+    """Identity of the symbol set, independent of the audit timestamp."""
+    return hashlib.sha256('\n'.join(symbols).encode()).hexdigest()
+
+
+def resume_offset(saved, symbols, snapshot_at):
+    """Continue the cursor while the verified symbol set is unchanged.
+
+    The universe audit rewrites its timestamp on every run, so the timestamp
+    alone must not reset the cursor. If the set changed, resume at the first
+    symbol after the last one handed to the worker instead of restarting.
+    """
+    if not isinstance(saved, dict) or not symbols:
+        return 0
+    offset = saved.get('offset', 0)
+    if type(offset) is not int or offset < 0:
+        offset = 0
+    if saved.get('universe_id') == universe_id(symbols) or saved.get('snapshot_at') == snapshot_at:
+        return offset % len(symbols)
+    marker = saved.get('next_symbol')
+    if isinstance(marker, str) and marker:
+        return bisect.bisect_left(symbols, marker) % len(symbols)
+    return 0
+
+
 def run():
     init_db()
     now = time.time()
@@ -54,9 +81,7 @@ def run():
         if not owned:
             return {'state': 'busy', 'requests': 0, 'processed': 0}
         saved = get(CURSOR_KEY, {})
-        # A new universe snapshot must restart scanning at the beginning.
-        offset = int(saved.get('offset', 0)) if saved.get('snapshot_at') == snapshot['at'] else 0
-        offset %= len(symbols)
+        offset = resume_offset(saved, symbols, snapshot['at'])
         batch = symbols[offset:offset + BATCH_SIZE]
         if not batch:
             offset = 0
@@ -68,6 +93,8 @@ def run():
         next_offset = (offset + len(batch)) % len(symbols) if advanced else offset
         if advanced:
             put(CURSOR_KEY, {'offset': next_offset, 'snapshot_at': snapshot['at'],
+                             'universe_id': universe_id(symbols),
+                             'next_symbol': symbols[next_offset],
                              'updated_at': time.time()})
         result = {'state': state, 'at': time.time(), 'snapshot_at': snapshot['at'],
                   'universe_count': len(symbols), 'batch_count': len(batch),

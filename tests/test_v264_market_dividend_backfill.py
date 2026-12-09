@@ -34,3 +34,58 @@ def test_duplicate_symbol_rejected():
     a, b = snapshot()
     a['symbols'][2] = '2330.TW'
     assert verified_symbols(a, b, now=1001) == []
+
+
+def _install_universe(at, symbols):
+    from app.db import put
+    put('v26:universe:verified_symbols', {'at': at, 'verified': True, 'symbols': list(symbols)})
+    put('v26:universe:audit', {'at': at, 'verified': True, 'stock_count': len(symbols),
+                               'scope': 'TW_TWO_ORDINARY_STOCKS'})
+
+
+def test_cursor_advances_when_audit_rewrites_timestamp(monkeypatch):
+    """Regression: each run re-audits the universe with a new timestamp.
+
+    Production logs showed cursor_before=0 on every run, so only the first
+    batch was ever backfilled. The same symbol set must keep advancing.
+    """
+    import time
+    from jobs import v264_market_dividend_backfill as job
+    symbols = ['%04d.TW' % n for n in range(1000, 1050)]
+    seen = []
+    monkeypatch.setattr(job, 'refresh', lambda symbols, years, max_requests:
+                        seen.append(list(symbols)) or {'state': 'finished', 'cash_requests': 1})
+    now = time.time() - 60
+    befores = []
+    for i in range(3):
+        _install_universe(now + i, symbols)
+        befores.append(job.run()['cursor_before'])
+    assert befores == [0, 20, 40]
+    assert seen[1][0] == '1020.TW'
+
+
+def test_cursor_resumes_by_symbol_when_universe_changes(monkeypatch):
+    import time
+    from jobs import v264_market_dividend_backfill as job
+    monkeypatch.setattr(job, 'refresh', lambda symbols, years, max_requests:
+                        {'state': 'finished', 'cash_requests': 1})
+    now = time.time() - 60
+    first = ['%04d.TW' % n for n in range(1000, 1050)]
+    _install_universe(now, first)
+    job.run()
+    # A newly listed company sorts before the cursor; resume at 1020.TW, not 0.
+    changed = sorted(first + ['1001.TWO'])
+    _install_universe(now + 1, changed)
+    result = job.run()
+    assert changed[result['cursor_before']] == '1020.TW'
+
+
+def test_cursor_does_not_advance_on_cooldown(monkeypatch):
+    import time
+    from jobs import v264_market_dividend_backfill as job
+    monkeypatch.setattr(job, 'refresh', lambda symbols, years, max_requests: {'state': 'cooldown'})
+    symbols = ['%04d.TW' % n for n in range(1000, 1050)]
+    now = time.time() - 60
+    for i in range(2):
+        _install_universe(now + i, symbols)
+        assert job.run()['cursor_before'] == 0
