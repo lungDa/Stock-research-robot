@@ -53,10 +53,12 @@ jobs:
         if: steps.window.outputs.run != 'false'
         timeout-minutes: 2
         run: python -m jobs.v26_universe_audit
-      - name: Update partial market completeness diagnostic
+      - name: Update whole-market completeness diagnostic (fixed denominator)
         if: steps.window.outputs.run != 'false'
-        timeout-minutes: 2
+        timeout-minutes: 3
         continue-on-error: true
+        env:
+          COVERAGE_BATCH_LIMIT: all
         run: python -m jobs.v26_market_coverage
       # GitHub runs only a few of the half-hourly triggers, so each run repeats
       # the same bounded batches until a source stops progressing or 10 minutes

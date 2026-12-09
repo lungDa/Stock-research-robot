@@ -4,6 +4,7 @@ Coverage here is a *diagnostic* for three annual source fields, NOT the
 six-factor verified completeness required to activate the 95% night gate.
 """
 import math
+import os
 import re
 import time
 from app.db import get, get_many, put, put_many, init_db
@@ -44,6 +45,33 @@ def inspect(symbol, docs, years):
             'missing': missing}
 
 
+def batch_size(value, total):
+    if str(value).strip().lower() == 'all':
+        return max(1, total)
+    try:
+        return max(20, min(int(value), max(1, total)))
+    except (TypeError, ValueError):
+        return 80
+
+
+def daily_history(previous, rolling_summary, today, keep=60):
+    """Keep one fixed-denominator point per Taipei day for trend tracking.
+
+    Only a pass that audited every symbol of a verified universe is recorded,
+    so the series never mixes rotating samples with whole-market figures.
+    """
+    rows = [r for r in (previous or {}).get('days', []) if isinstance(r, dict) and r.get('date') != today]
+    if rolling_summary.get('market_complete') and rolling_summary.get('universe_verified'):
+        rows.append({'date': today,
+                     'coverage_ratio_market': rolling_summary.get('coverage_ratio_market'),
+                     'markets': {m: {k: v.get(k) for k in ('universe_symbols', 'known_items',
+                                                            'expected_items_audited', 'coverage_ratio_audited')}
+                                 for m, v in rolling_summary.get('markets', {}).items()}})
+    rows.sort(key=lambda r: r['date'])
+    return {'scope': 'SIX_FACTOR_PROVISIONAL_DAILY', 'verified': False, 'days': rows[-keep:],
+            'note': '每日全母體一次的固定分母診斷；資料仍為初步核對，不能用於95%切換。'}
+
+
 def run():
     init_db()
     now = time.time()
@@ -73,7 +101,9 @@ def run():
         previous_waiting = {}
     # Bound each invocation and rotate through the market across schedules.
     # Partial snapshots must never be presented as whole-market coverage.
-    batch_limit = 80
+    # COVERAGE_BATCH_LIMIT=all audits the whole verified universe in one pass,
+    # giving a fixed-denominator TW/TWO ratio instead of a rotating sample.
+    batch_limit = batch_size(os.getenv('COVERAGE_BATCH_LIMIT', '80'), len(symbols))
     cursor = int(get('v26:coverage:cursor', {'value': 0}).get('value', 0)) % len(symbols)
     selected = (symbols[cursor:] + symbols[:cursor])[:batch_limit]
     for offset in range(0, len(selected), 20):
@@ -172,7 +202,9 @@ def run():
               'v27:priority:six_factor_provisional':six_priority_snapshot,
               'v26:priority:partial':three_priority,
               'v27:coverage:rolling_observations':rolling,
-              'v27:coverage:rolling':rolling['summary']})
+              'v27:coverage:rolling':rolling['summary'],
+              'v27:coverage:daily_history':daily_history(get('v27:coverage:daily_history',{}),
+                                                          rolling['summary'],str(local_now().date()))})
     return {**summary,'rolling':rolling['summary']}
 
 
