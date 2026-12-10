@@ -123,7 +123,8 @@ def corporate(monkeypatch, slots):
     return worker, loader, calls
 
 
-SHARE = ('finmind_corporate', __import__('jobs.refresh_corporate_actions', fromlist=['x']).CORPORATE_DAILY_SHARE)
+# Fixed here on purpose: a change to the corporate share must change this test.
+SHARE = ('finmind_corporate', 40)
 QUOTA = ('finmind', 100)
 
 
