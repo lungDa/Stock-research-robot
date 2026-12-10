@@ -330,3 +330,18 @@ def test_catalog_with_unrecognised_company_id_is_rejected():
     with pytest.raises(ValueError):
         compact_catalog('TaiwanStockSplitPrice',
             [{'stock_id': '2330.TW', 'date': '2026-09-01', 'before_price': 10, 'after_price': 5}], '2026-06-01', '2026-12-09')
+
+
+def test_cooldown_set_by_another_worker_mid_run_stops_requests(monkeypatch):
+    import time as clock
+    from jobs import refresh_corporate_actions as worker
+    from tests.test_price_integrity import finmind_stub
+    monkeypatch.setenv('FINMIND_TOKEN', 'test')
+    calls = []
+    def stub(url, params, **kw):
+        calls.append(params)
+        put('annual:source:finmind', {'next_attempt': clock.time() + 3600})  # another worker pauses FinMind
+        return finmind_stub(url, params, **kw)
+    monkeypatch.setattr(worker, 'fetch_json', Mock(side_effect=stub))
+    result = worker.run(['2330.TW'], max_requests=10)
+    assert len(calls) == 1 and result['stop_reason'] == 'source_cooldown'

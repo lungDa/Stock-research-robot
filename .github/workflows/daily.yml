@@ -14,7 +14,7 @@ concurrency:
 jobs:
   scan:
     runs-on: ubuntu-latest
-    # Backfill steps are best-effort (continue-on-error) with 13 minutes of
+    # Backfill steps are best-effort (continue-on-error) with 16 minutes of
     # combined ceilings; keep room for install (4) and the scan step (3).
     timeout-minutes: 26
     env:

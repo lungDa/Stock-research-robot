@@ -80,7 +80,6 @@ def run(symbols=None, max_requests=None, seconds=None):
             if re.fullmatch(r'\d{4,6}[A-Z]?\.(TW|TWO)',s) and s not in ordered:ordered.append(s)
         if not ordered:return {'state':'idle','action_requests':0}
         tier={s:(1 if s==market_symbol and s not in priority_set(priority,normalize) else 0) for s in ordered}
-        prepared=time.monotonic()
         # One batched read instead of one round trip per feed.
         keys=[catalog_key(f) for f in CATALOG_FEEDS]+['annual:source:finmind']+[
             'corporate:feed:'+s+':'+f for s in ordered for f in SYMBOL_FEEDS]
@@ -98,7 +97,7 @@ def run(symbols=None, max_requests=None, seconds=None):
                                           states[t].get('attempted_at',0),ordered.index(t[0])))
         # Shared catalogs first: one request each serves every symbol.
         tasks=[(None,f) for f in CATALOG_FEEDS]+symbol_tasks
-        checked=0;failed_symbols=set()
+        checked=0;failed_symbols=set();loop_started=time.monotonic()
         for symbol,feed in tasks:
             checked+=1
             key=catalog_key(feed) if symbol is None else 'corporate:feed:'+symbol+':'+feed
@@ -111,6 +110,9 @@ def run(symbols=None, max_requests=None, seconds=None):
             if now < old.get('next_attempt',0):continue
             if count>=limit:stop_reason='request_limit';checked-=1;stale-=1;break
             if time.monotonic()-started>seconds:stop_reason='time_budget';checked-=1;stale-=1;break
+            # Another worker may pause FinMind while this one runs: re-read the
+            # shared cooldown before each request.
+            if count:cooldown_until=(get('annual:source:finmind',{}) or {}).get('next_attempt',0)
             if now < cooldown_until:stop_reason='source_cooldown';checked-=1;stale-=1;break
             # Corporate events may use at most CORPORATE_DAILY_SHARE of the shared
             # 100-request FinMind day, so other backfills keep a floor.
@@ -147,6 +149,7 @@ def run(symbols=None, max_requests=None, seconds=None):
                 if code in COOLDOWN_CODES:
                     put('annual:source:finmind',{'next_attempt':now+86400})
                     stop_reason='source_cooldown';break
+        loop_ended=time.monotonic()
         # Stale feeds not refreshed in this run, plus feeds not reached at all.
         pending=stale-refreshed+(len(tasks)-checked)
         priority_pending=sum(1 for (symbol,feed),state in states.items()
@@ -163,7 +166,7 @@ def run(symbols=None, max_requests=None, seconds=None):
                 'priority_pending_feeds':priority_pending,'certified_end':end,'action_requests':count,'failed_feeds':failed,
                 'failure_details':failure_details,'skipped_fresh':skipped_fresh,'pending_feeds':pending,
                 'symbols':len(ordered),'stop_reason':stop_reason,
-                'phase_seconds':{'prepare':round(prepared-started,2),'requests':round(time.monotonic()-prepared,2)},'catalog_invalid_symbols':catalog_invalid[:20]}
+                'phase_seconds':{'prepare':round(loop_started-started,2),'requests':round(loop_ended-loop_started,2)},'catalog_invalid_symbols':catalog_invalid[:20]}
         # Advance past the rotating market symbol once covered, or after a
         # failed attempt (it is retried on a later rotation).
         market_failed=market_symbol in failed_symbols or market_symbol in catalog_invalid
