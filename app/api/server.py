@@ -9,6 +9,19 @@ from app.channels import line,commands
 from app.config import settings
 from contextlib import asynccontextmanager
 log=logging.getLogger(__name__)
+WEBHOOK_MAX_BYTES=1048576
+
+
+class _RedactAuthQuery(logging.Filter):
+    """Drop query strings of /auth/ requests from access logs (OAuth code, state, ticket)."""
+    def filter(self,record):
+        args=record.args
+        if isinstance(args,tuple) and len(args)>=3 and isinstance(args[2],str) and args[2].startswith('/auth/') and '?' in args[2]:
+            record.args=args[:2]+(args[2].split('?',1)[0]+'?[redacted]',)+args[3:]
+        return True
+
+
+logging.getLogger('uvicorn.access').addFilter(_RedactAuthQuery())
 @asynccontextmanager
 async def lifespan(app):
     init_db()
@@ -49,6 +62,14 @@ async def maintenance_gate(request:Request,call_next):
     webhook_started = None
     webhook_log = logging.getLogger('uvicorn.error')
     if path == '/line/webhook' and request.method == 'POST':
+        # Refuse oversized unsigned payloads before buffering them. LINE
+        # webhook bodies are small; requests without a length keep the old path.
+        try:
+            declared = int(request.headers.get('content-length', '0') or 0)
+        except ValueError:
+            declared = WEBHOOK_MAX_BYTES + 1
+        if declared > WEBHOOK_MAX_BYTES:
+            return JSONResponse(status_code=413, content={'detail': '內容超過大小限制'})
         body = await request.body()
         if line.verify(body, request.headers.get('x-line-signature', '')):
             webhook_started = time.monotonic()
