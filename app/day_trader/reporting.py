@@ -88,8 +88,6 @@ def summary(report):
             missing.append(label)
     if missing:
         lines.append('、'.join(missing) + '：資料不足，暫不排名。')
-    lines.append("規則：綜合看基本面與日線，長期重基本面，波段／當沖需已核驗分鐘行情。")
-    lines.append("研究用途，非即時報價、不作下單建議。")
     text="\n".join(lines)
     if len(text)>4900:raise ValueError("LINE message too long")
     return text

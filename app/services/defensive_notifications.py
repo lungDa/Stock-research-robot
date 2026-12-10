@@ -38,7 +38,7 @@ def message(kind, level, stamp, items):
     lines = [f'股海燈塔｜{labels[kind]}', f'風險 Level {level}', f'觀測時間 {stamp}']
     if level >= 3:
         if items:
-            lines.append('近 1 年五基準綜合榜（已套用財務與技術篩選）')
+            lines.append('近 1 年五基準綜合榜')
             lines.extend(f"{index}. {item['symbol']}｜{item['score']:.1%}"
                          for index, item in enumerate(items, start=1))
         else:

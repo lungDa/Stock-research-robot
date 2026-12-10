@@ -23,10 +23,9 @@ def slot(user,day,cap):
 def message(d,previous):
     r=d['rating']; missing=[x['label'] for x in r['checks'] if x['passed'] is None]
     return (f"股海燈塔｜{d['name']}（{display_symbol(d['symbol'])}）\n"
-        f"{previous or '首次符合'} → {r['grade']}"+('（資料缺漏，非財務惡化判定）' if r['grade']=='資料不足' else '')+f"\n行情日 {d['date']}｜{d['currency']} {d['price']:.2f}\n"
+        f"{previous or '首次符合'} → {r['grade']}\n行情日 {d['date']}｜{d['currency']} {d['price']:.2f}\n"
         f"規則分數 {r['score'] if r['score'] is not None else '無'}｜完整度 {r['coverage']}%\n"
-        +('缺資料：'+'、'.join(missing[:3])+'\n' if missing else '')
-        +'詳細條件請看Streamlit。規則分級非報酬預測。')
+        +('缺資料：'+'、'.join(missing[:3]) if missing else '')).rstrip('\n')
 
 def run():
     init_db();deadline=time.monotonic()+95; now=time.time();day=local_now().date().isoformat()
