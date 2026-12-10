@@ -5,7 +5,11 @@ from app.config import settings
 def current_user(authorization:str=Header(default='')):
     token=authorization.removeprefix('Bearer ')
     if not authorization.startswith('Bearer '): raise HTTPException(401,'請先LINE登入並完成個人密碼驗證')
-    if not settings.login_channel_id:
+    # Legacy USER_TOKENS_JSON keys skip membership, password and device checks,
+    # so they never log in over HTTP unless explicitly allowed (local tests or
+    # a deployment without LINE Login). Scheduled jobs still read the mapping.
+    import os
+    if not settings.login_channel_id and os.getenv('ALLOW_LEGACY_TOKEN_LOGIN')=='1':
         for key,user in settings.users.items():
             if hmac.compare_digest(token,key): return user
     from app.api.line_login import digest

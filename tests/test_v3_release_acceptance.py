@@ -46,6 +46,7 @@ def _candidate(root, db, label, *, manager=False, research=False):
         "PYTHON_DOTENV_DISABLED": "1", "PYTHONDONTWRITEBYTECODE": "1",
         "PYTHONUNBUFFERED": "1", "DATABASE_URL": "sqlite:///" + str(db),
         "USER_TOKENS_JSON": json.dumps({ADMIN_TOKEN: ADMIN, USER_TOKEN: OTHER}),
+        "ALLOW_LEGACY_TOKEN_LOGIN": "1",
         "AGENT_MANAGER_ENABLED": "1" if manager else "0",
         "AGENT_MANAGER_RESEARCH": "1" if research else "0",
     }
