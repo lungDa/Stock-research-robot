@@ -629,3 +629,14 @@ def test_dividend_table_with_both_cash_layouts_is_refused():
     html = "<html><body><center>股利分派情形彙總表 股利所屬年度:108</center><table>" + head + row + "</table></body></html>"
     with pytest.raises(mb.ContractError, match='ambiguous'):
         mb.parse_dividends(html, 'sii', 2019)
+
+
+def test_combined_cash_column_with_any_split_column_is_refused():
+    head = OLD_DIV_HEAD.replace("<th colspan='2'>", "<th colspan='3'>").replace(
+        "<th>法定盈餘公積、資本公積發放之現金(元/股)</th>",
+        "<th>法定盈餘公積、資本公積發放之現金(元/股)</th><th>資本公積發放之現金(元/股)</th>")
+    row = old_div_row('2412 - 中華電', '股東會確認', '108/01/01~108/12/31', '4.226', '0.10', agm='109/05/29').replace(
+        "<td></td></tr>", "<td>0.25</td><td></td></tr>")
+    html = "<html><body><center>股利分派情形彙總表 股利所屬年度:108</center><table>" + head + row + "</table></body></html>"
+    with pytest.raises(mb.ContractError, match='ambiguous'):
+        mb.parse_dividends(html, 'sii', 2019)

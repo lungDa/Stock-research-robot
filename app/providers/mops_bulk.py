@@ -344,7 +344,7 @@ def parse_dividends(html, market, year):
         rows += 1
         split = all(c in row for c in layouts[0][1:])
         combined = layouts[1][1] in row
-        if split and combined:
+        if combined and any(c in row for c in layouts[0][1:]):
             raise ContractError('Dividend columns ambiguous')
         parts = layouts[0] if split else layouts[1] if combined else None
         if parts is None or any(c not in row for c in (name_col, progress_col, period_col, agm_col, *parts)):
