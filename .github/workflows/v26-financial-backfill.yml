@@ -59,6 +59,8 @@ jobs:
         continue-on-error: true
         env:
           COVERAGE_BATCH_LIMIT: all
+          # Stop auditing before the 3-minute step timeout and save progress.
+          COVERAGE_SECONDS: '140'
         run: python -m jobs.v26_market_coverage
       # GitHub runs only a few of the half-hourly triggers, so each run repeats
       # the same bounded batches until a source stops progressing or 10 minutes
