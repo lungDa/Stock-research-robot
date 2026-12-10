@@ -52,6 +52,78 @@ def priority_set(priority, normalize):
     return {normalize(s) for s in priority if s and s.strip()}
 
 
+def _ordered_symbols(symbols):
+    """Requested, watched and operator symbols plus one rotating market symbol.
+    Return (ordered, priority, market_symbol, market_cursor, universe, normalize)."""
+    market_symbol=market_cursor=universe=None
+    if symbols is None:
+        priority=list(requested())+[s for u in member_users() for s in watches(u)]+os.getenv('ANNUAL_SYMBOLS','').split(',')
+        from app.providers.universe import load
+        universe=sorted(s for s in load() if s.endswith(('.TW','.TWO')))
+        if universe:
+            market_cursor=get('corporate:market_cursor',{}).get('value',0)%len(universe)
+            market_symbol=universe[market_cursor]
+    else:
+        priority=list(symbols)
+    from app.providers.market import normalize
+    ordered=[]
+    for s in priority+([market_symbol] if market_symbol else []):
+        s=normalize(s) if s and s.strip() else ''
+        if re.fullmatch(r'\d{4,6}[A-Z]?\.(TW|TWO)',s) and s not in ordered:ordered.append(s)
+    return ordered,priority,market_symbol,market_cursor,universe,normalize
+
+
+def recently_failed(state, now):
+    return bool(state.get('last_failure')) and now-state.get('attempted_at',0)<86400
+
+
+def _symbol_tasks(ordered, states, tier, now):
+    """Within each tier, feeds that failed in the last day go last, then the
+    oldest coverage and the least recent attempt go first, so a symbol
+    that keeps failing cannot starve the rest; failures wait an hour."""
+    return sorted(((s,f) for s in ordered for f in SYMBOL_FEEDS),
+                  key=lambda t:(tier[t[0]],recently_failed(states[t],now),_coverage_end(states[t]),
+                                states[t].get('attempted_at',0),ordered.index(t[0])))
+
+
+def _blocked_reason(count, limit, started, seconds, now):
+    """Global gates checked before each request, in this order. Return a stop reason or None."""
+    if count>=limit:return 'request_limit'
+    if time.monotonic()-started>seconds:return 'time_budget'
+    # Another worker may pause FinMind while this one runs: re-read the
+    # shared cooldown before each request.
+    cooldown_until=(get('annual:source:finmind',{}) or {}).get('next_attempt',0)
+    if now < cooldown_until:return 'source_cooldown'
+    # Corporate events may use at most CORPORATE_DAILY_SHARE of the shared
+    # 100-request FinMind day, so other backfills keep a floor.
+    if not source_slot('finmind_corporate',CORPORATE_DAILY_SHARE):return 'corporate_share'
+    if not source_slot('finmind',100):return 'source_quota'
+    return None
+
+
+def _summary(*, ordered, states, tier, tasks, checked, stale, refreshed, start, end, stop_reason,
+             failed, count, failure_details, skipped_fresh, started, loop_started, loop_ended):
+    """Result of one run. Return (result, catalog_invalid symbols)."""
+    # Stale feeds not refreshed in this run, plus feeds not reached at all.
+    pending=stale-refreshed+(len(tasks)-checked)
+    priority_pending=sum(1 for (symbol,feed),state in states.items()
+                         if tier[symbol]==0 and not (state.get('feed_contract')==FEED_CONTRACT and
+                                                     covers(state.get('coverage_windows',[]),start,end)))
+    catalogs={f:get(catalog_key(f),{}) or {} for f in CATALOG_FEEDS}
+    catalogs_ok=all(c.get('status')=='ok' and c.get('catalog_contract')==CATALOG_CONTRACT and
+                    covers(c.get('coverage_windows',[]),start,end) for c in catalogs.values())
+    # Companies whose catalog rows failed validation stay unverified; more
+    # requests cannot fix that, so they are reported and skipped by rotation.
+    catalog_invalid=sorted({s for s in ordered for c in catalogs.values() if s.split('.')[0] in (c.get('invalid') or [])})
+    limited=(priority_pending>0 or not catalogs_ok) and stop_reason is not None
+    result={'state':'partial' if failed else 'limited' if limited else 'finished',
+            'priority_pending_feeds':priority_pending,'certified_end':end,'action_requests':count,'failed_feeds':failed,
+            'failure_details':failure_details,'skipped_fresh':skipped_fresh,'pending_feeds':pending,
+            'symbols':len(ordered),'stop_reason':stop_reason,
+            'phase_seconds':{'prepare':round(loop_started-started,2),'requests':round(loop_ended-loop_started,2)},'catalog_invalid_symbols':catalog_invalid[:20]}
+    return result,catalog_invalid
+
+
 def run(symbols=None, max_requests=None, seconds=None):
     init_db(); token=os.getenv('FINMIND_TOKEN','').strip()
     if not token:return {'state':'not_configured','action_requests':0}
@@ -63,21 +135,7 @@ def run(symbols=None, max_requests=None, seconds=None):
     skipped_fresh=refreshed=0;stop_reason=None;stale=0
     with leased('corporate:worker',180) as owned:
         if not owned:return {'state':'busy','action_requests':0}
-        market_symbol=None
-        if symbols is None:
-            priority=list(requested())+[s for u in member_users() for s in watches(u)]+os.getenv('ANNUAL_SYMBOLS','').split(',')
-            from app.providers.universe import load
-            universe=sorted(s for s in load() if s.endswith(('.TW','.TWO')))
-            if universe:
-                market_cursor=get('corporate:market_cursor',{}).get('value',0)%len(universe)
-                market_symbol=universe[market_cursor]
-        else:
-            priority=list(symbols)
-        from app.providers.market import normalize
-        ordered=[]
-        for s in priority+([market_symbol] if market_symbol else []):
-            s=normalize(s) if s and s.strip() else ''
-            if re.fullmatch(r'\d{4,6}[A-Z]?\.(TW|TWO)',s) and s not in ordered:ordered.append(s)
+        ordered,priority,market_symbol,market_cursor,universe,normalize=_ordered_symbols(symbols)
         if not ordered:return {'state':'idle','action_requests':0}
         tier={s:(1 if s==market_symbol and s not in priority_set(priority,normalize) else 0) for s in ordered}
         # One batched read instead of one round trip per feed.
@@ -86,14 +144,7 @@ def run(symbols=None, max_requests=None, seconds=None):
         docs={}
         for offset in range(0,len(keys),80):docs.update(get_many(keys[offset:offset+80]))
         states={(s,f):docs.get('corporate:feed:'+s+':'+f) or {} for s in ordered for f in SYMBOL_FEEDS}
-        # Within each tier, feeds that failed in the last day go last, then the
-        # oldest coverage and the least recent attempt go first, so a symbol
-        # that keeps failing cannot starve the rest; failures wait an hour.
-        def recently_failed(state):
-            return bool(state.get('last_failure')) and now-state.get('attempted_at',0)<86400
-        symbol_tasks=sorted(((s,f) for s in ordered for f in SYMBOL_FEEDS),
-                            key=lambda t:(tier[t[0]],recently_failed(states[t]),_coverage_end(states[t]),
-                                          states[t].get('attempted_at',0),ordered.index(t[0])))
+        symbol_tasks=_symbol_tasks(ordered,states,tier,now)
         # Shared catalogs first: one request each serves every symbol.
         tasks=[(None,f) for f in CATALOG_FEEDS]+symbol_tasks
         checked=0;failed_symbols=set();loop_started=time.monotonic()
@@ -107,16 +158,8 @@ def run(symbols=None, max_requests=None, seconds=None):
                 skipped_fresh+=1;continue
             stale+=1
             if now < old.get('next_attempt',0):continue
-            if count>=limit:stop_reason='request_limit';checked-=1;stale-=1;break
-            if time.monotonic()-started>seconds:stop_reason='time_budget';checked-=1;stale-=1;break
-            # Another worker may pause FinMind while this one runs: re-read the
-            # shared cooldown before each request.
-            cooldown_until=(get('annual:source:finmind',{}) or {}).get('next_attempt',0)
-            if now < cooldown_until:stop_reason='source_cooldown';checked-=1;stale-=1;break
-            # Corporate events may use at most CORPORATE_DAILY_SHARE of the shared
-            # 100-request FinMind day, so other backfills keep a floor.
-            if not source_slot('finmind_corporate',CORPORATE_DAILY_SHARE):stop_reason='corporate_share';checked-=1;stale-=1;break
-            if not source_slot('finmind',100):stop_reason='source_quota';checked-=1;stale-=1;break
+            blocked=_blocked_reason(count,limit,started,seconds,now)
+            if blocked:stop_reason=blocked;checked-=1;stale-=1;break
             count+=1
             put(key,{**old,'next_attempt':now+3600,'attempted_at':now})
             # Catalogs are requested from CATALOG_SINCE so a valid answer is never empty.
@@ -149,23 +192,10 @@ def run(symbols=None, max_requests=None, seconds=None):
                     put('annual:source:finmind',{'next_attempt':now+86400})
                     stop_reason='source_cooldown';break
         loop_ended=time.monotonic()
-        # Stale feeds not refreshed in this run, plus feeds not reached at all.
-        pending=stale-refreshed+(len(tasks)-checked)
-        priority_pending=sum(1 for (symbol,feed),state in states.items()
-                             if tier[symbol]==0 and not (state.get('feed_contract')==FEED_CONTRACT and
-                                                         covers(state.get('coverage_windows',[]),start,end)))
-        catalogs={f:get(catalog_key(f),{}) or {} for f in CATALOG_FEEDS}
-        catalogs_ok=all(c.get('status')=='ok' and c.get('catalog_contract')==CATALOG_CONTRACT and
-                        covers(c.get('coverage_windows',[]),start,end) for c in catalogs.values())
-        # Companies whose catalog rows failed validation stay unverified; more
-        # requests cannot fix that, so they are reported and skipped by rotation.
-        catalog_invalid=sorted({s for s in ordered for c in catalogs.values() if s.split('.')[0] in (c.get('invalid') or [])})
-        limited=(priority_pending>0 or not catalogs_ok) and stop_reason is not None
-        result={'state':'partial' if failed else 'limited' if limited else 'finished',
-                'priority_pending_feeds':priority_pending,'certified_end':end,'action_requests':count,'failed_feeds':failed,
-                'failure_details':failure_details,'skipped_fresh':skipped_fresh,'pending_feeds':pending,
-                'symbols':len(ordered),'stop_reason':stop_reason,
-                'phase_seconds':{'prepare':round(loop_started-started,2),'requests':round(loop_ended-loop_started,2)},'catalog_invalid_symbols':catalog_invalid[:20]}
+        result,catalog_invalid=_summary(ordered=ordered,states=states,tier=tier,tasks=tasks,checked=checked,
+            stale=stale,refreshed=refreshed,start=start,end=end,stop_reason=stop_reason,failed=failed,count=count,
+            failure_details=failure_details,skipped_fresh=skipped_fresh,started=started,
+            loop_started=loop_started,loop_ended=loop_ended)
         # Advance past the rotating market symbol once covered, or after a
         # failed attempt (it is retried on a later rotation).
         market_failed=market_symbol in failed_symbols or market_symbol in catalog_invalid

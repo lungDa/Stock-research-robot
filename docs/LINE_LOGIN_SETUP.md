@@ -37,7 +37,7 @@ https://developers.line.biz/en/docs/messaging-api/getting-user-ids/
 | PUBLIC_APP_URL | 複製目前Streamlit完整HTTPS首頁網址，不含查詢參數 |
 
 原有DATABASE_URL、Messaging API的LINE_CHANNEL_ACCESS_TOKEN及LINE_CHANNEL_SECRET維持。Streamlit原API_BASE_URL維持指向Render，無須新增個人密碼Secret。先前提出的共用密碼方案已取消，不使用SHARED_ACCESS_PASSWORD。
-USER_TOKENS_JSON可保留既有身分對照；設定LINE_LOGIN_CHANNEL_ID後，舊長金鑰不再作為網頁個人登入方法。排程仍會讀取既有身分以及已完成初始密碼修改的新LINE帳戶。
+USER_TOKENS_JSON可保留既有身分對照，但舊長金鑰不再作為API或網頁個人登入方法（只有本機測試同時設定ALLOW_LEGACY_TOKEN_LOGIN=1且未設定LINE_LOGIN_CHANNEL_ID時例外）。排程仍會讀取既有身分以及已完成初始密碼修改的新LINE帳戶。
 五個變數尚未設好時，公開頁面照常可用，個人LINE登入會明確顯示尚未設定。
 
 ## 三、部署與驗證

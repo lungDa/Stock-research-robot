@@ -595,3 +595,48 @@ def test_tw_financials_stops_when_its_lease_commit_is_refused(monkeypatch):
     assert get('jobs:tw_financials') == {'state': 'active'}          # no job status written
     assert get('mopsfin:feed:6488.TWO:eps') == cursors['mopsfin:feed:6488.TWO:eps']
     assert get('mopsfin:cursor:6488.TWO') in (None, {'value': 0})    # progress not advanced
+
+
+OLD_DIV_HEAD = DIV_HEAD.replace("<th colspan='3'>", "<th colspan='2'>").replace(
+    "<th>法定盈餘公積發放之現金(元/股)</th><th>資本公積發放之現金(元/股)</th>",
+    "<th>法定盈餘公積、資本公積發放之現金(元/股)</th>")
+
+
+def old_div_row(code, progress, period, a, b='0.0', agm=None):
+    return div_row(code, progress, period, a, b, agm=agm).replace(f"<td>{b}</td><td>0.0</td><td></td></tr>",
+                                                                   f"<td>{b}</td><td></td></tr>")
+
+
+def test_dividends_before_2020_combine_reserve_and_capital_cash_in_one_column():
+    # Fiscal years up to 2019 (ROC 108) show one combined reserve/capital-surplus column.
+    rows = (old_div_row('2412 - 中華電', '股東會確認', '108/01/01~108/12/31', '4.226', agm='109/05/29'),
+            old_div_row('2884 - 玉山金', '股東會確認', '108/01/01~108/12/31', '0.71', '0.1', agm='109/06/12'))
+    html = ("<html><body><center>股利分派情形彙總表 股利所屬年度:108</center><table>" + OLD_DIV_HEAD
+            + ''.join(rows) + "</table></body></html>")
+    parsed = mb.parse_dividends(html, 'sii', 2019)
+    years = mb.fiscal_year_dividends(parsed, 2019)
+    assert years['2412']['cash_per_share'] == 4.226
+    assert years['2884']['cash_per_share'] == 0.81
+    with pytest.raises(mb.ContractError):
+        mb.parse_dividends(html.replace('法定盈餘公積、資本公積發放之現金', '其他現金'), 'sii', 2019)
+
+
+def test_dividend_table_with_both_cash_layouts_is_refused():
+    head = DIV_HEAD.replace("<th colspan='3'>", "<th colspan='4'>").replace(
+        "<th>資本公積發放之現金(元/股)</th>", "<th>資本公積發放之現金(元/股)</th><th>法定盈餘公積、資本公積發放之現金(元/股)</th>")
+    row = div_row('2412 - 中華電', '股東會確認', '108/01/01~108/12/31', '4.226', agm='109/05/29').replace(
+        "<td></td></tr>", "<td>0.25</td><td></td></tr>")
+    html = "<html><body><center>股利分派情形彙總表 股利所屬年度:108</center><table>" + head + row + "</table></body></html>"
+    with pytest.raises(mb.ContractError, match='ambiguous'):
+        mb.parse_dividends(html, 'sii', 2019)
+
+
+def test_combined_cash_column_with_any_split_column_is_refused():
+    head = OLD_DIV_HEAD.replace("<th colspan='2'>", "<th colspan='3'>").replace(
+        "<th>法定盈餘公積、資本公積發放之現金(元/股)</th>",
+        "<th>法定盈餘公積、資本公積發放之現金(元/股)</th><th>資本公積發放之現金(元/股)</th>")
+    row = old_div_row('2412 - 中華電', '股東會確認', '108/01/01~108/12/31', '4.226', '0.10', agm='109/05/29').replace(
+        "<td></td></tr>", "<td>0.25</td><td></td></tr>")
+    html = "<html><body><center>股利分派情形彙總表 股利所屬年度:108</center><table>" + head + row + "</table></body></html>"
+    with pytest.raises(mb.ContractError, match='ambiguous'):
+        mb.parse_dividends(html, 'sii', 2019)

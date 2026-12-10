@@ -14,7 +14,7 @@ from app.services.grade_text import grade_text
 def report(user, day, symbols, rows=None):
     if rows is None:
         rows = {row['symbol']: row for row in assistant.personal_ratings(user)}
-    lines = [f'股海燈塔｜每日追蹤報告 {day}', '行情以快取收盤價為準，非即時報價。']
+    lines = [f'股海燈塔｜每日追蹤報告 {day}']
     for symbol in symbols:
         row = rows.get(symbol)
         if not row or row.get('price') is None:
@@ -33,7 +33,6 @@ def report(user, day, symbols, rows=None):
         lines.append(f"{row.get('name', symbol)}（{symbol}）｜{row.get('currency', '')} {price:.2f}｜{change}｜{grade_text(row)}｜{date}{age_note}")
     if not symbols:
         lines.append('目前沒有追蹤標的。')
-    lines.append('行情日期依各標的列示；規則評級非報酬預測。')
     return '\n'.join(lines)
 
 

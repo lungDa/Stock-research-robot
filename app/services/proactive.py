@@ -32,8 +32,8 @@ def nudge(user,day,now,remaining,cap,reserve,push,deadline,local):
             from app.channels.line import quota
             remaining=quota()
         if remaining<=5 or not reserve(user,day,cap):return remaining
-        content=('盤後助理｜'+day+'\n'+assistant.summary(user)+'\n可說「我的分級」「通知設定」。' if tracked else
-                 '股海燈塔提醒：你尚未設定追蹤。可直接說「幫我追蹤台積電」或「追蹤00878」；再到個人設定調整需求。\n此提醒最多7天一次，可用「只看重要訊號」關閉。')
+        content=('盤後助理｜'+day+'\n'+assistant.summary(user,notes=False) if tracked else
+                 '股海燈塔提醒：你尚未設定追蹤標的。')
         pending={'created_at':now,'retry_key':str(uuid.uuid4()),'text':content,'last_attempt':0,'kind':kind}
         put(key,{'pending':pending})
         if kind=='empty':put('assistant:empty:last:'+user,{'at':now,'status':'reserved'})

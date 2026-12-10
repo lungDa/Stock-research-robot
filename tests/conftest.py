@@ -2,10 +2,29 @@ import os,tempfile
 os.environ['DATABASE_URL']='sqlite:///'+tempfile.mktemp(suffix='.db')
 os.environ['USER_TOKENS_JSON']='{"aaaaaaaaaaaaaaaaaaaaaaaa":"Ualice","bbbbbbbbbbbbbbbbbbbbbbbb":"Ubob"}'
 os.environ['LINE_CHANNEL_SECRET']='test-secret'
+# Tests authenticate with the legacy USER_TOKENS_JSON keys above.
+os.environ['ALLOW_LEGACY_TOKEN_LOGIN']='1'
 # The post-start LINE queue watcher is a production-only background thread.
 os.environ['LINE_QUEUE_STARTUP_WATCH']='0'
 import pytest
 from app.db import Base,engine,init_db
+
+
+def pytest_configure(config):
+    # numpy 2.5 deprecates bare-integer timedelta units. These two come from
+    # pd.Timedelta calls inside exchange_calendars and streamlit, not from this
+    # repository; our own calls pass explicit units. Remove once upstream fixes them.
+    import re
+    message=re.escape("The 'generic' unit for NumPy timedelta is deprecated, and will raise an error in the future. "
+        "This includes implicit conversion of bare integers (e.g. `+ 1`). Please use a specific unit instead.")+r'\Z'
+    for module in (r'exchange_calendars(\.|\Z)',r'streamlit(\.|\Z)'):
+        config.addinivalue_line('filterwarnings','ignore:'+message+':DeprecationWarning:'+module)
+
+
+@pytest.fixture(scope='session',autouse=True)
+def dispose_shared_engine():
+    yield
+    engine.dispose()
 @pytest.fixture(autouse=True)
 def clean_db(monkeypatch):
     # Simulated refresh failures must not pollute the real CI job summary.

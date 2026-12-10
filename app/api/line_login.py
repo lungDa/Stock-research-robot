@@ -140,7 +140,8 @@ def logout(request:Request):
         record=get('auth:session:'+sid,{})
         if record.get('session_id')==sid:
             device_sessions.revoke(sid,record.get('user',''))
-        put('auth:session:'+sid,{'expires':0})
+        # Unknown tokens are already logged out: do not create a record for them.
+        if record:put('auth:session:'+sid,{'expires':0})
     return {'ok':True}
 
 def session_info(request):
