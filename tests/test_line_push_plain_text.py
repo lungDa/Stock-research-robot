@@ -50,4 +50,3 @@ def test_scheduled_brief_drops_notes_but_interactive_reply_keeps_them(monkeypatc
     monkeypatch.setattr(assistant, 'watches', lambda user: [])
     assert assistant.summary('U', notes=False) == '你還沒有追蹤標的。'
     assert '可直接說' in assistant.summary('U')
-
