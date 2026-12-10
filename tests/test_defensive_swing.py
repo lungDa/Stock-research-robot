@@ -41,13 +41,13 @@ def test_archive_backtest_uses_following_open_and_retains_missing_session_slots(
 def test_managed_backtest_reduces_once_and_exits_at_next_open():
     from app.services.defensive_model import backtest
 
-    opens = pd.bdate_range(start='2026-11-02', periods=9, tz=TAIPEI) + pd.Timedelta(hours=9)
+    opens = pd.bdate_range(start='2026-11-02', periods=9, tz=TAIPEI) + pd.Timedelta(9, unit='h')
     prices = pd.Series([99., 100., 105., 120., 130., 125., 110., 115., 116.], index=opens)
-    signals = {opens[0] + pd.Timedelta(hours=8): {
+    signals = {opens[0] + pd.Timedelta(8, unit='h'): {
         'action': 'buy', 'level': 3, 'benchmark': 'combined'}}
-    management = {opens[2] + pd.Timedelta(hours=8): 'reduce',
-                  opens[3] + pd.Timedelta(hours=8): 'reduce',
-                  opens[5] + pd.Timedelta(hours=8): 'exit'}
+    management = {opens[2] + pd.Timedelta(8, unit='h'): 'reduce',
+                  opens[3] + pd.Timedelta(8, unit='h'): 'reduce',
+                  opens[5] + pd.Timedelta(8, unit='h'): 'exit'}
     trial = backtest(prices, signals, opens[-1], 1, 10, management=management)
     trade = trial['trades'][0]
     assert trade['entry'] == opens[1].isoformat()

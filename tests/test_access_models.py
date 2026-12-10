@@ -3,8 +3,9 @@ from sqlalchemy.orm import Session
 from app.day_trader.access_models import AdminBootstrap, UserAILimit, EmergencyAIRequest
 from app.db import Base
 
-def test_stage_one_defaults_and_single_admin_row():
+def test_stage_one_defaults_and_single_admin_row(request):
     engine=create_engine("sqlite+pysqlite:///:memory:")
+    request.addfinalizer(engine.dispose)
     Base.metadata.create_all(engine)
     with Session(engine) as session:
         session.add(UserAILimit(user="new-user"))
