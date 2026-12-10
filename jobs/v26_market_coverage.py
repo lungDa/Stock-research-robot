@@ -19,6 +19,8 @@ PREFIX_KEYS = ('financial:official:', 'annual:shared:', 'eps:official:',
                'cashflow:official:', 'quote:')
 # get_many() accepts at most 80 keys: 16 symbols x 5 prefixes = one round trip.
 SYMBOLS_PER_READ = 80 // len(PREFIX_KEYS)
+# One read may take at most this long, and never past the audit deadline.
+READ_SECONDS = 20.0
 
 
 def number(value):
@@ -88,12 +90,26 @@ def seconds_budget(value, default=140.0):
     return seconds if math.isfinite(seconds) and seconds > 0 else default
 
 
+def bounded_read(keys, deadline):
+    """Read within the remaining budget; None when the budget or the query ran out."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return None
+    try:
+        return get_many(keys, timeout_seconds=min(READ_SECONDS, remaining))
+    except Exception:
+        # A cancelled or failed read ends the audit; batches already read are kept.
+        return None
+
+
 def run():
     started = time.monotonic()
     init_db()
     # A run killed by the step timeout writes nothing, so the whole pass is
     # lost. Stop auditing at the budget and persist what was read instead;
     # the cursor resumes from there and the pass is not counted as full.
+    # Each read is bounded by the remaining budget, so the step's last ~40 s
+    # stay free for the cash-sample check and the single final write.
     deadline = started + seconds_budget(os.getenv('COVERAGE_SECONDS'))
     now = time.time()
     year_now=local_now().year
@@ -130,11 +146,11 @@ def run():
     audited = 0
     stopped_early = False
     for offset in range(0, len(selected), SYMBOLS_PER_READ):
-        if time.monotonic() >= deadline:
+        batch = selected[offset:offset + SYMBOLS_PER_READ]
+        docs = bounded_read([f'{prefix}{symbol}' for symbol in batch for prefix in PREFIX_KEYS], deadline)
+        if docs is None:
             stopped_early = True
             break
-        batch = selected[offset:offset + SYMBOLS_PER_READ]
-        docs = get_many([f'{prefix}{symbol}' for symbol in batch for prefix in PREFIX_KEYS])
         audited += len(batch)
         for symbol in batch:
             quote = docs.get('quote:' + symbol, {})
@@ -172,8 +188,14 @@ def run():
                    and str(item.get('year', '')).isdigit()]
         sample_keys = list(dict.fromkeys('cashflow:official:' + item['symbol'] for item in samples))
         sample_docs = {}
+        # Optional cross-check: bounded, and skipped (not counted) if it cannot finish.
+        sample_deadline = time.monotonic() + 10
         for i in range(0, len(sample_keys), 80):
-            sample_docs.update(get_many(sample_keys[i:i + 80]))
+            part = bounded_read(sample_keys[i:i + 80], sample_deadline)
+            if part is None:
+                samples = []
+                break
+            sample_docs.update(part)
         for item in samples:
             cash_checked += 1
             row = sample_docs.get('cashflow:official:' + item['symbol'], {}).get('rows', {}).get(str(item['year']), {})
@@ -201,6 +223,7 @@ def run():
     six_summary={
         'at': now, 'scope': 'SIX_FACTOR_PROVISIONAL', 'verified': False,
         'market_complete': bool(trusted) and count == len(symbols), 'stock_count': count,
+        'universe_symbols': len(symbols), 'audited_symbols': audited, 'stopped_early': stopped_early,
         'known_items': six_known, 'expected_items': six_expected,
         'coverage_ratio': round(six_known / six_expected, 4) if six_expected else 0,
         'missing_by_factor': six_missing,

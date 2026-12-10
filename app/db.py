@@ -84,13 +84,17 @@ def claim(key,value):
         return True
     except IntegrityError: return False
 
-def get_many(keys):
-    from sqlalchemy import select
+def get_many(keys, timeout_seconds=None):
+    """Read up to 80 documents. timeout_seconds bounds the query on PostgreSQL."""
+    from sqlalchemy import select, text
     keys=list(dict.fromkeys(keys))
     if len(keys)>80:raise ValueError('最多80個快取鍵')
     if not keys:
         return {}
     with Session() as s:
+        if timeout_seconds is not None and engine.dialect.name == 'postgresql':
+            # SET LOCAL ends with this read's transaction; pooled connections keep no limit.
+            s.execute(text("SET LOCAL statement_timeout = %d" % max(1, int(timeout_seconds * 1000))))
         return {r.key:json.loads(r.payload) for r in s.scalars(select(Document).where(Document.key.in_(keys)))}
 
 
