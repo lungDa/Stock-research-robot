@@ -78,7 +78,13 @@ class Clock:
         return self.now
 
 
-def _install(monkeypatch, cov, clock, fail_on=None):
+def _query_canceled():
+    import psycopg.errors
+    from sqlalchemy.exc import OperationalError
+    return OperationalError('SELECT', {}, psycopg.errors.QueryCanceled('canceling statement due to statement timeout'))
+
+
+def _install(monkeypatch, cov, clock, fail_on=None, error=None):
     import time, types
     monkeypatch.setattr(cov, 'time', types.SimpleNamespace(time=time.time, monotonic=clock.monotonic))
     real = cov.get_many
@@ -87,9 +93,9 @@ def _install(monkeypatch, cov, clock, fail_on=None):
         if any(k.startswith('quote:') for k in keys):
             calls.append({'keys': list(keys), 'timeout': timeout_seconds})
             if fail_on is not None and len(calls) == fail_on:
-                raise RuntimeError('canceling statement due to statement timeout')
+                raise (error or _query_canceled())
             clock.now += clock.cost
-        return real(keys)
+        return real(keys, timeout_seconds=timeout_seconds)
     monkeypatch.setattr(cov, 'get_many', reading)
     return calls
 
@@ -146,7 +152,91 @@ def test_cancelled_query_keeps_batches_already_read(monkeypatch):
     _install(monkeypatch, cov, Clock(), fail_on=2)
     result = cov.run()
     assert result['stopped_early'] is True and result['audited_symbols'] == 16
+    assert result['stop_reason'] == 'query_timeout'
     assert get('v26:coverage:cursor')['value'] == 16
+
+
+def test_other_read_failures_propagate_and_keep_the_previous_snapshot(monkeypatch):
+    import pytest
+    import jobs.v26_market_coverage as cov
+    from app.db import get, put
+    _seed_universe(40)
+    put('v26:coverage:diagnostic', {'state': 'diagnostic', 'marker': 'previous'})
+    monkeypatch.setenv('COVERAGE_BATCH_LIMIT', 'all')
+    _install(monkeypatch, cov, Clock(), fail_on=1, error=ValueError('bad JSON'))
+    with pytest.raises(ValueError):
+        cov.run()
+    assert get('v26:coverage:diagnostic')['marker'] == 'previous'
+    assert get('v26:coverage:cursor')['value'] == 0
+
+
+def test_read_limit_shrinks_to_the_remaining_budget(monkeypatch):
+    import jobs.v26_market_coverage as cov
+    _seed_universe(40)
+    monkeypatch.setenv('COVERAGE_BATCH_LIMIT', 'all')
+    monkeypatch.setenv('COVERAGE_SECONDS', '30')
+    calls = _install(monkeypatch, cov, Clock(cost=15))
+    result = cov.run()
+    assert [c['timeout'] for c in calls] == [20.0, 15.0]
+    assert result['stop_reason'] == 'time_budget' and result['audited_symbols'] == 32
+
+
+def test_publish_reads_and_write_are_bounded(monkeypatch):
+    import jobs.v26_market_coverage as cov
+    _seed_universe(40)
+    monkeypatch.setenv('COVERAGE_BATCH_LIMIT', 'all')
+    _install(monkeypatch, cov, Clock())
+    reads, writes = [], []
+    real_get, real_put = cov.get_many, cov.put_many
+    def get_many(keys, timeout_seconds=None):
+        reads.append((tuple(keys), timeout_seconds))
+        return real_get(keys, timeout_seconds=timeout_seconds)
+    def put_many(documents, timeout_seconds=None):
+        writes.append(timeout_seconds)
+        return real_put(documents, timeout_seconds=timeout_seconds)
+    monkeypatch.setattr(cov, 'get_many', get_many)
+    monkeypatch.setattr(cov, 'put_many', put_many)
+    cov.run()
+    publish = [r for r in reads if r[0] in (('jobs:cash_dividends',), ('v27:coverage:daily_history',))]
+    assert len(publish) == 2 and all(t is not None and t <= cov.READ_SECONDS for _, t in publish)
+    assert len(writes) == 1 and 0 < writes[0] <= cov.WRITE_SECONDS
+
+
+def test_history_read_timeout_leaves_the_stored_series_alone(monkeypatch):
+    import jobs.v26_market_coverage as cov
+    from app.db import get, put
+    _seed_universe(40)
+    put('v27:coverage:daily_history', {'days': [{'date': '2026-12-01', 'coverage_ratio_market': 0.5}]})
+    monkeypatch.setenv('COVERAGE_BATCH_LIMIT', 'all')
+    _install(monkeypatch, cov, Clock())
+    real_get = cov.get_many
+    def get_many(keys, timeout_seconds=None):
+        if keys == ['v27:coverage:daily_history']:
+            raise _query_canceled()
+        return real_get(keys, timeout_seconds=timeout_seconds)
+    monkeypatch.setattr(cov, 'get_many', get_many)
+    result = cov.run()
+    assert result['batch_complete'] is True
+    assert get('v27:coverage:daily_history')['days'][0]['coverage_ratio_market'] == 0.5
+
+
+def test_zero_denominator_is_null_through_api_and_card(monkeypatch):
+    import jobs.v26_market_coverage as cov
+    from app.db import put
+    from app.api.v26_coverage import summary
+    from app.ui.v26_coverage_dashboard import ratio_label
+    symbols = _seed_universe(40)
+    for symbol in symbols:
+        put('quote:' + symbol, {'kind': 'ETF'})
+    monkeypatch.setenv('COVERAGE_BATCH_LIMIT', 'all')
+    _install(monkeypatch, cov, Clock())
+    result = cov.run()
+    assert result['audited_symbols'] == 40 and result['partial_coverage_ratio'] is None
+    body = summary(user='u')
+    assert body['three_field_diagnostic']['coverage_ratio'] is None
+    assert body['six_factor_provisional']['coverage_ratio'] is None
+    assert ratio_label(body['three_field_diagnostic']) == '無可計算資料'
+    assert ratio_label(body['six_factor_provisional']) == '無可計算資料'
 
 
 def test_budget_spent_before_first_read_records_nothing_audited(monkeypatch):
@@ -209,6 +299,8 @@ def test_dashboard_scope_never_calls_a_sample_the_population():
     assert '16 / 母體 2000' in text and '提前停止' in text
     assert audit_scope({'audited_symbols': 2000, 'universe_symbols': 2000}) == '本次稽核 2000 / 母體 2000 檔'
     assert audit_scope({'stock_count': 80}) == '稽核 80 檔'
+    assert '資料庫查詢逾時' in audit_scope({'audited_symbols': 16, 'universe_symbols': 20,
+                                          'stopped_early': True, 'stop_reason': 'query_timeout'})
 
 
 def test_seconds_budget_rejects_bad_values():

@@ -27,8 +27,18 @@ def audit_scope(block):
         return f'未稽核（母體 {universe} 檔）'
     text = f'本次稽核 {audited} / 母體 {universe} 檔'
     if block.get('stopped_early'):
-        text += '；時間到提前停止，下次接續，不是全市場數字'
+        why = '資料庫查詢逾時' if block.get('stop_reason') == 'query_timeout' else '時間到'
+        text += f'；{why}提前停止，下次接續，不是全市場數字'
     return text
+
+
+def ratio_label(block):
+    """Percentage, or why there is none; a zero denominator is never shown as 0%."""
+    if block.get('audited_symbols') == 0:
+        return '未稽核'
+    if block.get('coverage_ratio') is None:
+        return '無可計算資料'
+    return f"{block['coverage_ratio'] * 100:.2f}%"
 
 
 def render(api, personal, is_admin):
@@ -46,11 +56,11 @@ def render(api, personal, is_admin):
     if summary:
         universe = summary.get('universe') or {}
         six = summary.get('six_factor_provisional') or {}
-        if six.get('fresh') and six.get('audited_symbols') == 0:
-            st.metric('六項指標初步資料覆蓋率（未驗證）', '未稽核')
+        if six.get('fresh') and six.get('coverage_ratio') is None:
+            st.metric('六項指標初步資料覆蓋率（未驗證）', ratio_label(six))
             st.caption(audit_scope(six))
-        elif six.get('fresh') and six.get('coverage_ratio') is not None:
-            st.metric('六項指標初步資料覆蓋率（未驗證）', f"{six['coverage_ratio'] * 100:.2f}%")
+        elif six.get('fresh'):
+            st.metric('六項指標初步資料覆蓋率（未驗證）', ratio_label(six))
             st.caption(f"已辨識 {six.get('known_items')} / {six.get('expected_items')} 個必要年度欄位；{audit_scope(six)}；非正式完整率。")
             gaps = six.get('missing_by_factor') or {}
             if gaps:
@@ -60,11 +70,11 @@ def render(api, personal, is_admin):
         if universe.get('verified'):
             a.metric('上市普通股數量（已核對）', counts.get('TW', '待核對'))
             b.metric('上櫃普通股數量（已核對）', counts.get('TWO', '待核對'))
-        if diagnostic.get('fresh') and diagnostic.get('audited_symbols') == 0:
-            st.metric('三欄財報診斷覆蓋率（非六項完整率）', '未稽核')
+        if diagnostic.get('fresh') and diagnostic.get('coverage_ratio') is None:
+            st.metric('三欄財報診斷覆蓋率（非六項完整率）', ratio_label(diagnostic))
             st.caption(audit_scope(diagnostic))
-        elif diagnostic.get('fresh') and diagnostic.get('coverage_ratio') is not None:
-            st.metric('三欄財報診斷覆蓋率（非六項完整率）', f"{diagnostic['coverage_ratio'] * 100:.2f}%")
+        elif diagnostic.get('fresh'):
+            st.metric('三欄財報診斷覆蓋率（非六項完整率）', ratio_label(diagnostic))
             st.caption(f"已知欄位 {diagnostic.get('known_fields')} / {diagnostic.get('expected_fields')}；{audit_scope(diagnostic)}")
         rolling=summary.get('rolling_financial_coverage') or {}
         if rolling.get('fresh'):

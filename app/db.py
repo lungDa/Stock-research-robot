@@ -53,7 +53,24 @@ def put(key,value):
     put_many({key: value})
 
 
-def put_many(documents):
+def _limit_statements(session, timeout_seconds):
+    """Bound every statement and lock wait of this transaction on PostgreSQL.
+
+    SET LOCAL ends with the transaction, so pooled connections keep no limit."""
+    if timeout_seconds is not None and engine.dialect.name == 'postgresql':
+        from sqlalchemy import text
+        ms = max(1, int(timeout_seconds * 1000))
+        session.execute(text('SET LOCAL statement_timeout = %d' % ms))
+        session.execute(text('SET LOCAL lock_timeout = %d' % ms))
+
+
+def is_query_timeout(exc):
+    """True only for a PostgreSQL statement or lock timeout cancellation."""
+    orig = getattr(exc, 'orig', None)
+    return type(orig).__name__ in ('QueryCanceled', 'LockNotAvailable')
+
+
+def put_many(documents, timeout_seconds=None):
     """Publish related documents atomically, using one upsert per bounded batch."""
     if not documents:
         return
@@ -66,6 +83,7 @@ def put_many(documents):
         for key, value in sorted(documents.items())
     ]
     with Session.begin() as session:
+        _limit_statements(session, timeout_seconds)
         for start in range(0, len(rows), 80):
             statement = insert(Document).values(rows[start:start + 80])
             session.execute(statement.on_conflict_do_update(
@@ -86,15 +104,13 @@ def claim(key,value):
 
 def get_many(keys, timeout_seconds=None):
     """Read up to 80 documents. timeout_seconds bounds the query on PostgreSQL."""
-    from sqlalchemy import select, text
+    from sqlalchemy import select
     keys=list(dict.fromkeys(keys))
     if len(keys)>80:raise ValueError('最多80個快取鍵')
     if not keys:
         return {}
     with Session() as s:
-        if timeout_seconds is not None and engine.dialect.name == 'postgresql':
-            # SET LOCAL ends with this read's transaction; pooled connections keep no limit.
-            s.execute(text("SET LOCAL statement_timeout = %d" % max(1, int(timeout_seconds * 1000))))
+        _limit_statements(s, timeout_seconds)
         return {r.key:json.loads(r.payload) for r in s.scalars(select(Document).where(Document.key.in_(keys)))}
 
 
