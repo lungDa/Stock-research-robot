@@ -138,7 +138,7 @@ def messages(report):
     round_ = report['round']
     summary = [
         f"股海燈塔｜個人排名 {report['slot_label']}",
-        f"行情日 {report['target_date']}",
+        f"收盤日 {report['target_date']}",
         f"可評估 {report['eligible']} 檔｜符合 {report['matched']} 檔｜列出 {len(items)} 檔",
     ]
     if round_:

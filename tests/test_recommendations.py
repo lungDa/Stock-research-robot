@@ -276,7 +276,7 @@ def test_compact_text_ranking_keeps_order_date_scope_and_missing_data_without_ru
               'rules': [{'metric': 'eps_latest', 'threshold': 12345, 'enabled': True}]}
     heading, first, second = m.messages(report)
     assert len(heading) < 230 and '規則：' not in heading
-    assert '行情日 2026-11-09' in heading and '放寬至第 1 輪' in heading
+    assert '收盤日 2026-11-09' in heading and '放寬至第 1 輪' in heading
     assert '未涵蓋市場：上櫃' in heading and '12345' not in heading
     assert first.startswith('第1名｜測試甲（2412.TW）') and '部分加分資料缺漏' in first
     assert second.startswith('第2名｜測試乙（2330.TW）') and '缺漏' not in second

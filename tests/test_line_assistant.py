@@ -88,12 +88,12 @@ def test_nudge_before_evening_or_opted_out_not_sent(monkeypatch):
 def test_brief_only_without_signal_and_fresh_report(monkeypatch):
     add('Ualice','2330');calls=[]
     put('scan:latest',{'updated_at':NOW.isoformat()})
-    monkeypatch.setattr(assistant,'summary',lambda u,**k:'測試摘要')
+    monkeypatch.setattr(assistant,'summary',lambda u,*,notes=True:'測試摘要'+('（附說明）' if notes else ''))
     put('signal:state:Ualice:2330.TW',{'sent_at':NOW.timestamp()-60})
     deliver(monkeypatch,push=lambda *a:calls.append(a));assert not calls
     put('signal:state:Ualice:2330.TW',{})
     deliver(monkeypatch,push=lambda *a:calls.append(a));assert len(calls)==1
-    assert '盤後助理' in calls[0][1] and '可說「' not in calls[0][1]
+    assert calls[0][1].endswith('測試摘要') and '可說「' not in calls[0][1]
 
 def test_nudge_uses_same_daily_slots_as_signal(monkeypatch):
     for _ in range(3):assert slot('Ualice',NOW.date().isoformat(),3)

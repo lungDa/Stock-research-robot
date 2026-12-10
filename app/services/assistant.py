@@ -28,7 +28,7 @@ def summary(user, *, compact=False, notes=True):
     if not codes:return '你還沒有追蹤標的。可直接說「幫我追蹤台積電」，再到個人設定調整條件。'
     rows=personal_ratings(user)
     if not rows and compact:return f'追蹤 {len(codes)} 檔，暫無行情快取。'
-    if not rows:return f'已追蹤{len(codes)}檔，還沒有行情快取。下一次排程會輪流檢查；也可先到網頁查詢建立快取。'
+    if not rows:return f'已追蹤{len(codes)}檔，還沒有行情快取。'+('下一次排程會輪流檢查；也可先到網頁查詢建立快取。' if notes else '')
     order={'強力買':0,'買':1,'觀望':2,'資料不足':3}
     rows.sort(key=lambda x:order.get(x['rating']['grade'],4))
     if compact:

@@ -21,7 +21,6 @@ def notify_admin_login(user: str, session_id: str) -> bool:
         "🔐 股海燈塔｜新的管理員登入工作階段\n"
         f"時間：{timestamp}（台灣時間）\n"
         "已完成 LINE Login 與平台密碼驗證。\n"
-        "系統目前尚未建立可信任裝置辨識，因此每次新的登入工作階段都會提醒。\n"
         "如果不是本人操作，請立即前往安全管理中心撤銷可疑工作階段。"
     )
     # Store only delivery status and timestamp, never LINE credentials or OTP.
