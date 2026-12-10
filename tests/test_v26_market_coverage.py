@@ -346,6 +346,57 @@ def test_put_many_stops_before_a_statement_once_its_deadline_passed(monkeypatch)
     assert db.is_query_timeout(db.DeadlineExceeded())
 
 
+def _count_sql(engine):
+    from sqlalchemy import event
+    seen = []
+    def listener(conn, cursor, statement, params, context, many):
+        seen.append(statement.split()[0].upper())
+    event.listen(engine, 'before_cursor_execute', listener)
+    return seen, lambda: event.remove(engine, 'before_cursor_execute', listener)
+
+
+def test_slow_checkout_past_the_deadline_sends_no_sql(monkeypatch):
+    import pytest
+    import app.db as db
+    from sqlalchemy.orm import Session as OrmSession
+    db.put('checkout:key', {'v': 1})
+    clock = {'now': 0.0}
+    monkeypatch.setattr('time.monotonic', lambda: clock['now'])
+    real_connection = OrmSession.connection
+    def slow_connection(self, *args, **kwargs):
+        clock['now'] += 10  # pool wait + pre-ping took 10 s
+        return real_connection(self, *args, **kwargs)
+    monkeypatch.setattr(OrmSession, 'connection', slow_connection)
+    seen, stop = _count_sql(db.engine)
+    try:
+        with pytest.raises(db.DeadlineExceeded):
+            db.put_many({'checkout:key': {'v': 2}}, timeout_seconds=5)
+        with pytest.raises(db.DeadlineExceeded):
+            db.get_many(['checkout:key'], timeout_seconds=5)
+    finally:
+        stop()
+    assert [s for s in seen if s in ('INSERT', 'SELECT', 'UPDATE')] == []
+    monkeypatch.undo()
+    assert db.get('checkout:key') == {'v': 1}
+
+
+def test_deadline_after_upsert_before_commit_rolls_back(monkeypatch):
+    import pytest
+    import app.db as db
+    db.put('commit:key', {'v': 1})
+    times = iter([0.0, 1.0, 10.0])  # deadline at 0 s (+5); upsert check at 1 s; COMMIT check at 10 s
+    monkeypatch.setattr('time.monotonic', lambda: next(times))
+    seen, stop = _count_sql(db.engine)
+    try:
+        with pytest.raises(db.DeadlineExceeded):
+            db.put_many({'commit:key': {'v': 2}}, timeout_seconds=5)
+    finally:
+        stop()
+    monkeypatch.undo()
+    assert 'INSERT' in seen  # the upsert really ran
+    assert db.get('commit:key') == {'v': 1}
+
+
 def test_old_snapshot_with_zero_denominator_reads_as_null():
     import time
     from app.db import put

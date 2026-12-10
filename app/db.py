@@ -68,6 +68,9 @@ def _limit_statements(session, deadline):
     if deadline is None:
         return
     import time
+    # Session checks a connection out lazily (with pre-ping) on first use:
+    # force it here so that wait is measured before any SQL is sent.
+    session.connection()
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise DeadlineExceeded('database deadline passed')
