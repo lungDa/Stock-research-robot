@@ -12,7 +12,7 @@ morning fetch cannot vouch for events the provider publishes later that day.
 """
 import os, time, re
 from datetime import timedelta
-from app.db import init_db, get, put, leased
+from app.db import init_db, get, get_many, put, leased
 from app.providers.annual_free import FINMIND
 from app.providers.corporate_actions import (FEEDS, CATALOG_FEEDS, CATALOG_CONTRACT, CATALOG_SINCE, FEED_CONTRACT, SYMBOL_FEEDS, catalog_key,
                                              compact, compact_catalog, feed_state, request_parameters)
@@ -80,7 +80,14 @@ def run(symbols=None, max_requests=None, seconds=None):
             if re.fullmatch(r'\d{4,6}[A-Z]?\.(TW|TWO)',s) and s not in ordered:ordered.append(s)
         if not ordered:return {'state':'idle','action_requests':0}
         tier={s:(1 if s==market_symbol and s not in priority_set(priority,normalize) else 0) for s in ordered}
-        states={(s,f):get('corporate:feed:'+s+':'+f,{}) or {} for s in ordered for f in SYMBOL_FEEDS}
+        prepared=time.monotonic()
+        # One batched read instead of one round trip per feed.
+        keys=[catalog_key(f) for f in CATALOG_FEEDS]+['annual:source:finmind']+[
+            'corporate:feed:'+s+':'+f for s in ordered for f in SYMBOL_FEEDS]
+        docs={}
+        for offset in range(0,len(keys),80):docs.update(get_many(keys[offset:offset+80]))
+        states={(s,f):docs.get('corporate:feed:'+s+':'+f) or {} for s in ordered for f in SYMBOL_FEEDS}
+        cooldown_until=(docs.get('annual:source:finmind') or {}).get('next_attempt',0)
         # Within each tier, feeds that failed in the last day go last, then the
         # oldest coverage and the least recent attempt go first, so a symbol
         # that keeps failing cannot starve the rest; failures wait an hour.
@@ -95,7 +102,7 @@ def run(symbols=None, max_requests=None, seconds=None):
         for symbol,feed in tasks:
             checked+=1
             key=catalog_key(feed) if symbol is None else 'corporate:feed:'+symbol+':'+feed
-            old=(get(key,{}) or {}) if symbol is None else states[(symbol,feed)]
+            old=(docs.get(key) or {}) if symbol is None else states[(symbol,feed)]
             if covers(old.get('coverage_windows',[]),start,end) and old.get('status')=='ok' and (
                     old.get('feed_contract')==FEED_CONTRACT if symbol is not None
                     else old.get('catalog_contract')==CATALOG_CONTRACT):
@@ -104,7 +111,7 @@ def run(symbols=None, max_requests=None, seconds=None):
             if now < old.get('next_attempt',0):continue
             if count>=limit:stop_reason='request_limit';checked-=1;stale-=1;break
             if time.monotonic()-started>seconds:stop_reason='time_budget';checked-=1;stale-=1;break
-            if now < get('annual:source:finmind',{}).get('next_attempt',0):stop_reason='source_cooldown';checked-=1;stale-=1;break
+            if now < cooldown_until:stop_reason='source_cooldown';checked-=1;stale-=1;break
             # Corporate events may use at most CORPORATE_DAILY_SHARE of the shared
             # 100-request FinMind day, so other backfills keep a floor.
             if not source_slot('finmind_corporate',CORPORATE_DAILY_SHARE):stop_reason='corporate_share';checked-=1;stale-=1;break
@@ -155,7 +162,8 @@ def run(symbols=None, max_requests=None, seconds=None):
         result={'state':'partial' if failed else 'limited' if limited else 'finished',
                 'priority_pending_feeds':priority_pending,'certified_end':end,'action_requests':count,'failed_feeds':failed,
                 'failure_details':failure_details,'skipped_fresh':skipped_fresh,'pending_feeds':pending,
-                'symbols':len(ordered),'stop_reason':stop_reason,'catalog_invalid_symbols':catalog_invalid[:20]}
+                'symbols':len(ordered),'stop_reason':stop_reason,
+                'phase_seconds':{'prepare':round(prepared-started,2),'requests':round(time.monotonic()-prepared,2)},'catalog_invalid_symbols':catalog_invalid[:20]}
         # Advance past the rotating market symbol once covered, or after a
         # failed attempt (it is retried on a later rotation).
         market_failed=market_symbol in failed_symbols or market_symbol in catalog_invalid
