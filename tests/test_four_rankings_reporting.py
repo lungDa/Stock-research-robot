@@ -58,4 +58,4 @@ def test_compact_four_mode_summary_retains_ranked_order_and_scope():
                     'rankings': {'combined': [{'symbol': '2330.TW'}, {'symbol': '2412.TW'}],
                                  'long_term': [{'symbol': '2002.TW'}]}})
     assert text == ('股海燈塔｜四模式研究排名\n行情日 2026-11-11\n僅個人追蹤清單，非全市場。\n'
-                    '綜合：1.2330.TW、2.2412.TW\n長期：1.2002.TW\n波段、當沖：資料不足，暫不排名。')
+                    '綜合：2330.TW、2412.TW\n長期：2002.TW\n波段、當沖：資料不足，暫不排名。')
