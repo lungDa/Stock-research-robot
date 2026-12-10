@@ -52,14 +52,8 @@ def run(symbols=None,max_requests=8,seconds=48,query=False):
         return result
 
 
-def _run(symbols=None,max_requests=8,seconds=48,query=False):
-    started=time.monotonic(); now=time.time(); today=local_now().date()
-    token=os.getenv('FINMIND_TOKEN','').strip()
-    sec_agent=os.getenv('SEC_USER_AGENT','').strip()
-    if sec_agent and not re.search(r'[^\s@]+@[^\s@]+\.[^\s@]+',sec_agent):
-        print('年度資料：SEC_USER_AGENT須包含維護者聯絡Email；本次不請求SEC。')
-        sec_agent=''
-    max_requests=max(1,min(int(max_requests),8));seconds=max(1,min(float(seconds),48))
+def _collect_symbols(symbols, now):
+    """Explicit symbols, or watches + ANNUAL_SYMBOLS + requests + optional market batch."""
     explicit=symbols is not None
     symbols=([normalize(s) for s in symbols] if explicit else list(dict.fromkeys(normalize(s) for u in member_users() for s in watches(u))))
     # Optional operator-selected symbols allow bootstrapping before adding watches.
@@ -96,9 +90,11 @@ def _run(symbols=None,max_requests=8,seconds=48,query=False):
             for s in batch:
                 if s not in symbols:
                     symbols.append(s)
-    if not symbols:
-        print('年度資料：尚無追蹤清單或可用市場母體，略過。')
-        return {'state':'partial','reason':'no_symbols','annual_requests':0,'updated_symbols':0,'failed_feeds':0}
+    return symbols
+
+
+def _eligible_symbols(symbols):
+    """Drop ETF/fund and non 4-digit Taiwan codes; return (sorted symbols, quotes)."""
     # FinMind company financial statements are not applicable to ETF/fund
     # securities or alphanumeric exchange codes. Keep ordinary 4-digit shares.
     quotes={}
@@ -115,9 +111,10 @@ def _run(symbols=None,max_requests=8,seconds=48,query=False):
             return False
         return True
     symbols = [symbol for symbol in symbols if eligible(symbol)]
-    if not symbols:
-        return {'annual_requests': 0, 'updated_symbols': 0, 'failed_feeds': 0, 'state': 'no_eligible_symbols'}
-    symbols=sorted(symbols)
+    return sorted(symbols), quotes
+
+
+def _build_tasks(symbols, quotes, token, sec_agent):
     # Cursor across symbol/feed pairs prevents one slow company starving others.
     tasks=[]
     for s in symbols:
@@ -126,6 +123,25 @@ def _run(symbols=None,max_requests=8,seconds=48,query=False):
         elif '.' not in s and sec_agent:
             quote=quotes.get('quote:'+s,{})
             if quote.get('kind')!='ETF':tasks.extend((s,m) for m in SEC_CONCEPTS)
+    return tasks
+
+
+def _run(symbols=None,max_requests=8,seconds=48,query=False):
+    started=time.monotonic(); now=time.time(); today=local_now().date()
+    token=os.getenv('FINMIND_TOKEN','').strip()
+    sec_agent=os.getenv('SEC_USER_AGENT','').strip()
+    if sec_agent and not re.search(r'[^\s@]+@[^\s@]+\.[^\s@]+',sec_agent):
+        print('年度資料：SEC_USER_AGENT須包含維護者聯絡Email；本次不請求SEC。')
+        sec_agent=''
+    max_requests=max(1,min(int(max_requests),8));seconds=max(1,min(float(seconds),48))
+    symbols=_collect_symbols(symbols, now)
+    if not symbols:
+        print('年度資料：尚無追蹤清單或可用市場母體，略過。')
+        return {'state':'partial','reason':'no_symbols','annual_requests':0,'updated_symbols':0,'failed_feeds':0}
+    symbols, quotes=_eligible_symbols(symbols)
+    if not symbols:
+        return {'annual_requests': 0, 'updated_symbols': 0, 'failed_feeds': 0, 'state': 'no_eligible_symbols'}
+    tasks=_build_tasks(symbols, quotes, token, sec_agent)
     if not tasks:
         tw_count=sum(s.endswith(('.TW','.TWO')) for s in symbols)
         us_count=sum('.' not in s for s in symbols)

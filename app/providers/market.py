@@ -24,7 +24,7 @@ def dividend_yield(dividends,price,now=None):
     now=pd.Timestamp(now or pd.Timestamp.now(tz='UTC'))
     if now.tzinfo is None: now=now.tz_localize('UTC')
     idx=pd.to_datetime(dividends.index,utc=True)
-    return float(dividends[(idx>now-pd.Timedelta(days=365)) & (idx<=now)].sum()/price*100)
+    return float(dividends[(idx>now-pd.Timedelta(365, unit='D')) & (idx<=now)].sum()/price*100)
 
 # 程序內冷卻：遵守限流，不更換IP或繞過限制。
 log=logging.getLogger(__name__)
