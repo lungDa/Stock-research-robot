@@ -1,5 +1,5 @@
 """Release-candidate boot, opt-in, and restart checks over local HTTP only."""
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import json
 import os
 from pathlib import Path
@@ -112,7 +112,7 @@ def _verify_health(base):
 
 
 def _paper_counts(db):
-    with sqlite3.connect(db) as connection:
+    with closing(sqlite3.connect(db)) as connection, connection:
         return [connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
                 for table in ("paper_accounts", "paper_orders", "paper_executions")]
 
@@ -131,7 +131,7 @@ def test_release_candidate_restart_and_shadow_boundaries(tmp_path):
         assert created == (200, {"symbol": "2330.TW"})
 
     # Only this SQLite database receives a synthetic, initialized identity.
-    with sqlite3.connect(db) as connection:
+    with closing(sqlite3.connect(db)) as connection, connection:
         connection.execute(
             "INSERT INTO ai_admin_bootstrap (id, designated_user, designated_line_user_id, initialized)"
             " VALUES (1, ?, ?, 1)", (ADMIN, ADMIN),

@@ -6,6 +6,21 @@ os.environ['LINE_CHANNEL_SECRET']='test-secret'
 os.environ['LINE_QUEUE_STARTUP_WATCH']='0'
 import pytest
 from app.db import Base,engine,init_db
+
+
+def pytest_configure(config):
+    # numpy 2.5 deprecates bare-integer timedelta units. These two come from
+    # pd.Timedelta calls inside exchange_calendars and streamlit, not from this
+    # repository; our own calls pass explicit units. Remove once upstream fixes them.
+    for module in ('exchange_calendars','streamlit'):
+        config.addinivalue_line('filterwarnings',
+            "ignore:The 'generic' unit for NumPy timedelta is deprecated:DeprecationWarning:"+module)
+
+
+@pytest.fixture(scope='session',autouse=True)
+def dispose_shared_engine():
+    yield
+    engine.dispose()
 @pytest.fixture(autouse=True)
 def clean_db(monkeypatch):
     # Simulated refresh failures must not pollute the real CI job summary.
