@@ -42,11 +42,8 @@ def _priority_and_market(symbols,years):
     return priority,market,complete,years
 
 
-def _drop_ineligible(priority,market,deadline):
+def _drop_ineligible(priority,market,deadline,get_many):
     """Keep 4-digit common stocks and drop known ETFs. Return (priority, market)."""
-    # Classification is read in bounded batches below, rather than one SQL
-    # round trip per stock in the market universe.
-    from app.db import get_many
     kinds={}
     # Quote classification is optional for backfill. Full-market quote prefetch
     # was ~30 serial DB round trips and exhausted the 90s subprocess limit.
@@ -81,7 +78,7 @@ def _verified_paid(known,shared_row,year):
             and bool(proof.get('basis')))
 
 
-def _select_candidates(groups,year,now,deadline,batch_size):
+def _select_candidates(groups,year,now,deadline,batch_size,get_many):
     """Pick unverified companies not in backoff from each group's rotating page.
     Each group's cursor is saved even if the later HTTP call is interrupted."""
     candidates=[]
@@ -152,7 +149,11 @@ def run(symbols=None,max_requests=2,years=5):
         priority,market,complete,years=_priority_and_market(symbols,years)
         requested_years=list(range(today.year-1,max(2012,today.year-years-1),-1))
         mark('universe_and_preferences')
-        priority,market=_drop_ineligible(priority,market,deadline)
+        # Classification is read in bounded batches below, rather than one SQL
+        # round trip per stock in the market universe. Candidate paging reuses
+        # this binding.
+        from app.db import get_many
+        priority,market=_drop_ineligible(priority,market,deadline,get_many)
         mark('priority_classification')
         summary={'cash_requests':0,'updated_fields':0,'failed_feeds':0,'market_symbols':len(market)+len(priority),
             'market_complete':complete,'years':requested_years,'scope':'全台股母體分批輪替；優先查詢／追蹤標的；不代表已下載齊全'}
@@ -190,7 +191,7 @@ def run(symbols=None,max_requests=2,years=5):
                 turn=get('cashflow:single_turn',{}).get('value',0)%2
                 if turn:groups.reverse()
                 put('cashflow:single_turn',{'value':1-turn})
-            candidates=_select_candidates(groups,year,now,deadline,batch_size)
+            candidates=_select_candidates(groups,year,now,deadline,batch_size,get_many)
             if not candidates:
                 put('cashflow:year_cursor',{'value':(slot+1)%len(requested_years)});continue
             # Checkpoint first; a worker interruption cannot restart a whole market.

@@ -30,29 +30,27 @@ def metrics(r):
             "var95_daily":var,"cvar95_daily":max(var,es),"tail_samples":ceil(len(r)*.05)}
     return {**result,"tail_confidence":"limited" if len(r)<252 else "larger_sample_not_calibrated"} if all(isfinite(v) for v in result.values()) else None
 
-def _position_entry(p,x,symbol,now):
-    """Research one validated position. Return (value, sector, report, returns or None)."""
+def _add_position(p,x,symbol,now,values,sectors,reports,series):
+    """Research one validated position and record it, in the original write order."""
     r=ResearchAgent().analyze(now=now,**x)
     q=x["quote"]
     if r["component_confidence"]["market"]!=100 or not num(q["price"]) or not 0<q["price"]<=1e7:raise ValueError("market")
-    value=p["quantity"]*q["price"]
-    sector=sector_evidence(p,symbol,now)
-    report={"research_version":r["evidence_version"],"input_digest":r["input_digest"],"confidence":r["confidence"],"financial_audit":r["financial_audit"],"downside_beta":r["defensive"].get("downside_beta")}
+    values[symbol]=p["quantity"]*q["price"]
+    sector=sectors[symbol]=sector_evidence(p,symbol,now)
+    report=reports[symbol]={"research_version":r["evidence_version"],"input_digest":r["input_digest"],"confidence":r["confidence"],"financial_audit":r["financial_audit"],"downside_beta":r["defensive"].get("downside_beta")}
     report["warnings"]=[]
     audit=r["financial_audit"]
     if sector=="unknown" and q["kind"]=="STOCK":report["warnings"].append("sector_unconfirmed")
     if r["confidence"]<100:report["warnings"].append("research_coverage_insufficient")
     if audit and (audit["conflicts"] or audit["invalid"] or audit["stale_sources"]):report["warnings"].append("financial_evidence_issue")
     if audit and any(e["field"]=="eps" and e["value"]<0 and e["year"]==str(now.year-1) for e in r["annual_evidence"]):report["warnings"].append("negative_latest_annual_eps")
-    returns=None
     if r["technical"]["complete"]:
         bars=x["bars"]
         s=pd.Series([b["close"] for b in bars],index=[b["date"] for b in bars],dtype=float)
         ret=s.pct_change().dropna()
         if metrics(ret) is not None:
-            returns=ret
+            series[symbol]=ret
             report["metrics"]=metrics(ret)
-    return value,sector,report,returns
 
 def _limit_breaches(weights,sector_weights,exposure,limits):
     breaches=[{"type":"single","symbol":k} for k,w in weights.items() if w>limits["single"]]
@@ -97,8 +95,7 @@ class RiskAgent:
             x=p["research"]
             symbol=x["symbol"]
             if symbol in values or p.get("currency")!="TWD" or not num(p.get("quantity")) or not 0<p["quantity"]<=1e9:raise ValueError("position")
-            values[symbol],sectors[symbol],reports[symbol],returns=_position_entry(p,x,symbol,now)
-            if returns is not None:series[symbol]=returns
+            _add_position(p,x,symbol,now,values,sectors,reports,series)
         total=sum(values.values())+cash
         if not isfinite(total) or total<=0:raise ValueError("total")
         weights={k:v/total for k,v in values.items()}

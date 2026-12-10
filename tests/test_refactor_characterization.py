@@ -1,9 +1,18 @@
 """Pin write order and gate order of the annual cash-dividend and corporate-action
 workers, so splitting their long run() functions cannot change side effects."""
+from datetime import datetime
 from unittest.mock import Mock
 import pytest, requests
 from app.db import get, put
-from tests.test_cashflow_report import SYMBOLS, report, seed_catalog
+from app.services.freshness import TAIPEI
+from tests.test_cashflow_report import SYMBOLS, CATALOG, report, seed_catalog
+
+
+@pytest.fixture(autouse=True)
+def fixed_cash_year(monkeypatch):
+    """Cash-dividend cases expect 2025 as the latest complete year."""
+    import jobs.refresh_cash_dividends as job
+    monkeypatch.setattr(job, 'local_now', lambda: datetime(2026, 11, 9, 10, tzinfo=TAIPEI))
 
 
 def record_puts(monkeypatch, module):
@@ -69,6 +78,37 @@ def test_cash_timeout_halves_batch_and_stops_without_company_state(monkeypatch):
     assert get('cashflow:state:2330.TW:2025') is None or get('cashflow:state:2330.TW:2025') == {}
 
 
+def test_cash_requests_take_the_mopsfin_slot_with_its_cap(monkeypatch):
+    import jobs.refresh_cash_dividends as job
+    slots = []
+    monkeypatch.setattr(job, 'source_slot', lambda source, cap: slots.append((source, cap)) or True)
+    monkeypatch.setattr(job, 'request', Mock(side_effect=[CATALOG, report()]))
+    result = job.run(SYMBOLS, max_requests=2, years=1)
+    assert result['cash_requests'] == 2 and result['updated_fields'] == 4
+    assert slots == [('mopsfin', 48), ('mopsfin', 48)]
+
+
+def test_cash_candidate_backoff_is_read_through_the_run_time_db_binding(monkeypatch):
+    import app.db
+    import jobs.refresh_cash_dividends as job
+    seed_catalog()
+    real = app.db.get_many
+    reads = []
+    def recording(keys):
+        reads.append(list(keys))
+        return real(keys)
+    monkeypatch.setattr(app.db, 'get_many', recording)
+    import time
+    for s in SYMBOLS:
+        put(f'cashflow:state:{s}:2025', {'status': 'failed', 'next_attempt': time.time() + 3600})
+    loader = Mock()
+    monkeypatch.setattr(job, 'request', loader)
+    result = job.run(SYMBOLS, max_requests=1, years=1)
+    assert result['cash_requests'] == 0 and loader.call_count == 0
+    assert any(k.startswith('quote:') for k in reads[0])
+    assert any('cashflow:state:2330.TW:2025' in keys for keys in reads[1:])
+
+
 def corporate(monkeypatch, slots):
     from jobs import refresh_corporate_actions as worker
     from tests.test_price_integrity import finmind_stub
@@ -77,15 +117,19 @@ def corporate(monkeypatch, slots):
     monkeypatch.setattr(worker, 'fetch_json', loader)
     calls = []
     def slot(source, cap):
-        calls.append(source)
+        calls.append((source, cap))
         return slots.get(source, True)
     monkeypatch.setattr(worker, 'source_slot', slot)
     return worker, loader, calls
 
 
+SHARE = ('finmind_corporate', __import__('jobs.refresh_corporate_actions', fromlist=['x']).CORPORATE_DAILY_SHARE)
+QUOTA = ('finmind', 100)
+
+
 @pytest.mark.parametrize('denied,reason,expected_calls', [
-    ('finmind_corporate', 'corporate_share', ['finmind_corporate']),
-    ('finmind', 'source_quota', ['finmind_corporate', 'finmind']),
+    ('finmind_corporate', 'corporate_share', [SHARE]),
+    ('finmind', 'source_quota', [SHARE, QUOTA]),
 ])
 def test_corporate_gates_reserve_share_before_shared_quota(monkeypatch, denied, reason, expected_calls):
     worker, loader, calls = corporate(monkeypatch, {denied: False})
@@ -107,10 +151,17 @@ def test_corporate_request_limit_is_checked_before_quota(monkeypatch):
     worker, loader, calls = corporate(monkeypatch, {})
     result = worker.run(['2330.TW'], max_requests=1)
     assert result['action_requests'] == 1 and result['stop_reason'] == 'request_limit'
-    assert calls == ['finmind_corporate', 'finmind'] and result['pending_feeds'] == 3
+    assert calls == [SHARE, QUOTA] and result['pending_feeds'] == 3
 
 
 def test_corporate_time_budget_stops_before_quota(monkeypatch):
     worker, loader, calls = corporate(monkeypatch, {})
     result = worker.run(['2330.TW'], max_requests=10, seconds=-1)
     assert result['stop_reason'] == 'time_budget' and calls == [] and result['action_requests'] == 0
+
+
+def test_corporate_time_budget_is_exceeded_only_strictly_after_the_limit(monkeypatch):
+    worker, loader, calls = corporate(monkeypatch, {})
+    monkeypatch.setattr(worker.time, 'monotonic', lambda: 1000.0)
+    result = worker.run(['2330.TW'], max_requests=1, seconds=0)
+    assert result['action_requests'] == 1 and result['stop_reason'] == 'request_limit'
