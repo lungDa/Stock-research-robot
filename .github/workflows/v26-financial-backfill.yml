@@ -14,7 +14,7 @@ concurrency:
 jobs:
   backfill:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 22
     env:
       DATABASE_URL: ${{ secrets.DATABASE_URL }}
       USER_TOKENS_JSON: ${{ secrets.USER_TOKENS_JSON }}
@@ -55,10 +55,13 @@ jobs:
         run: python -m jobs.v26_universe_audit
       - name: Update whole-market completeness diagnostic (fixed denominator)
         if: steps.window.outputs.run != 'false'
-        timeout-minutes: 3
+        # 140 s audit + 40 s bounded publish (reads and write carry PostgreSQL
+        # statement/lock timeouts) + connection set-up stays well under 5 min.
+        timeout-minutes: 5
         continue-on-error: true
         env:
           COVERAGE_BATCH_LIMIT: all
+          COVERAGE_SECONDS: '140'
         run: python -m jobs.v26_market_coverage
       # GitHub runs only a few of the half-hourly triggers, so each run repeats
       # the same bounded batches until a source stops progressing or 10 minutes

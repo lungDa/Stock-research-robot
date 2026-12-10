@@ -53,10 +53,59 @@ def put(key,value):
     put_many({key: value})
 
 
-def put_many(documents):
-    """Publish related documents atomically, using one upsert per bounded batch."""
+class DeadlineExceeded(Exception):
+    """A bounded read or write ran out of time before it could start a statement."""
+
+
+def _limit_statements(session, deadline):
+    """Bound the next statement and lock wait to what is left before ``deadline``.
+
+    ``deadline`` is an absolute time.monotonic() value taken when the call
+    started, so connection checkout and pre-ping count against it; call again
+    before each statement (and before COMMIT) to keep the whole transaction
+    inside it. SET LOCAL ends with the transaction: pooled connections keep no
+    limit. On SQLite this only checks the deadline."""
+    if deadline is None:
+        return
+    import time
+    # Session checks a connection out lazily (with pre-ping) on first use:
+    # force it here so that wait is measured before any SQL is sent.
+    session.connection()
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise DeadlineExceeded('database deadline passed')
+    if engine.dialect.name == 'postgresql':
+        from sqlalchemy import text
+        ms = max(1, int(remaining * 1000))
+        session.execute(text('SET LOCAL statement_timeout = %d' % ms))
+        session.execute(text('SET LOCAL lock_timeout = %d' % ms))
+
+
+def _deadline(timeout_seconds):
+    import time
+    return None if timeout_seconds is None else time.monotonic() + timeout_seconds
+
+
+def is_query_timeout(exc):
+    """True for a deadline passed before a statement, or a PostgreSQL
+    statement/lock timeout cancellation."""
+    if isinstance(exc, DeadlineExceeded):
+        return True
+    orig = getattr(exc, 'orig', None)
+    return type(orig).__name__ in ('QueryCanceled', 'LockNotAvailable')
+
+
+def put_many(documents, timeout_seconds=None):
+    """Publish related documents atomically, using one upsert per bounded batch.
+
+    With timeout_seconds, connection checkout, every upsert and the start of
+    COMMIT must fall inside that many seconds; otherwise the transaction is
+    rolled back. PostgreSQL 16 disables statement_timeout before the commit
+    itself, so a slow commit is not bounded and its outcome can be unknown to
+    the caller; all documents still commit or roll back together."""
     if not documents:
         return
+    deadline = _deadline(timeout_seconds)
     if engine.dialect.name == 'postgresql':
         from sqlalchemy.dialects.postgresql import insert
     else:
@@ -67,11 +116,15 @@ def put_many(documents):
     ]
     with Session.begin() as session:
         for start in range(0, len(rows), 80):
+            _limit_statements(session, deadline)
             statement = insert(Document).values(rows[start:start + 80])
             session.execute(statement.on_conflict_do_update(
                 index_elements=[Document.key],
                 set_={'payload': statement.excluded.payload},
             ))
+        # Refuse to start COMMIT past the deadline. The commit itself is not
+        # bounded on PostgreSQL 16 (statement_timeout is off by then).
+        _limit_statements(session, deadline)
 
 def get(key,default=None):
     with Session() as s:
@@ -84,13 +137,16 @@ def claim(key,value):
         return True
     except IntegrityError: return False
 
-def get_many(keys):
+def get_many(keys, timeout_seconds=None):
+    """Read up to 80 documents; timeout_seconds bounds checkout plus the query."""
     from sqlalchemy import select
     keys=list(dict.fromkeys(keys))
     if len(keys)>80:raise ValueError('最多80個快取鍵')
     if not keys:
         return {}
+    deadline = _deadline(timeout_seconds)
     with Session() as s:
+        _limit_statements(s, deadline)
         return {r.key:json.loads(r.payload) for r in s.scalars(select(Document).where(Document.key.in_(keys)))}
 
 

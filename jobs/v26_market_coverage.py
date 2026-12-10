@@ -7,7 +7,7 @@ import math
 import os
 import re
 import time
-from app.db import get, get_many, put, put_many, init_db
+from app.db import get, get_many, put, put_many, init_db, is_query_timeout
 from app.services.freshness import local_now
 from app.services.data_queue import prioritize_missing
 from app.services.v26_coverage_adapter import from_documents, PREFIXES
@@ -15,6 +15,21 @@ from app.services.market_coverage import verified_market_symbols
 from app.services.rolling_coverage import accumulate
 
 FIELDS = ('eps', 'roe_pct', 'cash_dividends_paid')
+PREFIX_KEYS = ('financial:official:', 'annual:shared:', 'eps:official:',
+               'cashflow:official:', 'quote:')
+# get_many() accepts at most 80 keys: 16 symbols x 5 prefixes = one round trip.
+SYMBOLS_PER_READ = 80 // len(PREFIX_KEYS)
+# One read may take at most this long, and never past the audit deadline.
+READ_SECONDS = 20.0
+# After the audit deadline: cash-sample check, history read and the final
+# write share this window. The workflow step timeout leaves room beyond it
+# for connection set-up (pool_timeout 5 s, connect_timeout 5 s).
+PUBLISH_SECONDS = 40.0
+WRITE_SECONDS = 25.0
+
+
+class BudgetSpent(Exception):
+    """The audit budget ran out or PostgreSQL cancelled a read at its limit."""
 
 
 def number(value):
@@ -75,8 +90,41 @@ def daily_history(previous, rolling_summary, today, keep=60, full_pass=True):
             'note': '每日全母體一次的固定分母診斷；資料仍為初步核對，不能用於95%切換。'}
 
 
+def seconds_budget(value, default=140.0):
+    """Audit time budget; the remaining step time is kept for the final write."""
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return default
+    return seconds if math.isfinite(seconds) and seconds > 0 else default
+
+
+def bounded_read(keys, deadline):
+    """Read within the remaining budget.
+
+    Raises BudgetSpent when the budget is gone or PostgreSQL cancelled the read
+    at its timeout. Any other failure (SQL, connection, bad JSON) propagates:
+    the step then fails visibly and the previous snapshot is left untouched."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise BudgetSpent('time_budget')
+    try:
+        return get_many(keys, timeout_seconds=min(READ_SECONDS, remaining))
+    except Exception as exc:
+        if is_query_timeout(exc):
+            raise BudgetSpent('query_timeout') from exc
+        raise
+
+
 def run():
+    started = time.monotonic()
     init_db()
+    # A run killed by the step timeout writes nothing, so the whole pass is
+    # lost. Stop auditing at the budget and persist what was read instead;
+    # the cursor resumes from there and the pass is not counted as full.
+    # Each read is bounded by the remaining budget, so the step's last ~40 s
+    # stay free for the cash-sample check and the single final write.
+    deadline = started + seconds_budget(os.getenv('COVERAGE_SECONDS'))
     now = time.time()
     year_now=local_now().year
     years = list(range(year_now - 1, year_now - 6, -1))
@@ -109,14 +157,17 @@ def run():
     batch_limit = batch_size(os.getenv('COVERAGE_BATCH_LIMIT', '80'), len(symbols))
     cursor = int(get('v26:coverage:cursor', {'value': 0}).get('value', 0)) % len(symbols)
     selected = (symbols[cursor:] + symbols[:cursor])[:batch_limit]
-    for offset in range(0, len(selected), 20):
-        batch = selected[offset:offset + 20]
-        keys = [f'{prefix}{symbol}' for symbol in batch for prefix in
-                ('financial:official:', 'annual:shared:', 'eps:official:',
-                 'cashflow:official:', 'quote:')]
-        docs = {}
-        for i in range(0, len(keys), 80):
-            docs.update(get_many(keys[i:i + 80]))
+    audited = 0
+    stopped_early = False
+    stop_reason = None
+    for offset in range(0, len(selected), SYMBOLS_PER_READ):
+        batch = selected[offset:offset + SYMBOLS_PER_READ]
+        try:
+            docs = bounded_read([f'{prefix}{symbol}' for symbol in batch for prefix in PREFIX_KEYS], deadline)
+        except BudgetSpent as spent:
+            stopped_early, stop_reason = True, str(spent)
+            break
+        audited += len(batch)
         for symbol in batch:
             quote = docs.get('quote:' + symbol, {})
             if quote.get('kind') == 'ETF':
@@ -141,7 +192,14 @@ def run():
     # A rotating 80-stock sample can legitimately miss all newly updated stocks.
     # Verify the last cash-dividend worker's concrete writes separately, without
     # counting them twice or claiming the sample covers the entire market.
-    last_cash = get('jobs:cash_dividends', {})
+    # Everything after the audit shares one absolute publish window that starts
+    # now: it neither borrows unused audit time nor extends past an overrun.
+    publish_deadline = time.monotonic() + PUBLISH_SECONDS
+    sample_deadline = min(publish_deadline - WRITE_SECONDS, time.monotonic() + 10)
+    try:
+        last_cash = bounded_read(['jobs:cash_dividends'], sample_deadline).get('jobs:cash_dividends', {})
+    except BudgetSpent:
+        last_cash = {}
     cash_samples = last_cash.get('updated_samples', [])
     cash_checked = 0
     cash_verified = 0
@@ -153,8 +211,13 @@ def run():
                    and str(item.get('year', '')).isdigit()]
         sample_keys = list(dict.fromkeys('cashflow:official:' + item['symbol'] for item in samples))
         sample_docs = {}
+        # Optional cross-check: bounded, and skipped (not counted) if it cannot finish.
         for i in range(0, len(sample_keys), 80):
-            sample_docs.update(get_many(sample_keys[i:i + 80]))
+            try:
+                sample_docs.update(bounded_read(sample_keys[i:i + 80], sample_deadline))
+            except BudgetSpent:
+                samples = []
+                break
         for item in samples:
             cash_checked += 1
             row = sample_docs.get('cashflow:official:' + item['symbol'], {}).get('rows', {}).get(str(item['year']), {})
@@ -171,19 +234,21 @@ def run():
     priority = prioritize_missing(priority, now=now)
     count = len(priority) + len(completed_symbols)
     summary = {'state': 'diagnostic', 'at': now, 'market_complete': complete,
-               'market_symbols': count, 'universe_symbols': len(symbols), 'batch_complete': len(selected) == len(symbols), 'years': years, 'fields': list(FIELDS),
+               'market_symbols': count, 'universe_symbols': len(symbols), 'batch_complete': audited == len(symbols), 'audited_symbols': audited, 'stopped_early': stopped_early, 'stop_reason': stop_reason, 'years': years, 'fields': list(FIELDS),
                'known_fields': total_known, 'expected_fields': count * 15,
                'last_cash_write_checked': cash_checked,
                'last_cash_write_verified': cash_verified,
                'last_cash_write_missing': cash_missing,
-               'partial_coverage_ratio': round(total_known / (count * 15), 4) if count else 0,
+               'partial_coverage_ratio': round(total_known / (count * 15), 4) if count else None,
                'verified': False,
                'note': '僅EPS/ROE/現金股利支出三欄診斷；不含FCF、營收CAGR、殖利率與十年配息，不能觸發95%切換'}
     six_summary={
         'at': now, 'scope': 'SIX_FACTOR_PROVISIONAL', 'verified': False,
         'market_complete': bool(trusted) and count == len(symbols), 'stock_count': count,
+        'universe_symbols': len(symbols), 'audited_symbols': audited, 'stopped_early': stopped_early,
+        'stop_reason': stop_reason,
         'known_items': six_known, 'expected_items': six_expected,
-        'coverage_ratio': round(six_known / six_expected, 4) if six_expected else 0,
+        'coverage_ratio': round(six_known / six_expected, 4) if six_expected else None,
         'missing_by_factor': six_missing,
         'note': '六項指標既有資料初步診斷；未完成官方來源交叉核對，不能用於95%切換。',
     }
@@ -199,16 +264,30 @@ def run():
                                   'symbols': [row['symbol'] for row in priority] + sorted(completed_symbols),
                                   'waiting_since': {row['symbol']: row['requested_at'] for row in priority},
                                   'scope': 'THREE_FIELD_DIAGNOSTIC'}
-    put_many({'v26:coverage:cursor':{'value':(cursor+len(selected))%len(symbols)},
+    try:
+        history = bounded_read(['v27:coverage:daily_history'],
+                               publish_deadline - WRITE_SECONDS).get('v27:coverage:daily_history', {})
+    except BudgetSpent:
+        # Without the stored series, do not risk replacing it; keep the old one.
+        history = None
+    documents = {'v26:coverage:cursor':{'value':(cursor+audited)%len(symbols)},
               'v26:coverage:diagnostic':summary,
               'v27:coverage:six_factor_provisional':six_summary,
               'v27:priority:six_factor_provisional':six_priority_snapshot,
               'v26:priority:partial':three_priority,
               'v27:coverage:rolling_observations':rolling,
               'v27:coverage:rolling':rolling['summary'],
-              'v27:coverage:daily_history':daily_history(get('v27:coverage:daily_history',{}),
-                                                          rolling['summary'],str(local_now().date()),
-                                                          full_pass=len(selected)==len(symbols))})
+              }
+    if history is not None:
+        documents['v27:coverage:daily_history'] = daily_history(history, rolling['summary'], str(local_now().date()),
+                                                               full_pass=audited == len(symbols))
+    # The write is bounded too (statement and lock timeout); if it is cancelled
+    # the step fails and the previous snapshot stays as it was.
+    remaining = publish_deadline - time.monotonic()
+    if remaining <= 0:
+        # Fail before writing: the step reports it and the old snapshot stays.
+        raise BudgetSpent('publish_budget')
+    put_many(documents, timeout_seconds=min(WRITE_SECONDS, remaining))
     return {**summary,'rolling':rolling['summary']}
 
 
