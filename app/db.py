@@ -98,8 +98,11 @@ def is_query_timeout(exc):
 def put_many(documents, timeout_seconds=None):
     """Publish related documents atomically, using one upsert per bounded batch.
 
-    With timeout_seconds the whole transaction, from connection checkout to
-    COMMIT, must finish inside that many seconds or it is rolled back."""
+    With timeout_seconds, connection checkout, every upsert and the start of
+    COMMIT must fall inside that many seconds; otherwise the transaction is
+    rolled back. PostgreSQL 16 disables statement_timeout before the commit
+    itself, so a slow commit is not bounded and its outcome can be unknown to
+    the caller; all documents still commit or roll back together."""
     if not documents:
         return
     deadline = _deadline(timeout_seconds)
@@ -119,7 +122,8 @@ def put_many(documents, timeout_seconds=None):
                 index_elements=[Document.key],
                 set_={'payload': statement.excluded.payload},
             ))
-        # COMMIT is a statement too: give it only what is left.
+        # Refuse to start COMMIT past the deadline. The commit itself is not
+        # bounded on PostgreSQL 16 (statement_timeout is off by then).
         _limit_statements(session, deadline)
 
 def get(key,default=None):
