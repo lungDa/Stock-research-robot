@@ -30,6 +30,60 @@ def metrics(r):
             "var95_daily":var,"cvar95_daily":max(var,es),"tail_samples":ceil(len(r)*.05)}
     return {**result,"tail_confidence":"limited" if len(r)<252 else "larger_sample_not_calibrated"} if all(isfinite(v) for v in result.values()) else None
 
+def _position_entry(p,x,symbol,now):
+    """Research one validated position. Return (value, sector, report, returns or None)."""
+    r=ResearchAgent().analyze(now=now,**x)
+    q=x["quote"]
+    if r["component_confidence"]["market"]!=100 or not num(q["price"]) or not 0<q["price"]<=1e7:raise ValueError("market")
+    value=p["quantity"]*q["price"]
+    sector=sector_evidence(p,symbol,now)
+    report={"research_version":r["evidence_version"],"input_digest":r["input_digest"],"confidence":r["confidence"],"financial_audit":r["financial_audit"],"downside_beta":r["defensive"].get("downside_beta")}
+    report["warnings"]=[]
+    audit=r["financial_audit"]
+    if sector=="unknown" and q["kind"]=="STOCK":report["warnings"].append("sector_unconfirmed")
+    if r["confidence"]<100:report["warnings"].append("research_coverage_insufficient")
+    if audit and (audit["conflicts"] or audit["invalid"] or audit["stale_sources"]):report["warnings"].append("financial_evidence_issue")
+    if audit and any(e["field"]=="eps" and e["value"]<0 and e["year"]==str(now.year-1) for e in r["annual_evidence"]):report["warnings"].append("negative_latest_annual_eps")
+    returns=None
+    if r["technical"]["complete"]:
+        bars=x["bars"]
+        s=pd.Series([b["close"] for b in bars],index=[b["date"] for b in bars],dtype=float)
+        ret=s.pct_change().dropna()
+        if metrics(ret) is not None:
+            returns=ret
+            report["metrics"]=metrics(ret)
+    return value,sector,report,returns
+
+def _limit_breaches(weights,sector_weights,exposure,limits):
+    breaches=[{"type":"single","symbol":k} for k,w in weights.items() if w>limits["single"]]
+    breaches += [{"type":"sector","sector":k} for k,w in sector_weights.items() if k!="unknown" and w>limits["sector"]]
+    breaches += [{"type":"underlying","symbol":k} for k,w in exposure["underlying"].items() if w>limits["single"]]
+    if sum(weights.values())>limits["equity"]:breaches.append({"type":"equity"})
+    return breaches
+
+def _portfolio_stats(series,values,weights,benchmark,taiex,now):
+    """Constant-weight portfolio metrics and correlation. Return (portfolio, correlation)."""
+    portfolio=None
+    correlation=None
+    if len(series)==len(values):
+        aligned=pd.concat(series,axis=1,join="inner")
+        if len(aligned)>=60 and all(list(s.index)==list(aligned.index) for s in series.values()):
+            combined=sum(aligned[k]*w for k,w in weights.items())
+            portfolio=metrics(combined)
+            if portfolio is not None:
+                portfolio["beta"]=market_beta(combined,benchmark)
+                portfolio["taiex_beta"]=taiex_beta(combined,taiex,now)
+            correlation={k:{j:correlation_value(aligned[k],aligned[j]) for j in aligned} for k in aligned}
+    return portfolio,correlation
+
+def _risk_grade(breaches,portfolio,exposure,sector_weights,reports,market,beta,weights):
+    if breaches:return "limit_breach"
+    if (portfolio is None or portfolio["samples"]<252 or exposure["unknown_weight"]>1e-8 or "unknown" in sector_weights
+            or any(r["liquidity"]["status"]!="available" for r in reports.values()) or market["level"] is None
+            or any(beta.get(k) is None or reports[k]["warnings"] for k in weights)):
+        return "incomplete"
+    return "within_configured_limits"
+
 class RiskAgent:
     def analyze(self, *, positions, now, cash=0, limits=None, benchmarks=None, taiex=None):
         if not isinstance(now,datetime) or now.utcoffset() is None or not isinstance(positions,list) or not 1<=len(positions)<=20 or not num(cash) or cash<0:
@@ -43,25 +97,8 @@ class RiskAgent:
             x=p["research"]
             symbol=x["symbol"]
             if symbol in values or p.get("currency")!="TWD" or not num(p.get("quantity")) or not 0<p["quantity"]<=1e9:raise ValueError("position")
-            r=ResearchAgent().analyze(now=now,**x)
-            q=x["quote"]
-            if r["component_confidence"]["market"]!=100 or not num(q["price"]) or not 0<q["price"]<=1e7:raise ValueError("market")
-            values[symbol]=p["quantity"]*q["price"]
-            sectors[symbol]=sector_evidence(p,symbol,now)
-            reports[symbol]={"research_version":r["evidence_version"],"input_digest":r["input_digest"],"confidence":r["confidence"],"financial_audit":r["financial_audit"],"downside_beta":r["defensive"].get("downside_beta")}
-            reports[symbol]["warnings"]=[]
-            audit=r["financial_audit"]
-            if sectors[symbol]=="unknown" and q["kind"]=="STOCK":reports[symbol]["warnings"].append("sector_unconfirmed")
-            if r["confidence"]<100:reports[symbol]["warnings"].append("research_coverage_insufficient")
-            if audit and (audit["conflicts"] or audit["invalid"] or audit["stale_sources"]):reports[symbol]["warnings"].append("financial_evidence_issue")
-            if audit and any(e["field"]=="eps" and e["value"]<0 and e["year"]==str(now.year-1) for e in r["annual_evidence"]):reports[symbol]["warnings"].append("negative_latest_annual_eps")
-            if r["technical"]["complete"]:
-                bars=x["bars"]
-                s=pd.Series([b["close"] for b in bars],index=[b["date"] for b in bars],dtype=float)
-                ret=s.pct_change().dropna()
-                if metrics(ret) is not None:
-                    series[symbol]=ret
-                    reports[symbol]["metrics"]=metrics(ret)
+            values[symbol],sectors[symbol],reports[symbol],returns=_position_entry(p,x,symbol,now)
+            if returns is not None:series[symbol]=returns
         total=sum(values.values())+cash
         if not isfinite(total) or total<=0:raise ValueError("total")
         weights={k:v/total for k,v in values.items()}
@@ -70,12 +107,7 @@ class RiskAgent:
         for p in positions:
             k=p["research"]["symbol"]
             reports[k]["liquidity"]=liquidity(p,values[k],now)
-        breaches=[{"type":"single","symbol":k} for k,w in weights.items() if w>limits["single"]]
-        breaches += [{"type":"sector","sector":k} for k,w in sector_weights.items() if k!="unknown" and w>limits["sector"]]
-        breaches += [{"type":"underlying","symbol":k} for k,w in exposure["underlying"].items() if w>limits["single"]]
-        if sum(weights.values())>limits["equity"]:breaches.append({"type":"equity"})
-        portfolio=None
-        correlation=None
+        breaches=_limit_breaches(weights,sector_weights,exposure,limits)
         beta={}
         market=market_snapshot(benchmarks,now,positions[0]['research']['documents'])
         benchmark=market.pop('series',None)
@@ -83,15 +115,7 @@ class RiskAgent:
             beta[k]=market_beta(s,benchmark)
             reports[k]['beta']=beta[k]
             reports[k]['taiex_beta']=taiex_beta(s,taiex,now)
-        if len(series)==len(values):
-            aligned=pd.concat(series,axis=1,join="inner")
-            if len(aligned)>=60 and all(list(s.index)==list(aligned.index) for s in series.values()):
-                combined=sum(aligned[k]*w for k,w in weights.items())
-                portfolio=metrics(combined)
-                if portfolio is not None:
-                    portfolio["beta"]=market_beta(combined,benchmark)
-                    portfolio["taiex_beta"]=taiex_beta(combined,taiex,now)
-                correlation={k:{j:correlation_value(aligned[k],aligned[j]) for j in aligned} for k in aligned}
+        portfolio,correlation=_portfolio_stats(series,values,weights,benchmark,taiex,now)
         # Static shocks, not forecasts. No assumption of ETF constituent look-through.
         stress={str(shock):sum(weights.values())*shock for shock in (-.10,-.20,-.30)}
         differentiated={str(shock):sum(weights[k]*max(-1,beta[k]*shock) for k in weights) for shock in (-.10,-.20,-.30)} if all(beta.get(k) is not None for k in weights) else None
@@ -100,7 +124,7 @@ class RiskAgent:
                 "evidence_version":digest,"as_of":now.isoformat(),"currency":"TWD","weights":weights,"cash_weight":cash/total,
                 "sector_weights":sector_weights,"sector_scope":"one_level_snapshot_lookthrough","exposure":exposure,"schema_version":2,"limits":limits,"breaches":breaches,
                 "positions":reports,"portfolio_metrics":portfolio,"stress_returns":stress,"beta_stress_returns":differentiated,"correlation":correlation,"market_risk":market,
-                "risk_grade":"limit_breach" if breaches else "incomplete" if portfolio is None or portfolio["samples"]<252 or exposure["unknown_weight"]>1e-8 or "unknown" in sector_weights or any(r["liquidity"]["status"]!="available" for r in reports.values()) or market["level"] is None or any(beta.get(k) is None or reports[k]["warnings"] for k in weights) else "within_configured_limits",
+                "risk_grade":_risk_grade(breaches,portfolio,exposure,sector_weights,reports,market,beta,weights),
                 "scope":"constant_weight_historical_simulation_not_actual_portfolio_performance"}
 
 # Existing market monitoring thresholds, copied as immutable snapshot defaults.
