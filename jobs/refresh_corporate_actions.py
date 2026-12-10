@@ -81,12 +81,11 @@ def run(symbols=None, max_requests=None, seconds=None):
         if not ordered:return {'state':'idle','action_requests':0}
         tier={s:(1 if s==market_symbol and s not in priority_set(priority,normalize) else 0) for s in ordered}
         # One batched read instead of one round trip per feed.
-        keys=[catalog_key(f) for f in CATALOG_FEEDS]+['annual:source:finmind']+[
+        keys=[catalog_key(f) for f in CATALOG_FEEDS]+[
             'corporate:feed:'+s+':'+f for s in ordered for f in SYMBOL_FEEDS]
         docs={}
         for offset in range(0,len(keys),80):docs.update(get_many(keys[offset:offset+80]))
         states={(s,f):docs.get('corporate:feed:'+s+':'+f) or {} for s in ordered for f in SYMBOL_FEEDS}
-        cooldown_until=(docs.get('annual:source:finmind') or {}).get('next_attempt',0)
         # Within each tier, feeds that failed in the last day go last, then the
         # oldest coverage and the least recent attempt go first, so a symbol
         # that keeps failing cannot starve the rest; failures wait an hour.
@@ -112,7 +111,7 @@ def run(symbols=None, max_requests=None, seconds=None):
             if time.monotonic()-started>seconds:stop_reason='time_budget';checked-=1;stale-=1;break
             # Another worker may pause FinMind while this one runs: re-read the
             # shared cooldown before each request.
-            if count:cooldown_until=(get('annual:source:finmind',{}) or {}).get('next_attempt',0)
+            cooldown_until=(get('annual:source:finmind',{}) or {}).get('next_attempt',0)
             if now < cooldown_until:stop_reason='source_cooldown';checked-=1;stale-=1;break
             # Corporate events may use at most CORPORATE_DAILY_SHARE of the shared
             # 100-request FinMind day, so other backfills keep a floor.
