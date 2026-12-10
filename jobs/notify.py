@@ -31,6 +31,13 @@ def run():
     init_db();deadline=time.monotonic()+95; now=time.time();day=local_now().date().isoformat()
     remaining=None
     sent=failed=unchanged=gaps=0
+    # Where the time budget goes, so a run that stops early can be diagnosed
+    # from the job log without production database access.
+    timing={'quote':0.0,'rating':0.0,'push':0.0};skipped={'no_fresh_quote':0,'pending_wait':0};checked=0
+    def report(status):
+        print({'status':status,'subscribers':len(users),'sent':sent,'failed':failed,'unchanged':unchanged,
+               'data_gaps':gaps,'checked':checked,'skipped':dict(skipped),
+               'seconds':{k:round(v,2) for k,v in timing.items()}})
     users=subscribed()
     for user in users:
         if not can_use_personal(user):continue
@@ -44,8 +51,9 @@ def run():
         for symbol in symbols:
             if time.monotonic()>deadline-20:
                 put(cursor_key,{'next_symbol':symbol,'at':time.time()})
-                print({'status':'budget_exhausted','subscribers':len(users),'sent':sent,'failed':failed,'unchanged':unchanged})
+                report('budget_exhausted')
                 return
+            checked+=1
             key='signal:state:'+user+':'+symbol;state=get(key,{})
             pending=state.get('pending')
             if pending and pending.get('grade')=='資料不足':
@@ -57,14 +65,15 @@ def run():
                 if pending['day']!=day or now-pending['created_at']>23*3600:
                     put(key,{'grade':pending['grade'],'config_hash':pending['config_hash'],'uncertain_delivery':True})
                     continue
-                if pending.get('blocked') or now-pending.get('last_attempt',0)<60:continue
+                if pending.get('blocked') or now-pending.get('last_attempt',0)<60:skipped['pending_wait']+=1;continue
             else:
-                d=cached_quote(symbol)
-                if not d or now-d.get('cached_at',0)>36*3600 or d.get('data_status')=='stale':continue
+                started=time.monotonic();d=cached_quote(symbol);timing['quote']+=time.monotonic()-started
+                if not d or now-d.get('cached_at',0)>36*3600 or d.get('data_status')=='stale':skipped['no_fresh_quote']+=1;continue
                 try:
-                    if not 0<=(local_now().date()-datetime.fromisoformat(d['date']).date()).days<=7:continue
-                except (KeyError,ValueError):continue
-                d=rated(d,user);grade=d['rating']['grade'];previous=state.get('grade')
+                    if not 0<=(local_now().date()-datetime.fromisoformat(d['date']).date()).days<=7:skipped['no_fresh_quote']+=1;continue
+                except (KeyError,ValueError):skipped['no_fresh_quote']+=1;continue
+                started=time.monotonic();d=rated(d,user);timing['rating']+=time.monotonic()-started
+                grade=d['rating']['grade'];previous=state.get('grade')
                 # A data gap is not a market signal: keep the last real grade and
                 # push nothing. A legacy 資料不足 baseline counts as no baseline.
                 if grade=='資料不足':
@@ -85,7 +94,7 @@ def run():
                     put(key,{'grade':grade,'config_hash':revision});continue
                 if remaining is None:remaining=quota()
                 if remaining<=5:
-                    print({'status':'quota_exhausted','sent':sent,'failed':failed,'unchanged':unchanged})
+                    report('quota_exhausted')
                     return
                 if not slot(user,day,c['daily_cap']):continue
                 pending={'day':day,'created_at':now,'retry_key':str(uuid.uuid4()),
@@ -93,9 +102,10 @@ def run():
                 state={**state,'pending':pending};put(key,state)
             if remaining is None:remaining=quota()
             if remaining<=5:
-                print({'status':'quota_exhausted','sent':sent,'failed':failed,'unchanged':unchanged})
+                report('quota_exhausted')
                 return
             pending['last_attempt']=time.time();put(key,{**state,'pending':pending});remaining-=1
+            started=time.monotonic()
             try:
                 receipt=push(user,pending['text'],pending['retry_key'])
                 entry={'grade':pending['grade'],'config_hash':pending['config_hash'],'sent_at':time.time()}
@@ -109,11 +119,13 @@ def run():
                     put(key,{**state,'pending':pending})
                 failed+=1
                 log.warning('單檔通知未確認，保留狀態；不新增重複訊息')
+            finally:
+                timing['push']+=time.monotonic()-started
 
         if next_symbol in symbols:put(cursor_key,{'next_symbol':None,'at':time.time()})
         if not symbols:
             remaining=nudge(user,day,now,remaining,c['daily_cap'],slot,push,deadline,local_now())
-    print({'status':'finished','subscribers':len(users),'sent':sent,'failed':failed,'unchanged':unchanged,'data_gaps':gaps})
+    report('finished')
 
 if __name__=='__main__':
     logging.basicConfig(level=logging.INFO);run()

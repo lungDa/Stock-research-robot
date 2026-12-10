@@ -98,3 +98,14 @@ def test_scan_rejects_demo_file_when_verified_universe_count_differs(monkeypatch
         scan.run()
     assert get('scan:latest') == {'fresh_count': 12}
     assert get('scan:last_failure')['state'] == 'universe_mismatch'
+
+
+def test_digest_summary_reports_where_the_time_went(monkeypatch, capsys):
+    notify=setup_signals(monkeypatch)
+    monkeypatch.setattr(notify,'push',lambda *args:None)
+    notify.run()
+    summary=capsys.readouterr().out.strip().splitlines()[-1]
+    import ast
+    result=ast.literal_eval(summary)
+    assert result['status']=='finished' and result['sent']==1 and result['checked']==1
+    assert set(result['seconds'])=={'quote','rating','push'} and result['skipped']=={'no_fresh_quote':0,'pending_wait':0}
