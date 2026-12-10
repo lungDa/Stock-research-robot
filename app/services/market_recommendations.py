@@ -138,21 +138,19 @@ def messages(report):
     round_ = report['round']
     summary = [
         f"股海燈塔｜個人排名 {report['slot_label']}",
-        f"行情日 {report['target_date']}（收盤，非即時）",
+        f"行情日 {report['target_date']}",
         f"可評估 {report['eligible']} 檔｜符合 {report['matched']} 檔｜列出 {len(items)} 檔",
-        "規則：必要條件全過並達買級，按分數取前 10；原條件無符合才放寬。",
     ]
     if round_:
-        summary.append(f"本次：原條件零檔符合，放寬至第 {round_} 輪。")
+        summary.append(f"放寬至第 {round_} 輪")
     missing_labels = {'TW': '上市', 'TWO': '上櫃'}
     missing = [missing_labels[m] for m in report.get('missing_markets', []) if m in missing_labels]
     if missing:
-        summary.append('未涵蓋市場：' + '、'.join(missing) + '（非全市場）。')
+        summary.append('未涵蓋市場：' + '、'.join(missing))
     elif report['universe_partial']:
-        summary.append('母體涵蓋不全，非全市場排名。')
+        summary.append('母體涵蓋不全')
     if not items:
-        summary.append('目前無可推薦個股，不湊名額。')
-    summary.append('研究用，非報酬預測。')
+        summary.append('目前無可推薦個股')
     result = ['\n'.join(summary)]
     for i, d in enumerate(items, 1):
         rating = d['rating']
@@ -160,7 +158,7 @@ def messages(report):
                f"{rating['grade']}｜分數 {rating['score']}｜完整度 {rating['coverage']}%\n"
                f"收盤日 {d['date']}｜TWD {d['price']:.2f}")
         if any(c['passed'] is None for c in rating['checks']):
-            row += '\n部分加分資料缺漏。'
+            row += '\n部分加分資料缺漏'
         result.append(row)
     if any(len(m) > 4900 for m in result):
         raise ValueError('排名訊息過長，停止發送')

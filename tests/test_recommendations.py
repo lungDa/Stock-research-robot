@@ -60,7 +60,8 @@ def test_summary_describes_zero_match_relaxation(eps,round_):
     text=m.messages(report)[0]
     assert report['round']==round_
     assert '為補足前10名' not in text
-    assert ('原條件零檔符合' in text)==bool(round_)
+    assert ('放寬至第' in text)==bool(round_)
+    assert '規則：' not in text and '非報酬預測' not in text
     if not report['items']:assert '目前無可推薦個股' in text
 
 def test_three_rounds_no_padding_missing_and_boolean_guards():
@@ -274,9 +275,9 @@ def test_compact_text_ranking_keeps_order_date_scope_and_missing_data_without_ru
               'eligible': 3, 'matched': 2, 'universe_partial': True, 'missing_markets': ['TWO'],
               'rules': [{'metric': 'eps_latest', 'threshold': 12345, 'enabled': True}]}
     heading, first, second = m.messages(report)
-    assert len(heading) < 230 and heading.count('規則：') == 1
+    assert len(heading) < 230 and '規則：' not in heading
     assert '行情日 2026-11-09' in heading and '放寬至第 1 輪' in heading
     assert '未涵蓋市場：上櫃' in heading and '12345' not in heading
     assert first.startswith('第1名｜測試甲（2412.TW）') and '部分加分資料缺漏' in first
     assert second.startswith('第2名｜測試乙（2330.TW）') and '缺漏' not in second
-    assert '非報酬預測' in heading and '非報酬' not in first + second
+    assert '非報酬' not in heading + first + second and '非即時' not in heading
