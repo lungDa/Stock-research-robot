@@ -24,6 +24,9 @@ def audit_scope(block):
         # Snapshot from before audited counts were recorded.
         return f"稽核 {block.get('stock_count')} 檔"
     if audited == 0:
+        if block.get('stopped_early'):
+            why = '資料庫查詢逾時' if block.get('stop_reason') == 'query_timeout' else '時間到'
+            return f'未稽核（母體 {universe} 檔；{why}，下次接續）'
         return f'未稽核（母體 {universe} 檔）'
     text = f'本次稽核 {audited} / 母體 {universe} 檔'
     if block.get('stopped_early'):

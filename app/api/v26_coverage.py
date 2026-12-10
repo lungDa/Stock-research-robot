@@ -11,6 +11,13 @@ router = APIRouter(prefix='/coverage', tags=['coverage'])
 MAX_AGE = 48 * 3600
 
 
+def ratio(value, denominator):
+    """A ratio only over a positive denominator; older snapshots stored 0 for 0/0."""
+    if type(denominator) not in (int, float) or denominator <= 0:
+        return None
+    return value
+
+
 @router.get('/summary')
 def summary(user=Depends(current_user)):
     diagnostic = get('v26:coverage:diagnostic', {}) or {}
@@ -44,7 +51,7 @@ def summary(user=Depends(current_user)):
             'fresh': six_fresh, 'stock_count': six.get('stock_count') if six_fresh else None,
             'known_items': six.get('known_items') if six_fresh else None,
             'expected_items': six.get('expected_items') if six_fresh else None,
-            'coverage_ratio': six.get('coverage_ratio') if six_fresh else None,
+            'coverage_ratio': ratio(six.get('coverage_ratio'), six.get('expected_items')) if six_fresh else None,
             'missing_by_factor': six.get('missing_by_factor') if six_fresh else None,
             'market_complete': six.get('market_complete') if six_fresh else None,
             'universe_symbols': six.get('universe_symbols') if six_fresh else None,
@@ -59,7 +66,8 @@ def summary(user=Depends(current_user)):
             'stock_count': diagnostic.get('market_symbols') if diagnostic_fresh else None,
             'known_fields': diagnostic.get('known_fields') if diagnostic_fresh else None,
             'expected_fields': diagnostic.get('expected_fields') if diagnostic_fresh else None,
-            'coverage_ratio': diagnostic.get('partial_coverage_ratio') if diagnostic_fresh else None,
+            'coverage_ratio': (ratio(diagnostic.get('partial_coverage_ratio'), diagnostic.get('expected_fields'))
+                               if diagnostic_fresh else None),
             'universe_symbols': diagnostic.get('universe_symbols') if diagnostic_fresh else None,
             'audited_symbols': diagnostic.get('audited_symbols') if diagnostic_fresh else None,
             'batch_complete': diagnostic.get('batch_complete') if diagnostic_fresh else None,

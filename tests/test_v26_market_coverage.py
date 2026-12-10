@@ -292,6 +292,79 @@ def test_early_stop_never_replaces_todays_whole_market_point(monkeypatch):
     assert [d['coverage_ratio_market'] for d in get('v27:coverage:daily_history')['days']] == [0.99]
 
 
+def test_publish_budget_spent_fails_before_writing(monkeypatch):
+    import pytest
+    import jobs.v26_market_coverage as cov
+    from app.db import get, put
+    _seed_universe(40)
+    put('v26:coverage:diagnostic', {'state': 'diagnostic', 'marker': 'previous'})
+    monkeypatch.setenv('COVERAGE_BATCH_LIMIT', 'all')
+    clock = Clock()
+    _install(monkeypatch, cov, clock)
+    real_get = cov.get_many
+    writes = []
+    def get_many(keys, timeout_seconds=None):
+        if keys == ['v27:coverage:daily_history']:
+            clock.now += cov.PUBLISH_SECONDS  # the history read used the whole window
+        return real_get(keys, timeout_seconds=timeout_seconds)
+    monkeypatch.setattr(cov, 'get_many', get_many)
+    monkeypatch.setattr(cov, 'put_many', lambda *a, **k: writes.append(1))
+    with pytest.raises(cov.BudgetSpent, match='publish_budget'):
+        cov.run()
+    assert writes == []
+    assert get('v26:coverage:diagnostic')['marker'] == 'previous'
+
+
+def test_cancelled_write_keeps_cursor_and_previous_snapshot(monkeypatch):
+    import pytest
+    import jobs.v26_market_coverage as cov
+    from app.db import get, put
+    _seed_universe(40)
+    put('v26:coverage:cursor', {'value': 7})
+    put('v26:coverage:diagnostic', {'state': 'diagnostic', 'marker': 'previous'})
+    monkeypatch.setenv('COVERAGE_BATCH_LIMIT', 'all')
+    _install(monkeypatch, cov, Clock())
+    def cancelled(documents, timeout_seconds=None):
+        raise _query_canceled()
+    monkeypatch.setattr(cov, 'put_many', cancelled)
+    with pytest.raises(Exception):
+        cov.run()
+    assert get('v26:coverage:cursor')['value'] == 7
+    assert get('v26:coverage:diagnostic')['marker'] == 'previous'
+
+
+def test_put_many_stops_before_a_statement_once_its_deadline_passed(monkeypatch):
+    import pytest
+    import app.db as db
+    db.put('deadline:key', {'v': 1})
+    times = iter([0.0, 10.0])  # deadline set at 0 s with 5 s; first statement checks at 10 s
+    monkeypatch.setattr('time.monotonic', lambda: next(times))
+    with pytest.raises(db.DeadlineExceeded):
+        db.put_many({'deadline:key': {'v': 2}}, timeout_seconds=5)
+    monkeypatch.undo()
+    assert db.get('deadline:key') == {'v': 1}
+    assert db.is_query_timeout(db.DeadlineExceeded())
+
+
+def test_old_snapshot_with_zero_denominator_reads_as_null():
+    import time
+    from app.db import put
+    from app.api.v26_coverage import summary
+    from app.ui.v26_coverage_dashboard import ratio_label
+    now = time.time()
+    put('v26:coverage:diagnostic', {'at': now, 'market_symbols': 0, 'known_fields': 0,
+                                    'expected_fields': 0, 'partial_coverage_ratio': 0})
+    put('v27:coverage:six_factor_provisional', {'at': now, 'stock_count': 0, 'known_items': 0,
+                                                'expected_items': 0, 'coverage_ratio': 0})
+    body = summary(user='u')
+    assert body['three_field_diagnostic']['coverage_ratio'] is None
+    assert body['six_factor_provisional']['coverage_ratio'] is None
+    assert ratio_label(body['six_factor_provisional']) == '無可計算資料'
+    put('v26:coverage:diagnostic', {'at': now, 'market_symbols': 5, 'known_fields': 0,
+                                    'expected_fields': 75, 'partial_coverage_ratio': 0})
+    assert summary(user='u')['three_field_diagnostic']['coverage_ratio'] == 0
+
+
 def test_dashboard_scope_never_calls_a_sample_the_population():
     from app.ui.v26_coverage_dashboard import audit_scope
     assert audit_scope({'audited_symbols': 0, 'universe_symbols': 2000}) == '未稽核（母體 2000 檔）'
@@ -301,6 +374,8 @@ def test_dashboard_scope_never_calls_a_sample_the_population():
     assert audit_scope({'stock_count': 80}) == '稽核 80 檔'
     assert '資料庫查詢逾時' in audit_scope({'audited_symbols': 16, 'universe_symbols': 20,
                                           'stopped_early': True, 'stop_reason': 'query_timeout'})
+    assert audit_scope({'audited_symbols': 0, 'universe_symbols': 20, 'stopped_early': True,
+                        'stop_reason': 'query_timeout'}) == '未稽核（母體 20 檔；資料庫查詢逾時，下次接續）'
 
 
 def test_seconds_budget_rejects_bad_values():

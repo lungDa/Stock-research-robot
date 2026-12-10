@@ -192,8 +192,9 @@ def run():
     # A rotating 80-stock sample can legitimately miss all newly updated stocks.
     # Verify the last cash-dividend worker's concrete writes separately, without
     # counting them twice or claiming the sample covers the entire market.
-    # Everything after the audit shares one publish window.
-    publish_deadline = max(time.monotonic(), deadline) + PUBLISH_SECONDS
+    # Everything after the audit shares one absolute publish window that starts
+    # now: it neither borrows unused audit time nor extends past an overrun.
+    publish_deadline = time.monotonic() + PUBLISH_SECONDS
     sample_deadline = min(publish_deadline - WRITE_SECONDS, time.monotonic() + 10)
     try:
         last_cash = bounded_read(['jobs:cash_dividends'], sample_deadline).get('jobs:cash_dividends', {})
@@ -282,7 +283,11 @@ def run():
                                                                full_pass=audited == len(symbols))
     # The write is bounded too (statement and lock timeout); if it is cancelled
     # the step fails and the previous snapshot stays as it was.
-    put_many(documents, timeout_seconds=max(1.0, min(WRITE_SECONDS, publish_deadline - time.monotonic())))
+    remaining = publish_deadline - time.monotonic()
+    if remaining <= 0:
+        # Fail before writing: the step reports it and the old snapshot stays.
+        raise BudgetSpent('publish_budget')
+    put_many(documents, timeout_seconds=min(WRITE_SECONDS, remaining))
     return {**summary,'rolling':rolling['summary']}
 
 

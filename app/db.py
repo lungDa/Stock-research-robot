@@ -53,27 +53,53 @@ def put(key,value):
     put_many({key: value})
 
 
-def _limit_statements(session, timeout_seconds):
-    """Bound every statement and lock wait of this transaction on PostgreSQL.
+class DeadlineExceeded(Exception):
+    """A bounded read or write ran out of time before it could start a statement."""
 
-    SET LOCAL ends with the transaction, so pooled connections keep no limit."""
-    if timeout_seconds is not None and engine.dialect.name == 'postgresql':
+
+def _limit_statements(session, deadline):
+    """Bound the next statement and lock wait to what is left before ``deadline``.
+
+    ``deadline`` is an absolute time.monotonic() value taken when the call
+    started, so connection checkout and pre-ping count against it; call again
+    before each statement (and before COMMIT) to keep the whole transaction
+    inside it. SET LOCAL ends with the transaction: pooled connections keep no
+    limit. On SQLite this only checks the deadline."""
+    if deadline is None:
+        return
+    import time
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise DeadlineExceeded('database deadline passed')
+    if engine.dialect.name == 'postgresql':
         from sqlalchemy import text
-        ms = max(1, int(timeout_seconds * 1000))
+        ms = max(1, int(remaining * 1000))
         session.execute(text('SET LOCAL statement_timeout = %d' % ms))
         session.execute(text('SET LOCAL lock_timeout = %d' % ms))
 
 
+def _deadline(timeout_seconds):
+    import time
+    return None if timeout_seconds is None else time.monotonic() + timeout_seconds
+
+
 def is_query_timeout(exc):
-    """True only for a PostgreSQL statement or lock timeout cancellation."""
+    """True for a deadline passed before a statement, or a PostgreSQL
+    statement/lock timeout cancellation."""
+    if isinstance(exc, DeadlineExceeded):
+        return True
     orig = getattr(exc, 'orig', None)
     return type(orig).__name__ in ('QueryCanceled', 'LockNotAvailable')
 
 
 def put_many(documents, timeout_seconds=None):
-    """Publish related documents atomically, using one upsert per bounded batch."""
+    """Publish related documents atomically, using one upsert per bounded batch.
+
+    With timeout_seconds the whole transaction, from connection checkout to
+    COMMIT, must finish inside that many seconds or it is rolled back."""
     if not documents:
         return
+    deadline = _deadline(timeout_seconds)
     if engine.dialect.name == 'postgresql':
         from sqlalchemy.dialects.postgresql import insert
     else:
@@ -83,13 +109,15 @@ def put_many(documents, timeout_seconds=None):
         for key, value in sorted(documents.items())
     ]
     with Session.begin() as session:
-        _limit_statements(session, timeout_seconds)
         for start in range(0, len(rows), 80):
+            _limit_statements(session, deadline)
             statement = insert(Document).values(rows[start:start + 80])
             session.execute(statement.on_conflict_do_update(
                 index_elements=[Document.key],
                 set_={'payload': statement.excluded.payload},
             ))
+        # COMMIT is a statement too: give it only what is left.
+        _limit_statements(session, deadline)
 
 def get(key,default=None):
     with Session() as s:
@@ -103,14 +131,15 @@ def claim(key,value):
     except IntegrityError: return False
 
 def get_many(keys, timeout_seconds=None):
-    """Read up to 80 documents. timeout_seconds bounds the query on PostgreSQL."""
+    """Read up to 80 documents; timeout_seconds bounds checkout plus the query."""
     from sqlalchemy import select
     keys=list(dict.fromkeys(keys))
     if len(keys)>80:raise ValueError('最多80個快取鍵')
     if not keys:
         return {}
+    deadline = _deadline(timeout_seconds)
     with Session() as s:
-        _limit_statements(s, timeout_seconds)
+        _limit_statements(s, deadline)
         return {r.key:json.loads(r.payload) for r in s.scalars(select(Document).where(Document.key.in_(keys)))}
 
 
