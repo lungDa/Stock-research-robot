@@ -55,7 +55,7 @@ def run(symbols=None):
                 delay=min(300*3**(attempts-1),3*3600) if attempts else 86400
                 put(key,{**old,'status':'failed','last_attempt':now,'next_attempt':now+delay,
                          'policy_version':POLICY_VERSION,'transient_failures':attempts,**detail})
-                return {'state':'failed','eps_requests':1,'symbol':symbol}
+                return {'state':'failed','eps_requests':1,'symbol':symbol,'error_code':detail['error_code']}
         return {'state':'cached','eps_requests':0}
 
 

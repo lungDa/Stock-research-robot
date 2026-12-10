@@ -15,6 +15,8 @@ permissions:
 concurrency:
   group: lighthouse-scan
   cancel-in-progress: false
+  # Keep waiting runs (up to 100); without this a later backfill replaces a pending Daily scan.
+  queue: max
 jobs:
   cash:
     runs-on: ubuntu-latest

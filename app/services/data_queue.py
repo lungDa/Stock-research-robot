@@ -30,10 +30,24 @@ def enqueue(symbol):
         return True
 
 
+def background_cap(source, cap):
+    """Lower a daily cap for background loops so foreground work keeps a reserve.
+
+    BACKGROUND_SOURCE_CAPS="mopsfin=36,finmind=70" only ever lowers the cap; it
+    cannot raise a provider limit. Malformed entries are ignored.
+    """
+    import os
+    for item in os.getenv('BACKGROUND_SOURCE_CAPS', '').split(','):
+        name, _, value = item.partition('=')
+        if name.strip() == source and value.strip().isascii() and value.strip().isdigit():
+            return min(cap, int(value.strip()))
+    return cap
+
+
 def source_slot(source, cap):
     from app.db import reserve_budget
     from app.services.freshness import local_now
-    return reserve_budget(source+':'+str(local_now().date()),cap)
+    return reserve_budget(source+':'+str(local_now().date()),background_cap(source,cap))
 
 
 def prioritize_missing(candidates, now=None, starvation_days=3):

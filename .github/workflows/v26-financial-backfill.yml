@@ -2,17 +2,19 @@ name: V2.6 Taiwan financial background backfill
 on:
   workflow_dispatch:
   schedule:
-    # Every 30 minutes UTC = every 30 minutes in Taiwan.
-    - cron: '0,30 * * * *'
+    # Every 30 minutes, offset from :00/:30 where GitHub drops the most scheduled runs.
+    - cron: '3,33 * * * *'
 permissions:
   contents: read
 concurrency:
   group: lighthouse-scan
   cancel-in-progress: false
+  # Keep waiting runs (up to 100); without this a later backfill replaces a pending Daily scan.
+  queue: max
 jobs:
   backfill:
     runs-on: ubuntu-latest
-    timeout-minutes: 11
+    timeout-minutes: 20
     env:
       DATABASE_URL: ${{ secrets.DATABASE_URL }}
       USER_TOKENS_JSON: ${{ secrets.USER_TOKENS_JSON }}
@@ -51,25 +53,18 @@ jobs:
         if: steps.window.outputs.run != 'false'
         timeout-minutes: 2
         run: python -m jobs.v26_universe_audit
-      - name: Update partial market completeness diagnostic
+      - name: Update whole-market completeness diagnostic (fixed denominator)
         if: steps.window.outputs.run != 'false'
-        timeout-minutes: 2
+        timeout-minutes: 3
         continue-on-error: true
+        env:
+          COVERAGE_BATCH_LIMIT: all
         run: python -m jobs.v26_market_coverage
-      - name: Refresh official annual EPS and ROE (bounded)
+      # GitHub runs only a few of the half-hourly triggers, so each run repeats
+      # the same bounded batches until a source stops progressing or 10 minutes
+      # pass. Each batch takes and releases its own DB lease and checkpoint.
+      # Background caps keep 12/48 MOPS and 30/100 FinMind daily requests free.
+      - name: Backfill official EPS/ROE, cash dividends and annual fundamentals (looped)
         if: steps.window.outputs.run != 'false'
-        timeout-minutes: 2
-        env:
-          MOPS_MARKET_BATCH: '1'
-        run: python -m jobs.refresh_tw_financials
-      - name: Refresh annual cash dividend totals (bounded)
-        if: steps.window.outputs.run != 'false'
-        timeout-minutes: 2
-        run: python -m jobs.refresh_cash_dividends
-      - name: Refresh missing free annual fundamentals (two bounded requests)
-        if: steps.window.outputs.run != 'false'
-        timeout-minutes: 2
-        env:
-          ANNUAL_UNIVERSE_BATCH: '1'
-          ANNUAL_REQUIRE_VERIFIED_MARKET: '1'
-        run: python -m jobs.refresh_step annual
+        timeout-minutes: 11
+        run: python -m jobs.backfill_loop --seconds 600 tw_financials cash_dividends annual

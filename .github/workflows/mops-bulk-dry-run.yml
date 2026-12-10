@@ -1,0 +1,25 @@
+name: MOPS bulk dry run (no database)
+# Diagnostic: downloads and parses the MOPS summary reports from GitHub's
+# network and prints field counts and samples. Never touches the database.
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install --disable-pip-version-check -r requirements-worker.txt
+      - name: Dry run (fetch + parse only, no database)
+        env:
+          DATABASE_URL: sqlite:////tmp/unused.db
+        run: python -m jobs.refresh_mops_bulk --dry-run --seconds 600 --max-requests 60 | tee /tmp/dry.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dry-run
+          path: /tmp/dry.json

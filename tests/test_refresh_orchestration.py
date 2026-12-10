@@ -9,6 +9,8 @@ def test_step_timeout_is_recorded_and_later_steps_continue():
          patch.object(refresh_data, "STEP_TIMEOUT", 1), \
          patch.object(refresh_data, "init_db"), \
          patch.object(refresh_data, "put") as put, \
+         patch.object(refresh_data, "put_many") as put_many, \
+         patch.object(refresh_data, "get", return_value={}), \
          patch.object(refresh_data, "leased") as leased, \
          patch.object(refresh_data.subprocess, "run", side_effect=[
              subprocess.TimeoutExpired("one", 1),
@@ -23,7 +25,8 @@ def test_step_timeout_is_recorded_and_later_steps_continue():
     assert result["state"] == "partial"
     assert result["steps"]["one"]["state"] == "timeout"
     assert result["steps"]["two"]["state"] == "finished"
-    assert put.call_count >= 4
+    # Progress is persisted at start, after every step and at the end.
+    assert put.call_count + put_many.call_count >= 4
 
 def test_busy_is_not_reported_as_success():
     from contextlib import contextmanager

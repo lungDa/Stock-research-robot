@@ -13,6 +13,8 @@ RETENTION={
     'annual:query_minute:':2*86400,'annual:query_day:':3*86400,
     'annual:enqueue_symbol:':86400,'budget:':3*86400,
     'signal:slot:':7*86400,'event:':30*86400,'annual:request:':0,
+    # LINE events left unanswered (reply token long expired); drop message text.
+    'line:queue:':3600,
     'watch_digest:outbox:':7*86400,'recommendations:outbox:':7*86400,'four_rankings:outbox:':7*86400,
     RANKING_ACCEPTANCE_PREFIX:30*86400,
     GITHUB_RANKING_LATEST_PREFIX:30*86400,

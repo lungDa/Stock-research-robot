@@ -190,3 +190,14 @@ def test_background_annual_market_rejects_demo_csv_when_registry_unverified(monk
     result=job.run()
     assert result['reason']=='no_symbols'
     loader.assert_not_called()
+
+
+def test_whole_market_pass_gives_fixed_denominator_and_daily_point(monkeypatch):
+    from jobs import v26_market_coverage as job
+    symbols=seed_registry(tuple(str(c) for c in range(1000,1090)),('6488',))
+    monkeypatch.setenv('COVERAGE_BATCH_LIMIT','all')
+    rolling=job.run()['rolling']
+    assert rolling['audited_symbols']==len(symbols) and rolling['market_complete']
+    assert rolling['verified'] is False and get('v26:coverage:verified') is None
+    days=get('v27:coverage:daily_history')['days']
+    assert len(days)==1 and set(days[0]['markets'])=={'TW','TWO'}

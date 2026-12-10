@@ -56,7 +56,9 @@ def notify_unavailable(events, message):
     return not failed
 
 
-def deliver(events):
+def deliver(events, notified=None):
+    """Reply to each event. notified, if given, collects ids already answered
+    with a failure notice, so callers do not retry an event whose token is used."""
     failed = False
     for event in events:
         if not supported(event):
@@ -103,6 +105,10 @@ def deliver(events):
         except Exception as exc:
             report(stage, exc)
             failed = True
+            if sent and notified is not None:
+                notified.append(event['webhookEventId'])  # reply accepted; only bookkeeping failed
             if stage in ('event_storage', 'response_storage') and not sent:
-                notify_unavailable([event], COMMAND_FAILED if started or stage == 'response_storage' else UNAVAILABLE)
+                if notify_unavailable([event], COMMAND_FAILED if started or stage == 'response_storage' else UNAVAILABLE):
+                    if notified is not None:
+                        notified.append(event['webhookEventId'])
     return not failed

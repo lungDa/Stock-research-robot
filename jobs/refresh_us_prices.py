@@ -3,6 +3,8 @@ import os,re,time
 from datetime import timedelta
 from app.db import init_db,get,put
 from app.providers.bounded_http import fetch_json
+from app.providers.finmind_batch import SourceRejected
+from app.providers.source_errors import describe
 from app.providers.annual_free import FINMIND
 from app.providers.us_daily import parse
 from app.services.accounts import member_users
@@ -32,7 +34,7 @@ def _run():
     if not symbols:
         print('US日線：沒有指定美股，略過。')
         return {'state':'finished','reason':'no_us_symbols','us_price_requests':0,'us_price_updated':0}
-    cursor=get('usdaily:cursor',{'value':0})['value']%len(symbols);count=0;updated=0;failures=0
+    cursor=get('usdaily:cursor',{'value':0})['value']%len(symbols);count=0;updated=0;failures=0;failure_details=[]
     for offset in range(len(symbols)):
         if count>=2 or now<get('annual:source:finmind',{}).get('next_attempt',0):break
         i=(cursor+offset)%len(symbols);symbol=symbols[i]
@@ -48,7 +50,7 @@ def _run():
                 headers={'Authorization':'Bearer '+token},max_bytes=262144,seconds=6)
             if payload.get('status')!=200:
                 put('annual:source:finmind',{'next_attempt':now+86400})
-                raise ValueError('source rejected')
+                raise SourceRejected(payload.get('status'))
             previous=get('quote:'+symbol,{})
             annual=get('annual:shared:'+symbol,{}).get('rows',{})
             if previous.get('kind') not in ('STOCK','ETF') and any(r.get('provenance')=='SEC_10K' for r in annual.values()):
@@ -57,11 +59,12 @@ def _run():
             put('usdaily:quote:'+symbol,data);updated+=1
         except Exception as exc:
             failures+=1
+            failure_details.append({'error_code':describe(exc,'美股日線')['error_code']})
             code=getattr(getattr(exc,'response',None),'status_code',None)
             if code in (401,403,429):put('annual:source:finmind',{'next_attempt':now+86400})
             print('US日線未完成：'+symbol+'；保留舊快取，隔日再試。')
     result={'state':'partial' if failures else 'finished','us_price_requests':count,
-            'us_price_updated':updated,'failed_feeds':failures}
+            'us_price_updated':updated,'failed_feeds':failures,'failure_details':failure_details}
     print(result)
     return result
 

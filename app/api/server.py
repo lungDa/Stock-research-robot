@@ -1,4 +1,4 @@
-import asyncio,json,logging,time
+import asyncio,json,logging,os,time
 from fastapi import FastAPI,Depends,HTTPException,Request,BackgroundTasks,Query
 from pydantic import BaseModel,Field
 from app.db import init_db,get,put
@@ -15,7 +15,20 @@ async def lifespan(app):
     settings.users  # 設定錯誤在啟動時顯示
     from app.day_trader.admin_bootstrap import provision_designated_admin_from_env
     provision_designated_admin_from_env()
+    # Reply to LINE events a stopped instance stored but had not answered yet.
+    from app.channels.webhook_queue import pending_ids,process,watch_after_start
+    leftover=await asyncio.to_thread(pending_ids)
+    drainer=asyncio.create_task(asyncio.to_thread(process,leftover)) if leftover else None
+    # During a deploy the old instance can stop mid-reply after this one
+    # started; check the queue for one minute only (disabled under tests).
+    import threading
+    stop=threading.Event()
+    watcher=(asyncio.create_task(asyncio.to_thread(watch_after_start,stop))
+             if os.getenv('LINE_QUEUE_STARTUP_WATCH','1')=='1' else None)
     yield
+    stop.set()
+    if watcher:await asyncio.wait({watcher},timeout=5)
+    if drainer:await asyncio.wait({drainer},timeout=5)
 app=FastAPI(title='股海燈塔 API',lifespan=lifespan)
 from app.api.v26_coverage import router as coverage_router
 app.include_router(coverage_router)
@@ -242,14 +255,23 @@ def scan(user=Depends(current_user)):
         report=rated_report(report,user)
     return report
 @app.post('/line/webhook')
-async def webhook(request:Request):
+async def webhook(request:Request,background_tasks:BackgroundTasks):
     body=await request.body()
     if not line.verify(body,request.headers.get('x-line-signature','')): raise HTTPException(401,'invalid signature')
     try: events=json.loads(body).get('events',[])
     except (ValueError,AttributeError): raise HTTPException(400,'invalid JSON')
     if not isinstance(events,list):raise HTTPException(400,'invalid events')
-    from app.channels.webhook import deliver
-    if not await asyncio.to_thread(deliver,events):raise HTTPException(503,'retry later')
+    # LINE times out after 2 seconds: store the events, answer 200, then reply
+    # from a background thread within the reply token's one-minute window.
+    from app.channels.webhook_queue import enqueue,process
+    try:
+        ids=await asyncio.to_thread(enqueue,events)
+    except Exception as exc:
+        from app.channels.webhook import report,notify_unavailable,UNAVAILABLE
+        report('queue_storage',exc)
+        await asyncio.to_thread(notify_unavailable,events,UNAVAILABLE)
+        raise HTTPException(503,'retry later')
+    if ids:background_tasks.add_task(process,ids)
     return {'ok':True}
 
 @app.get('/strategy')

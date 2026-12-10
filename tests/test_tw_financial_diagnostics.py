@@ -72,11 +72,11 @@ def test_download_and_parse_stages_are_distinct(monkeypatch,route,body,stage):
 def test_storage_failure_is_not_misreported_as_parse_failure(monkeypatch):
     seed_metadata()
     monkeypatch.setattr(job,'request',Mock(return_value=payload()))
-    real_put=job.put
-    def fail_write(key,value):
-        if key=='financial:official:6488.TWO':raise RuntimeError(SECRET)
-        return real_put(key,value)
-    monkeypatch.setattr(job,'put',fail_write)
+    real_put=job.put_many_leased
+    def fail_write(documents,key,owner):
+        if 'financial:official:6488.TWO' in documents:raise RuntimeError(SECRET)
+        return real_put(documents,key,owner)
+    monkeypatch.setattr(job,'put_many_leased',fail_write)
     result=job.run(['6488.TWO'],max_requests=1)
     assert result['failures'][0]['stage']=='年度eps寫入'
     assert result['failures'][0]['error_code']=='storage'

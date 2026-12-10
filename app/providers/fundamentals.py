@@ -22,6 +22,47 @@ for sector in ('basi', 'bd', 'fh', 'ins', 'mim'):
               ('TWO', 'eps', OTC+'mopsfin_t187ap06_O_'+sector)]
 
 
+# TPEx publishes these income-statement sectors even when no OTC company
+# belongs to them (observed 2026-12: banks, financial holdings, insurance,
+# other). Each then returns one row where everything except the report date
+# is blank. The same endpoints with an 'A' suffix behave identically.
+TPEX_EMPTY_SECTORS = ('basi', 'fh', 'ins', 'mim')
+_DATE_KEYS = ('Date', '出表日期')
+_PLACEHOLDER_HEADERS = (('SecuritiesCompanyCode', '公司代號'), ('CompanyName', '公司名稱'),
+                        ('Year', '年度'), ('Season', '季別'),
+                        ('基本每股盈餘（元）', '基本每股盈餘(元)'))
+
+
+def tpex_empty_sector(url):
+    return any(url in (OTC+'mopsfin_t187ap06_O_'+s, OTC+'mopsfin_t187ap06_O_'+s+'A')
+               for s in TPEX_EMPTY_SECTORS)
+
+
+def is_empty_placeholder(payload, url):
+    """True only for a complete official 'no companies' response.
+
+    Header presence is checked directly (not through pick(), which treats a
+    missing header like a blank value), so a renamed or removed column still
+    surfaces as a format failure instead of being hidden as an empty sector.
+    """
+    if not tpex_empty_sector(url) or not payload.get('complete'):
+        return False
+    records = payload.get('records')
+    if not isinstance(records, list) or len(records) != 1 or not isinstance(records[0], dict):
+        return False
+    row = records[0]
+    dates = [row[key] for key in _DATE_KEYS if key in row]
+    if len(dates) != 1:
+        return False
+    try:
+        trading_date(dates[0])
+    except (ValueError, TypeError):
+        return False
+    if not all(any(key in row for key in aliases) for aliases in _PLACEHOLDER_HEADERS):
+        return False
+    return all(value == '' for key, value in row.items() if key not in _DATE_KEYS)
+
+
 def pick(row, *keys):
     def canonical(value):return re.sub(r'\s+','',unicodedata.normalize('NFKC',str(value)))
     wanted={canonical(key) for key in keys}

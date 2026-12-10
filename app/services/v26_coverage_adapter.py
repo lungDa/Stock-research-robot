@@ -14,6 +14,8 @@ PREFIXES = ('financial:official:', 'annual:shared:', 'eps:official:',
 FIELDS = ('eps', 'roe_pct', 'fcf', 'revenue_cagr',
           'cash_yield_pct', 'cash_dividend_years')
 CODE = re.compile(r'^\d{4}\.(TW|TWO)$')
+# Full-year revenue: four summed quarters, or the Q4 year-to-date report.
+REVENUE_BASES = ('sum_four_reported_quarters', 'reported_Q4_year_to_date')
 
 
 def _source(row, field):
@@ -55,7 +57,18 @@ def _record(row, field, year):
                 and meta.get('unit')=='TWD' and str(meta.get('url','')).startswith('https://')
                 and meta.get('period_start')==f'{year}-01-01' and meta.get('period_end')==f'{year}-12-31'
                 and meta.get('basis') in ('reported_full_year_cash_dividend_outflow','reported_Q4_year_to_date_cash_dividend_outflow')):
-            return {'value':value,'year':year,'source_url':meta['url'],'unit':'TWD','period_end':meta['period_end']}
+            return {'value':value,'year':year,'source_url':meta['url'],'unit':'TWD','period_end':meta['period_end'],
+                    'dividend_basis':meta['basis']}
+        # A resolved (AGM-approved, or board-approved interim) cash dividend
+        # per share whose periods tile the fiscal year also observes the year.
+        meta=_source(row,'cash_dividend_per_share')
+        value=row.get('cash_dividend_per_share')
+        if (type(value) in (int,float) and math.isfinite(value) and value>=0
+                and meta.get('unit')=='TWD_PER_SHARE' and str(meta.get('url','')).startswith('https://')
+                and meta.get('period_start')==f'{year}-01-01' and meta.get('period_end')==f'{year}-12-31'
+                and meta.get('basis')=='resolved_cash_dividend_for_fiscal_year'):
+            return {'value':value,'year':year,'source_url':meta['url'],'unit':'TWD_PER_SHARE','period_end':meta['period_end'],
+                    'dividend_basis':'resolved_cash_dividend_for_fiscal_year'}
         return None
     if field == 'fcf' and row.get('fcf') is None:
         return _derived_fcf(row, year)
@@ -94,7 +107,7 @@ def from_documents(symbol, documents, current_year=None):
                 meta=_source(row,'revenue');value=row.get('revenue')
                 if (type(value) in (int,float) and math.isfinite(value) and value>=0
                         and meta.get('unit')=='TWD' and str(meta.get('url','')).startswith('https://')
-                        and meta.get('basis')=='sum_four_reported_quarters'
+                        and meta.get('basis') in REVENUE_BASES
                         and meta.get('period_start')==f'{year}-01-01'
                         and meta.get('period_end')==f'{year}-12-31'):
                     revenues.setdefault(year,(value,meta['url'],meta.get('provenance')))

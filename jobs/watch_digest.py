@@ -8,6 +8,7 @@ from app.services.freshness import local_now
 from app.services.market_recommendations import is_session
 from app.services.watchlist import subscribed, watches
 from jobs.recommend import deliver
+from app.services.grade_text import grade_text
 
 
 def report(user, day, symbols, rows=None):
@@ -29,7 +30,7 @@ def report(user, day, symbols, rows=None):
             if isinstance(close, (int, float)) and math.isfinite(close) and close > 0:
                 change = f'{(price / close - 1) * 100:+.2f}%'
         age_note = '（舊行情／待更新）' if symbol.endswith(('.TW','.TWO')) and (date != str(day) or row.get('data_status') == 'stale') else ''
-        lines.append(f"{row.get('name', symbol)}（{symbol}）｜{row.get('currency', '')} {price:.2f}｜{change}｜{row['rating']['grade']}｜{date}{age_note}")
+        lines.append(f"{row.get('name', symbol)}（{symbol}）｜{row.get('currency', '')} {price:.2f}｜{change}｜{grade_text(row)}｜{date}{age_note}")
     if not symbols:
         lines.append('目前沒有追蹤標的。')
     lines.append('行情日期依各標的列示；規則評級非報酬預測。')

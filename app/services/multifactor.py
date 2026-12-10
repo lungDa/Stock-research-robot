@@ -97,6 +97,13 @@ def annual_rows(user,symbol,documents=None):
             current[field]=row[field]
             current.setdefault('field_sources',{})[field]=copy.deepcopy(source)
             if field=='eps' and 'notes' in current:current['notes']=[n for n in current['notes'] if 'EPS未直接' not in n]
+        # MOPS all-market summaries: fill absent revenue / resolved cash
+        # dividends only; existing and personal values keep priority.
+        for field in ('revenue','cash_dividend_per_share'):
+            if field not in row or current.get(field) is not None or current.get('currency') not in (None,'TWD'):continue
+            if not current:current.update({k:v for k,v in row.items() if k not in ('eps','roe_pct','revenue','cash_dividend_per_share','field_sources')})
+            current[field]=row[field]
+            current.setdefault('field_sources',{})[field]=copy.deepcopy(row.get('field_sources',{}).get(field,{}))
     # Automatic paid-dividend backup fills absent fields only; personal values
     # retain priority, and a confirmed zero is never treated as missing.
     for year,row in read('cashflow:official:'+symbol,{}).get('rows',{}).items():
@@ -127,7 +134,16 @@ def value_for(data,rows,metric,years,today,*,market_check=None):
         if metric=='dividend_streak':
             # A directly reported paid common-dividend total also proves a year
             # paid dividends. A declared dividend never qualifies as paid.
-            vals=[r.get('cash_dividend_per_share',r.get('cash_dividends_paid')) for r in selected]
+            # The per-share dividend keeps priority, except a MOPS fiscal-year
+            # resolution (AGM/board-final, not yet a payment) yields to a
+            # paid total reported for the same year.
+            def paid_or_resolved(r):
+                paid=r.get('cash_dividends_paid')
+                basis=(r.get('field_sources') or {}).get('cash_dividend_per_share',{}).get('basis')
+                if basis=='resolved_cash_dividend_for_fiscal_year' and type(paid) in (int,float) and math.isfinite(paid):
+                    return paid
+                return r.get('cash_dividend_per_share',paid)
+            vals=[paid_or_resolved(r) for r in selected]
             if not all(type(v) in (int,float) and math.isfinite(v) for v in vals):vals=None
             return None if vals is None else sum(1 for _ in _positive_prefix(vals))
         key={'eps_latest':'eps','eps_avg':'eps','yield_avg':'cash_yield_pct','roe_avg':'roe_pct','revenue_cagr':'revenue'}.get(metric)
@@ -265,7 +281,7 @@ def _annual_state(symbol,documents):
     return {k:shared[k] for k in ('updated_at','status','notes') if k in shared}
 
 def _rating_keys(items,user):
-    from app.providers.corporate_actions import FEEDS
+    from app.providers.corporate_actions import state_keys
     keys=['strategy:'+user]+['annual:'+user+':'+d['symbol'] for d in items]
     keys+=['annual:shared:'+d['symbol'] for d in items]
     keys+=['cashflow:official:'+d['symbol'] for d in items if d['symbol'].endswith(('.TW','.TWO'))]
@@ -276,7 +292,7 @@ def _rating_keys(items,user):
     keys+=['annual:query_result:'+d['symbol'] for d in items]
     markets={d['symbol'].rsplit('.',1)[-1] for d in items if d['symbol'].endswith(('.TW','.TWO'))}
     keys+=['fundamentals:index:'+market for market in sorted(markets)]+['annual:source:finmind','annual:source:sec','annual:source:mopsfin']
-    keys+=['corporate:feed:'+d['symbol']+':'+feed for d in items if d['symbol'].endswith(('.TW','.TWO')) for feed in FEEDS]
+    keys+=[k for d in items if d['symbol'].endswith(('.TW','.TWO')) for k in state_keys(d['symbol'])]
     return list(dict.fromkeys(keys))
 
 

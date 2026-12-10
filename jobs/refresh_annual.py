@@ -16,6 +16,11 @@ PERIOD_SCHEMA=1
 TW_EPS_SCHEMA=1
 
 
+# Only FinMind's structurally valid empty array (status 200, data == []).
+# SEC empties stay contract failures: sec_records() cannot tell a missing
+# concept from a malformed payload.
+NO_DATA_ERRORS={'No source data; retain old snapshot'}
+
 def compact(dataset, records, code):
     # Persist only needed columns; do not cache the full financial statements.
     if not isinstance(records,list): raise ValueError('Invalid data array')
@@ -47,14 +52,8 @@ def run(symbols=None,max_requests=8,seconds=48,query=False):
         return result
 
 
-def _run(symbols=None,max_requests=8,seconds=48,query=False):
-    started=time.monotonic(); now=time.time(); today=local_now().date()
-    token=os.getenv('FINMIND_TOKEN','').strip()
-    sec_agent=os.getenv('SEC_USER_AGENT','').strip()
-    if sec_agent and not re.search(r'[^\s@]+@[^\s@]+\.[^\s@]+',sec_agent):
-        print('年度資料：SEC_USER_AGENT須包含維護者聯絡Email；本次不請求SEC。')
-        sec_agent=''
-    max_requests=max(1,min(int(max_requests),8));seconds=max(1,min(float(seconds),48))
+def _collect_symbols(symbols, now):
+    """Explicit symbols, or watches + ANNUAL_SYMBOLS + requests + optional market batch."""
     explicit=symbols is not None
     symbols=([normalize(s) for s in symbols] if explicit else list(dict.fromkeys(normalize(s) for u in member_users() for s in watches(u))))
     # Optional operator-selected symbols allow bootstrapping before adding watches.
@@ -91,9 +90,11 @@ def _run(symbols=None,max_requests=8,seconds=48,query=False):
             for s in batch:
                 if s not in symbols:
                     symbols.append(s)
-    if not symbols:
-        print('年度資料：尚無追蹤清單或可用市場母體，略過。')
-        return {'state':'partial','reason':'no_symbols','annual_requests':0,'updated_symbols':0,'failed_feeds':0}
+    return symbols
+
+
+def _eligible_symbols(symbols):
+    """Drop ETF/fund and non 4-digit Taiwan codes; return (sorted symbols, quotes)."""
     # FinMind company financial statements are not applicable to ETF/fund
     # securities or alphanumeric exchange codes. Keep ordinary 4-digit shares.
     quotes={}
@@ -110,9 +111,10 @@ def _run(symbols=None,max_requests=8,seconds=48,query=False):
             return False
         return True
     symbols = [symbol for symbol in symbols if eligible(symbol)]
-    if not symbols:
-        return {'annual_requests': 0, 'updated_symbols': 0, 'failed_feeds': 0, 'state': 'no_eligible_symbols'}
-    symbols=sorted(symbols)
+    return sorted(symbols), quotes
+
+
+def _build_tasks(symbols, quotes, token, sec_agent):
     # Cursor across symbol/feed pairs prevents one slow company starving others.
     tasks=[]
     for s in symbols:
@@ -121,6 +123,25 @@ def _run(symbols=None,max_requests=8,seconds=48,query=False):
         elif '.' not in s and sec_agent:
             quote=quotes.get('quote:'+s,{})
             if quote.get('kind')!='ETF':tasks.extend((s,m) for m in SEC_CONCEPTS)
+    return tasks
+
+
+def _run(symbols=None,max_requests=8,seconds=48,query=False):
+    started=time.monotonic(); now=time.time(); today=local_now().date()
+    token=os.getenv('FINMIND_TOKEN','').strip()
+    sec_agent=os.getenv('SEC_USER_AGENT','').strip()
+    if sec_agent and not re.search(r'[^\s@]+@[^\s@]+\.[^\s@]+',sec_agent):
+        print('年度資料：SEC_USER_AGENT須包含維護者聯絡Email；本次不請求SEC。')
+        sec_agent=''
+    max_requests=max(1,min(int(max_requests),8));seconds=max(1,min(float(seconds),48))
+    symbols=_collect_symbols(symbols, now)
+    if not symbols:
+        print('年度資料：尚無追蹤清單或可用市場母體，略過。')
+        return {'state':'partial','reason':'no_symbols','annual_requests':0,'updated_symbols':0,'failed_feeds':0}
+    symbols, quotes=_eligible_symbols(symbols)
+    if not symbols:
+        return {'annual_requests': 0, 'updated_symbols': 0, 'failed_feeds': 0, 'state': 'no_eligible_symbols'}
+    tasks=_build_tasks(symbols, quotes, token, sec_agent)
     if not tasks:
         tw_count=sum(s.endswith(('.TW','.TWO')) for s in symbols)
         us_count=sum('.' not in s for s in symbols)
@@ -137,7 +158,7 @@ def _run(symbols=None,max_requests=8,seconds=48,query=False):
     # Network time budget starts after market/watchlist discovery and task construction.
     # Otherwise slow database reads can consume the entire budget before the first HTTP request.
     started=time.monotonic()
-    count=0; touched=set(); failures=0
+    count=0; touched=set(); failures=0; failure_codes=[]
     skipped_source_cooldown=0; skipped_feed_cooldown=0; skipped_budget=0
     def download(url,params=None,headers=None):
         nonlocal count, skipped_budget
@@ -241,6 +262,10 @@ def _run(symbols=None,max_requests=8,seconds=48,query=False):
             break
         except Exception as exc:
             failures+=1
+            from app.providers.source_errors import describe
+            # A valid FinMind response with no rows (new listing, ETF)
+            # is a data gap, not a format failure; it still shows as a warning.
+            failure_codes.append('no_data' if str(exc) in NO_DATA_ERRORS else describe(exc,'年度資料')['error_code'])
             code=getattr(exc,'status',None) or getattr(getattr(exc,'response',None),'status_code',None)
             if code in (401,403,429):
                 source_states['annual:source:'+source]={'next_attempt':now+86400}
@@ -255,6 +280,7 @@ def _run(symbols=None,max_requests=8,seconds=48,query=False):
             print('年度資料來源未完成：'+symbol+' / '+feed+'；保留舊快取並冷卻一天。')
     if next_cursor!=cursor or scanned:put(cursor_key,{'value':next_cursor})
     summary={'annual_requests':count,'updated_symbols':len(touched),'failed_feeds':failures,
+        'failure_details':[{'error_code':c} for c in failure_codes[:20]],
         'skipped_source_cooldown':skipped_source_cooldown,
         'skipped_feed_cooldown':skipped_feed_cooldown,
         'skipped_budget':skipped_budget,'scanned_tasks':scanned,'total_tasks':len(tasks),
