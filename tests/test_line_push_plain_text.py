@@ -47,9 +47,7 @@ def test_scheduled_brief_drops_notes_but_interactive_reply_keeps_them(monkeypatc
     monkeypatch.setattr(assistant, 'personal_ratings', lambda user: [])
     assert assistant.summary('U', notes=False) == '已追蹤2檔，還沒有行情快取。'
     assert '下一次排程' in assistant.summary('U')
+    monkeypatch.setattr(assistant, 'watches', lambda user: [])
+    assert assistant.summary('U', notes=False) == '你還沒有追蹤標的。'
+    assert '可直接說' in assistant.summary('U')
 
-
-def test_admin_login_alert_drops_rule_note_keeps_security_action(monkeypatch):
-    import app.day_trader.login_alerts as alerts
-    source = open(alerts.__file__, encoding='utf-8').read()
-    assert '每次新的登入工作階段都會提醒' not in source and '撤銷可疑工作階段' in source

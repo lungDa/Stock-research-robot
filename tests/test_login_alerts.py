@@ -15,6 +15,7 @@ def test_admin_login_alert_contains_no_session_secret(monkeypatch):
     assert sent[0][0] == ADMIN
     assert "新的管理員登入工作階段" in sent[0][1]
     assert secret not in sent[0][1]
+    assert "每次新的登入工作階段都會提醒" not in sent[0][1] and "撤銷可疑工作階段" in sent[0][1]
 
 def test_non_admin_does_not_get_admin_alert(monkeypatch):
     monkeypatch.setattr("app.day_trader.admin_bootstrap.admin_identity_matches",

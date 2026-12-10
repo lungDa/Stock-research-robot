@@ -25,7 +25,7 @@ def personal_ratings(user):
 def summary(user, *, compact=False, notes=True):
     codes=watches(user)
     if not codes and compact:return '還沒追蹤股票。可輸入「追蹤2330」。'
-    if not codes:return '你還沒有追蹤標的。可直接說「幫我追蹤台積電」，再到個人設定調整條件。'
+    if not codes:return '你還沒有追蹤標的。'+('可直接說「幫我追蹤台積電」，再到個人設定調整條件。' if notes else '')
     rows=personal_ratings(user)
     if not rows and compact:return f'追蹤 {len(codes)} 檔，暫無行情快取。'
     if not rows:return f'已追蹤{len(codes)}檔，還沒有行情快取。'+('下一次排程會輪流檢查；也可先到網頁查詢建立快取。' if notes else '')
