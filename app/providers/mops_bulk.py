@@ -330,15 +330,22 @@ def parse_dividends(html, market, year):
     progress_col = clean('決議（擬議）進度')
     period_col = clean('股利所屬期間')
     agm_col = clean('股東會日期')
-    parts = [clean('盈餘分配之現金股利(元/股)'), clean('法定盈餘公積發放之現金(元/股)'),
-             clean('資本公積發放之現金(元/股)')]
+    # From fiscal 2020 the report splits reserve and capital-surplus cash into
+    # two columns; earlier years show them combined in one. Either layout
+    # carries the complete cash per share; only the sum is used downstream.
+    layouts = ([clean('盈餘分配之現金股利(元/股)'), clean('法定盈餘公積發放之現金(元/股)'),
+                clean('資本公積發放之現金(元/股)')],
+               [clean('盈餘分配之現金股利(元/股)'), clean('法定盈餘公積、資本公積發放之現金(元/股)')])
+    parts = None
     items = []
     rejected = {}
     codes = set()
     rows = 0
     for row in records(html, first_column='公司代號名稱'):
         rows += 1
-        if any(c not in row for c in (name_col, progress_col, period_col, agm_col, *parts)):
+        if parts is None:
+            parts = next((layout for layout in layouts if all(c in row for c in layout)), None)
+        if parts is None or any(c not in row for c in (name_col, progress_col, period_col, agm_col, *parts)):
             raise ContractError('Dividend columns missing')
         raw = unicodedata.normalize('NFKC', row[name_col]).strip()
         match = re.fullmatch(r'(\d{4})\s*-\s*\S.*', raw, flags=re.S)
