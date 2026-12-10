@@ -108,4 +108,4 @@ def test_digest_summary_reports_where_the_time_went(monkeypatch, capsys):
     import ast
     result=ast.literal_eval(summary)
     assert result['status']=='finished' and result['sent']==1 and result['checked']==1
-    assert set(result['seconds'])=={'quote','rating','push'} and result['skipped']=={'no_fresh_quote':0,'pending_wait':0}
+    assert set(result['seconds'])=={'quote','rating','push','nudge'} and result['skipped']=={'no_fresh_quote':0,'pending_wait':0}

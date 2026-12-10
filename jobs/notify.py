@@ -33,7 +33,7 @@ def run():
     sent=failed=unchanged=gaps=0
     # Where the time budget goes, so a run that stops early can be diagnosed
     # from the job log without production database access.
-    timing={'quote':0.0,'rating':0.0,'push':0.0};skipped={'no_fresh_quote':0,'pending_wait':0};checked=0
+    timing={'quote':0.0,'rating':0.0,'push':0.0,'nudge':0.0};skipped={'no_fresh_quote':0,'pending_wait':0};checked=0
     def report(status):
         print({'status':status,'subscribers':len(users),'sent':sent,'failed':failed,'unchanged':unchanged,
                'data_gaps':gaps,'checked':checked,'skipped':dict(skipped),
@@ -107,7 +107,8 @@ def run():
             pending['last_attempt']=time.time();put(key,{**state,'pending':pending});remaining-=1
             started=time.monotonic()
             try:
-                receipt=push(user,pending['text'],pending['retry_key'])
+                try:receipt=push(user,pending['text'],pending['retry_key'])
+                finally:timing['push']+=time.monotonic()-started
                 entry={'grade':pending['grade'],'config_hash':pending['config_hash'],'sent_at':time.time()}
                 if isinstance(receipt,dict):entry['acceptance']=receipt
                 put(key,entry)
@@ -119,12 +120,12 @@ def run():
                     put(key,{**state,'pending':pending})
                 failed+=1
                 log.warning('單檔通知未確認，保留狀態；不新增重複訊息')
-            finally:
-                timing['push']+=time.monotonic()-started
 
         if next_symbol in symbols:put(cursor_key,{'next_symbol':None,'at':time.time()})
         if not symbols:
+            started=time.monotonic()
             remaining=nudge(user,day,now,remaining,c['daily_cap'],slot,push,deadline,local_now())
+            timing['nudge']+=time.monotonic()-started
     report('finished')
 
 if __name__=='__main__':

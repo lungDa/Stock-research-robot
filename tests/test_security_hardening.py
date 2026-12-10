@@ -40,3 +40,14 @@ def test_access_log_hides_auth_query_strings():
                               ('1.2.3.4:0', 'GET', '/public/quote/2330?x=1', '1.1', 200), None)
     _RedactAuthQuery().filter(other)
     assert '/public/quote/2330?x=1' in other.getMessage()
+
+
+def test_webhook_without_length_is_capped_by_received_bytes(monkeypatch):
+    import app.api.server as server
+    monkeypatch.setattr(server, 'WEBHOOK_MAX_BYTES', 10)
+    def chunks():
+        yield b'x' * 6
+        yield b'x' * 6
+    with TestClient(app) as c:
+        response = c.post('/line/webhook', content=chunks(), headers={'x-line-signature': 'bad'})
+    assert response.status_code == 413

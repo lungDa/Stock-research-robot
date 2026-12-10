@@ -619,3 +619,13 @@ def test_dividends_before_2020_combine_reserve_and_capital_cash_in_one_column():
     assert years['2884']['cash_per_share'] == 0.81
     with pytest.raises(mb.ContractError):
         mb.parse_dividends(html.replace('法定盈餘公積、資本公積發放之現金', '其他現金'), 'sii', 2019)
+
+
+def test_dividend_table_with_both_cash_layouts_is_refused():
+    head = DIV_HEAD.replace("<th colspan='3'>", "<th colspan='4'>").replace(
+        "<th>資本公積發放之現金(元/股)</th>", "<th>資本公積發放之現金(元/股)</th><th>法定盈餘公積、資本公積發放之現金(元/股)</th>")
+    row = div_row('2412 - 中華電', '股東會確認', '108/01/01~108/12/31', '4.226', agm='109/05/29').replace(
+        "<td></td></tr>", "<td>0.25</td><td></td></tr>")
+    html = "<html><body><center>股利分派情形彙總表 股利所屬年度:108</center><table>" + head + row + "</table></body></html>"
+    with pytest.raises(mb.ContractError, match='ambiguous'):
+        mb.parse_dividends(html, 'sii', 2019)

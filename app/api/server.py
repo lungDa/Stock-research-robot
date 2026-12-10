@@ -62,15 +62,26 @@ async def maintenance_gate(request:Request,call_next):
     webhook_started = None
     webhook_log = logging.getLogger('uvicorn.error')
     if path == '/line/webhook' and request.method == 'POST':
-        # Refuse oversized unsigned payloads before buffering them. LINE
-        # webhook bodies are small; requests without a length keep the old path.
+        # Refuse oversized unsigned payloads before buffering them: by the
+        # declared length first, then by the bytes actually received. LINE
+        # webhook bodies are small.
+        too_large = JSONResponse(status_code=413, content={'detail': '內容超過大小限制'})
         try:
             declared = int(request.headers.get('content-length', '0') or 0)
         except ValueError:
             declared = WEBHOOK_MAX_BYTES + 1
         if declared > WEBHOOK_MAX_BYTES:
-            return JSONResponse(status_code=413, content={'detail': '內容超過大小限制'})
-        body = await request.body()
+            return too_large
+        chunks, size = [], 0
+        async for chunk in request.stream():
+            size += len(chunk)
+            if size > WEBHOOK_MAX_BYTES:
+                return too_large
+            chunks.append(chunk)
+        body = b''.join(chunks)
+        # Same cache Request.body() fills: the route and signature check below
+        # read this exact payload instead of an already consumed stream.
+        request._body = body
         if line.verify(body, request.headers.get('x-line-signature', '')):
             webhook_started = time.monotonic()
             webhook_log.info('LINE webhook received; signature valid')

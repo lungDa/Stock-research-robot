@@ -336,15 +336,17 @@ def parse_dividends(html, market, year):
     layouts = ([clean('盈餘分配之現金股利(元/股)'), clean('法定盈餘公積發放之現金(元/股)'),
                 clean('資本公積發放之現金(元/股)')],
                [clean('盈餘分配之現金股利(元/股)'), clean('法定盈餘公積、資本公積發放之現金(元/股)')])
-    parts = None
     items = []
     rejected = {}
     codes = set()
     rows = 0
     for row in records(html, first_column='公司代號名稱'):
         rows += 1
-        if parts is None:
-            parts = next((layout for layout in layouts if all(c in row for c in layout)), None)
+        split = all(c in row for c in layouts[0][1:])
+        combined = layouts[1][1] in row
+        if split and combined:
+            raise ContractError('Dividend columns ambiguous')
+        parts = layouts[0] if split else layouts[1] if combined else None
         if parts is None or any(c not in row for c in (name_col, progress_col, period_col, agm_col, *parts)):
             raise ContractError('Dividend columns missing')
         raw = unicodedata.normalize('NFKC', row[name_col]).strip()
