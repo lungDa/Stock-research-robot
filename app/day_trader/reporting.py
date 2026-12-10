@@ -83,7 +83,7 @@ def summary(report):
     for mode, label in LABELS.items():
         rows = report.get("rankings", {}).get(mode, [])
         if rows:
-            lines.append(label + "：" + "、".join(f"{i}.{row['symbol']}" for i, row in enumerate(rows[:10], 1)))
+            lines.append(label + "：" + "、".join(row['symbol'] for row in rows[:10]))
         else:
             missing.append(label)
     if missing:
