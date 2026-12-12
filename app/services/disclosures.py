@@ -182,26 +182,41 @@ def parse_insider(row, market):
 PARSERS = {"material": parse_material, "insider": parse_insider}
 
 
-def fetch(kind, market, loader=None):
-    """Return (parsed events, complete flag). Blank TPEx placeholder rows mean no filings."""
+PLACEHOLDER_KEYS = {"material": ("Date", "SecuritiesCompanyCode", "發言日期", "主旨"),
+                    "insider": ("Date", "SecuritiesCompanyCode", "姓名", "預定轉讓方式及股數-轉讓股數")}
+
+
+def _load(url):
+    """Whole-document JSON with a size cap: a truncated body fails to parse instead of looking empty."""
     from app.providers.bounded_http import fetch_json
-    url = FEEDS[(kind, market)]
-    try:
-        payload = (loader or (lambda u: fetch_json(u, max_bytes=MAX_BYTES, seconds=20, array=True)))(url)
-    except Exception as exc:  # the empty-array case raises too; keep it distinct from real failures
-        if "沒有取得完整市場紀錄" in str(exc):
-            return [], True
-        raise
-    rows = payload.get("records", []) if isinstance(payload, dict) else payload
+    return fetch_json(url, max_bytes=MAX_BYTES, seconds=20)
+
+
+def _is_placeholder(rows, kind):
+    """TPEx answers 'no filings today' with one row whose values are all blank except the date."""
+    if len(rows) != 1 or not isinstance(rows[0], dict):
+        return False
+    row = rows[0]
+    keys_present = all(k in row for k in PLACEHOLDER_KEYS[kind])
+    blank = all(not _norm(v) for k, v in row.items() if k not in ("Date", "出表日期"))
+    return keys_present and blank
+
+
+def fetch(kind, market, loader=None):
+    """Return (parsed events, complete). Raises on truncation or a changed format."""
+    payload = (loader or _load)(FEEDS[(kind, market)])
+    rows = payload.get("records") if isinstance(payload, dict) else payload
+    if not isinstance(rows, list):
+        raise ValueError(f"{kind}/{market} 不是 JSON 陣列")
+    if isinstance(payload, dict) and payload.get("complete") is False:
+        return [e for e in (PARSERS[kind](r, market) for r in rows if isinstance(r, dict)) if e], False
+    if not rows or _is_placeholder(rows, kind):
+        return [], True
     events = [e for e in (PARSERS[kind](r, market) for r in rows if isinstance(r, dict)) if e]
-    blanks = sum(1 for r in rows if isinstance(r, dict) and not _pick(r, "公司代號", "SecuritiesCompanyCode"))
-    if blanks and not (blanks == 1 and len(rows) == 1):
-        raise ValueError(f"{kind}/{market} 有 {blanks}/{len(rows)} 筆缺公司代號，欄位可能改名")
-    malformed = len(rows) - len(events) - blanks
-    if malformed > max(2, len(rows) // 10):
+    malformed = len(rows) - len(events)
+    if not events or malformed > len(rows) // 10:
         raise ValueError(f"{kind}/{market} 欄位格式異常：{malformed}/{len(rows)} 筆無法解析")
-    complete = payload.get("complete", True) if isinstance(payload, dict) else True
-    return events, complete
+    return events, True
 
 
 def ingest(events, recipients=None, *, baseline=False):
@@ -289,12 +304,36 @@ def chunk(texts, limit=4800):
     return [p[:limit] for p in pages]
 
 
-def send_pending(push, remaining, *, allowed=None, max_attempts=5, max_age_hours=48, now=None):
-    """Group each user's pending rows into pages with a stable retry key and push them.
+def _push_batch(push, user, batch, rows):
+    ids = [r[0] for r in rows]
+    text = "\n\n".join(r[1] for r in rows)[:4900]
+    try:
+        push(user, text, batch)
+        ok = True
+    except Exception:
+        ok = False
+    return ok, ids
 
-    Each row carries the exact text queued for it, so a retry resends the same
-    page. Rows for users no longer subscribed (allowed(user, symbol) false) are
-    dropped; rows older than max_age_hours expire instead of arriving as a burst.
+
+def _settle(ids, ok, max_attempts):
+    with Session.begin() as s:
+        for r in s.scalars(select(DisclosureDelivery).where(DisclosureDelivery.id.in_(ids))).all():
+            if ok:
+                r.status = "sent"
+            else:
+                r.attempts += 1
+                if r.attempts >= max_attempts:
+                    r.status = "failed"
+
+
+def send_pending(push, remaining, *, allowed=None, max_attempts=5, max_age_hours=48, now=None):
+    """Push each user's pending rows as pages with stable retry keys.
+
+    A page gets its batch id (= LINE retry key) only when quota is confirmed and
+    it is about to be sent. Pages already attempted keep their exact text and key
+    (the outcome may be unknown); rows never attempted can still be superseded by
+    a newer revision. Rows for users no longer subscribed are dropped; rows older
+    than max_age_hours expire instead of arriving as a stale burst.
     """
     from datetime import timedelta
     now = now or _utcnow()
@@ -311,39 +350,46 @@ def send_pending(push, remaining, *, allowed=None, max_attempts=5, max_age_hours
             elif allowed is not None and not allowed(r.user, symbols.get(r.event_id)):
                 r.status, dropped = "dropped", dropped + 1
         users = sorted({r.user for r in pending if r.status == "pending"})
+
+    def result(**extra):
+        return {"sent": sent, "failed": failed, "expired": expired, "dropped": dropped, **extra}
+
     for user in users:
-        with Session.begin() as s:
+        with Session() as s:
             rows = s.scalars(select(DisclosureDelivery).where(DisclosureDelivery.user == user,
                              DisclosureDelivery.status == "pending").order_by(DisclosureDelivery.id)).all()
-            page, size = str(uuid.uuid4()), 0
+            attempted, fresh = {}, []
             for r in rows:
-                if r.batch is None:
-                    if size and size + len(r.text) + 2 > 4800:
-                        page, size = str(uuid.uuid4()), 0
-                    r.batch, size = page, size + len(r.text) + 2
-            batches = {}
-            for r in rows:
-                batches.setdefault(r.batch, []).append((r.id, r.text))
-        for batch, items in batches.items():
+                if r.batch:
+                    attempted.setdefault(r.batch, []).append((r.id, r.text))
+                else:
+                    fresh.append((r.id, r.text))
+        pages = list(attempted.items())
+        page, size = [], 0
+        for item in fresh:
+            if page and size + len(item[1]) + 2 > 4800:
+                pages.append((None, page))
+                page, size = [], 0
+            page.append(item)
+            size += len(item[1]) + 2
+        if page:
+            pages.append((None, page))
+        for batch, items in pages:
             if remaining <= 5:
-                return {"sent": sent, "failed": failed, "expired": expired, "dropped": dropped,
-                        "stopped": "line_quota"}
-            ids = [i for i, _ in items]
-            text = "\n\n".join(t for _, t in items)[:4900]
-            try:
-                push(user, text, batch)
-                ok, sent, remaining = True, sent + 1, remaining - 1
-            except Exception:
-                ok, failed = False, failed + 1
-            with Session.begin() as s:
-                for r in s.scalars(select(DisclosureDelivery).where(DisclosureDelivery.id.in_(ids))).all():
-                    if ok:
-                        r.status = "sent"
-                    else:
-                        r.attempts += 1
-                        if r.attempts >= max_attempts:
-                            r.status = "failed"
-    return {"sent": sent, "failed": failed, "expired": expired, "dropped": dropped}
+                return result(stopped="line_quota")
+            if batch is None:
+                batch = str(uuid.uuid4())
+                with Session.begin() as s:
+                    for r in s.scalars(select(DisclosureDelivery).where(
+                            DisclosureDelivery.id.in_([i for i, _ in items]))).all():
+                        r.batch = batch
+            ok, ids = _push_batch(push, user, batch, items)
+            if ok:
+                sent, remaining = sent + 1, remaining - 1
+            else:
+                failed += 1
+            _settle(ids, ok, max_attempts)
+    return result()
 
 
 def recent(kind, symbol, limit=5):

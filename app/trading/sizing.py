@@ -165,5 +165,5 @@ def size_long(entry, stop, target, *, trade_date, asset_type="STOCK", order_mode
         "gross_reward_risk": str(((target - entry) / (entry - stop)).quantize(Decimal("0.01"), rounding=ROUND_FLOOR)),
         "stop_order_active": False,
         "asset_type": asset_type, "order_mode": order_mode,
-        "note": "模擬試算；停損單在跳空或急跌時可能以更差價格成交",
+        "note": "模擬試算；停損只用於試算，不會自動出場，跳空或急跌時實際虧損可能更大",
     }

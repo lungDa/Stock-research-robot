@@ -39,9 +39,12 @@ def load(symbol, quarters=13, read=get_many, latest=None):
     docs = read(list(keys))
     out = {}
     for key, yq in keys.items():
-        row = ((docs.get(key) or {}).get("rows") or {}).get(code)
+        doc = docs.get(key) or {}
+        if doc.get("quarantined"):
+            continue  # failed the year-binding checks
+        row = (doc.get("rows") or {}).get(code)
         if row:
-            out[yq] = row
+            out[yq] = {**row, "_verified": bool(doc.get("year_verified"))}
     return out
 
 
@@ -94,7 +97,9 @@ def summary(symbol, cumulative):
     qoq_key, yoy_key = _prev(y, q), (y - 1, q)
     qoq, yoy = singles.get(qoq_key), singles.get(yoy_key)
     m_cur = margins(cur)
-    result = {"symbol": symbol, "quarter": f"{y}Q{q}", "sector": cur.get("sector"),
+    used = [cumulative.get(k) for k in [(y, q), (y, q - 1) if q > 1 else None, qoq_key, yoy_key] if k]
+    unverified = any(r is not None and r.get("_verified") is False for r in used)
+    result = {"symbol": symbol, "quarter": f"{y}Q{q}", "sector": cur.get("sector"), "unverified": unverified,
               "revenue": cur.get("revenue"), "net_income": cur.get("net_income"), "eps": cur.get("eps"),
               "margins": m_cur, "eps_basis": "累計差推算" if q > 1 else "單季申報"}
     for label, other in (("qoq", qoq), ("yoy", yoy)):
@@ -167,6 +172,8 @@ def format_summary(s, label=None):
         if "ttm_gross_margin" in s:
             ttm += f"｜近四季毛利率 {s['ttm_gross_margin'] * 100:.1f}%"
         lines.append(ttm)
+    if s.get("unverified"):
+        lines.append("（部分季度尚未完成年度交叉驗證）")
     return "\n".join(lines)
 
 

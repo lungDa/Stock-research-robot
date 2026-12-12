@@ -49,7 +49,7 @@ def verify(market, year, q, rows, read=get):
     Returns (problem or None, verified flag).
     """
     verified = False
-    for other in (year - 1, year + 1, year - 2):
+    for other in [y for y in range(year - 4, year + 5) if y != year]:
         doc = read(qf.snapshot_key(market, other, f'{q:02d}'))
         old = (doc or {}).get('rows') or {}
         common = [c for c in rows if c in old]
@@ -66,6 +66,27 @@ def verify(market, year, q, rows, read=get):
                 return 'cumulative_shrank', False
             verified = True
     return None, verified
+
+
+def reverify(market, keep, read=get, write=put):
+    """Re-check every stored quarter of a market once a neighbour arrives.
+
+    Downloads go newest first, so a quarter's same-year predecessor or its other
+    years usually arrive later; this runs locally with no extra requests.
+    A quarter that now fails is quarantined and ignored by the summary.
+    """
+    changed = 0
+    for year, q in keep:
+        key = qf.snapshot_key(market, year, f'{q:02d}')
+        doc = read(key)
+        if not doc or not doc.get('rows'):
+            continue
+        problem, verified = verify(market, year, q, doc['rows'], read)
+        quarantined = problem is not None
+        if doc.get('year_verified') != verified or doc.get('quarantined', False) != quarantined:
+            write(key, {**doc, 'year_verified': verified, 'quarantined': quarantined, 'problem': problem})
+            changed += 1
+    return changed
 
 
 def run(*, max_requests=8, seconds=600, now=None, download=None, pause=PAUSE_SECONDS):
@@ -109,6 +130,7 @@ def run(*, max_requests=8, seconds=600, now=None, download=None, pause=PAUSE_SEC
                     continue
                 put(key, {'at': time.time(), 'year': year, 'quarter': q, 'market': market,
                           'basis': 'ytd_cumulative_thousand_twd', 'year_verified': verified, 'rows': rows})
+                reverify(market, wanted)
                 done += 1
                 time.sleep(pause)
         return _finish(done, skipped, failed, 'complete')

@@ -83,6 +83,8 @@ def simulate(history, *, trade_date, entry_end, entry, stop, target, shares, ass
     if len(past) < 20:
         return {"status": "insufficient_history", "n_history_days": len(past),
                 "reason": "至少需要 20 個完整的歷史交易日"}
+    if entry_end.utcoffset() is None or entry_end.second or entry_end.microsecond:
+        raise ValueError("entry_end must be timezone-aware and on a bar end")
     local_entry = entry_end.astimezone(TAIPEI)
     if local_entry.date() != trade_date:
         raise ValueError("entry_end must be on the trade date (Taipei)")

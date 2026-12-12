@@ -85,7 +85,7 @@ def test_bank_summary_has_no_margins_and_missing_prior_is_said():
 def test_load_reads_snapshots_by_market():
     store = {qf.snapshot_key("TWO", 2026, "03"): {"rows": {"6488": cum(1, 1, 1, 1, 1.0)}}}
     rows = ec.load("6488.TWO", quarters=2, read=lambda keys: {k: store.get(k) for k in keys}, latest=(2026, 3))
-    assert list(rows) == [(2026, 3)]
+    assert list(rows) == [(2026, 3)] and rows[(2026, 3)]["_verified"] is False
 
 
 def test_quarters_list_and_job_stops_on_download_failure(monkeypatch):
@@ -126,3 +126,21 @@ def test_changed_page_is_a_failure_not_a_skip():
     empty = "<html><body>查無資料</body></html>"
     r = job.run(max_requests=1, now=datetime(2026, 12, 12, 21), download=lambda *a: empty, pause=0)
     assert r["skipped"] == 1 and r["failed"] == 0
+
+
+def test_reverify_quarantines_and_verifies_after_neighbours_arrive():
+    from app.db import get, put
+    rows = qf.parse(page(), "sii", 2026, "03")
+    put(qf.snapshot_key("TW", 2026, "03"), {"rows": rows, "year_verified": False})
+    keep = [(2026, 3), (2026, 2), (2025, 3)]
+    smaller = {c: {**r, "revenue": (r["revenue"] or 0) / 2, "eps": 0.5} for c, r in rows.items()}
+    put(qf.snapshot_key("TW", 2026, "02"), {"rows": smaller})
+    assert job.reverify("TW", keep) >= 1
+    assert get(qf.snapshot_key("TW", 2026, "03"))["year_verified"] is True
+    put(qf.snapshot_key("TW", 2025, "03"), {"rows": rows})  # identical table under another year
+    job.reverify("TW", keep)
+    assert get(qf.snapshot_key("TW", 2025, "03"))["quarantined"] is True
+    assert get(qf.snapshot_key("TW", 2026, "03"))["quarantined"] is True
+    store = {k: get(k) for k in [qf.snapshot_key("TW", y, f"{q:02d}") for y, q in keep]}
+    assert ec.load("1100.TW", quarters=3, read=lambda ks: {k: store.get(k) for k in ks}, latest=(2026, 3)) == {
+        (2026, 2): {**smaller["1100"], "_verified": False}}

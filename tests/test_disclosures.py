@@ -42,10 +42,7 @@ def loader_for(feeds):
     def load(url):
         for (kind, market), feed_url in d.FEEDS.items():
             if url == feed_url:
-                rows = feeds.get((kind, market), [])
-                if not rows:
-                    raise d.__dict__.get("ResourceLimitError", RuntimeError)("沒有取得完整市場紀錄")
-                return {"records": rows, "complete": True}
+                return list(feeds.get((kind, market), []))
         raise AssertionError(url)
     return load
 
@@ -55,7 +52,7 @@ def test_fetch_rejects_a_changed_format():
     with pytest.raises(ValueError, match="格式異常"):
         d.fetch("material", "TW", loader_for({("material", "TW"): bad}))
     renamed = [{"Code": "2330", "主旨": "x", "發言日期": "1151211"}] * 3
-    with pytest.raises(ValueError, match="改名"):
+    with pytest.raises(ValueError, match="格式異常"):
         d.fetch("material", "TW", loader_for({("material", "TW"): renamed}))
     assert d.fetch("insider", "TWO", loader_for({("insider", "TWO"): [TPEX_EMPTY]})) == ([], True)
 
@@ -139,7 +136,7 @@ def test_unsubscribed_and_stale_rows_are_not_sent():
 def test_incomplete_first_answer_does_not_baseline(monkeypatch):
     monkeypatch.setattr(job, "recipients", lambda: {})
     def partial(url):
-        return {"records": [MATERIAL_TW], "complete": False}
+        return {"records": [MATERIAL_TW], "complete": False}  # an explicit partial answer
     r = job.run(loader=partial, push=lambda *a: None, quota=lambda: 200)
     assert r["feeds"]["material:TW"]["status"] == "waiting_complete_baseline"
     assert not d.feed_state("material", "TW").get("baselined")
@@ -173,3 +170,32 @@ def test_line_commands(monkeypatch):
     assert "內部人轉讓申報" in commands.handle("Ualice", "內部人 3535")
     assert "沒有重大訊息" in commands.handle("Ualice", "重大訊息 3535")
     assert "尚無季度財報" in commands.handle("Ualice", "財報 3535")
+
+
+@pytest.mark.parametrize("rows,err", [
+    ([{"Date": "1151211", "SecuritiesCompanyCode": ""}], "格式異常"),  # placeholder missing expected columns
+    ([{"Code": "2330", "Subject": "x", "發言日期": "1151211"}], "格式異常"),  # one renamed row
+])
+def test_small_changed_answers_fail(rows, err):
+    with pytest.raises(ValueError, match=err):
+        d.fetch("insider", "TWO", loader_for({("insider", "TWO"): rows}))
+
+
+def test_truncated_body_raises_instead_of_looking_empty(monkeypatch):
+    import json as _json
+    from app.providers import bounded_http
+    monkeypatch.setattr(bounded_http, "fetch_json", lambda *a, **k: _json.loads("["))
+    with pytest.raises(ValueError):
+        d.fetch("material", "TW")
+    monkeypatch.setattr(bounded_http, "fetch_json", lambda *a, **k: [])
+    assert d.fetch("material", "TW") == ([], True)
+
+
+def test_correction_after_a_quota_stop_replaces_the_unsent_original():
+    who = {"Ualice": {"3443.TW"}}
+    d.ingest([d.parse_material(MATERIAL_TW, "TW")], who)
+    assert d.send_pending(lambda *a: None, 5)["stopped"] == "line_quota"
+    d.ingest([d.parse_material({**MATERIAL_TW, "說明": "更正"}, "TW")], who)
+    pages = []
+    r = d.send_pending(lambda u, t, k: pages.append(t), 100)
+    assert r["sent"] == 1 and len(pages) == 1 and "（更正）" in pages[0]

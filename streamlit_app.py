@@ -693,8 +693,10 @@ if personal:
                         'no_entries_before':r_before.strip(),'no_entries_after':r_after.strip(),'require_plan_for_buy':r_require}):
                     st.success('風控規則已儲存')
             if not paper.get('halted'):
+                # Sizing and execution share one form, so the plan executed is always the one
+                # computed from the values on screen at that moment.
                 with st.form('paper_plan'):
-                    st.markdown('**依停損試算張數**（停損決定張數，先過風控才能買）')
+                    st.markdown('**依停損試算張數**（停損決定張數，先過風控才能買；停損只用於試算，不會自動出場）')
                     p1,p2,p3=st.columns(3)
                     plan_symbol=p1.text_input('台股代號','2330.TW',key='plan_symbol')
                     plan_asset=p2.selectbox('商品類別',['STOCK','ETF'],key='plan_asset',format_func=lambda x:'普通股票' if x=='STOCK' else 'ETF')
@@ -703,14 +705,29 @@ if personal:
                     plan_entry=q1.number_input('進場價',min_value=0.01,value=100.0,step=0.5,format='%.2f')
                     plan_stop=q2.number_input('停損價',min_value=0.01,value=98.0,step=0.5,format='%.2f')
                     plan_target=q3.number_input('停利價',min_value=0.01,value=104.0,step=0.5,format='%.2f')
-                    run_plan=st.form_submit_button('試算並檢查風控')
+                    b1,b2=st.columns(2)
+                    run_plan=b1.form_submit_button('試算並檢查風控')
+                    run_execute=b2.form_submit_button('依目前試算結果模擬買進')
                 plan_inputs=(plan_symbol.strip(),plan_asset,plan_mode,f'{plan_entry:.2f}',f'{plan_stop:.2f}',f'{plan_target:.2f}')
                 if run_plan:
                     st.session_state.paper_plan=api('POST','/paper/plans',json={'symbol':plan_inputs[0],'asset_type':plan_asset,
                         'order_mode':plan_mode,'entry':plan_inputs[3],'stop':plan_inputs[4],'target':plan_inputs[5]})
                     st.session_state.paper_plan_inputs=plan_inputs
                 plan_result=st.session_state.get('paper_plan')
-                if plan_result and st.session_state.get('paper_plan_inputs')!=plan_inputs:
+                same_inputs=st.session_state.get('paper_plan_inputs')==plan_inputs
+                if run_execute:
+                    if not plan_result or not plan_result.get('plan_id'):
+                        st.error('請先試算並取得 PASS。')
+                    elif not same_inputs:
+                        st.error('畫面上的數值和上次試算不同，請重新試算後再買進。')
+                    else:
+                        done=api('POST',f"/paper/plans/{plan_result['plan_id']}/execute")
+                        if done:
+                            st.success('模擬買進完成：'+done['status']+('（已執行過）' if done.get('duplicate') else ''))
+                            st.session_state.paper_plan=None
+                            st.session_state.paper_account=api('GET','/paper/account')
+                            plan_result=None
+                if plan_result and not same_inputs:
                     st.info('輸入已變更，請重新試算。')
                     plan_result=None
                 if plan_result:
@@ -721,12 +738,6 @@ if personal:
                         st.error('BLOCK｜'+'；'.join(plan_result.get('reasons',[])))
                     if plan_result.get('checks'):
                         st.dataframe([{'檢查':c['check'],'結果':'通過' if c['ok'] else '阻擋','說明':c['detail']} for c in plan_result['checks']],hide_index=True)
-                    if plan_result.get('plan_id') and st.button('依此計畫模擬買進',key='paper_plan_execute'):
-                        done=api('POST',f"/paper/plans/{plan_result['plan_id']}/execute")
-                        if done:
-                            st.success('模擬買進完成：'+done['status']+('（已執行過）' if done.get('duplicate') else ''))
-                            st.session_state.paper_plan=None
-                            st.session_state.paper_account=api('GET','/paper/account')
             if paper.get('halted'):
                 st.error('此模擬帳戶已停止新增委託。')
             else:
