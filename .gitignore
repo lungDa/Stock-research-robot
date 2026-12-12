@@ -2,3 +2,13 @@ __pycache__/
 *.pyc
 .pytest_cache/
 .coverage
+# Yuanta SPARK SDK, certificates and SDK logs must never be committed.
+*.pfx
+*.p12
+YuantaSparkAPI*/
+spark-sdk/
+Log/
+*.PFX
+*.P12
+YuantaSparkAPI*.zip
+spark-log-*/

@@ -1,31 +1,50 @@
-# 元大 SPARK API：審核中雙軌開發清單
+# 元大 SPARK API：開通與連線檢查
 
-## 目前已知
-- 官方網站線上申請；已收到受理通知。
-- 尚未核准，受理信未提供預計審核日期。
-- 行情與交易權限範圍尚未確認。
+## 目前狀態（2026-12-12）
+- API 權限已核准。官方 SDK 為 .NET 8 元件（`YuantaSparkAPI.dll`），以 pythonnet 從 Python 呼叫。
+- 執行位置：GitHub Actions（Ubuntu）批次執行。不在 Render 上跑。
+- 已完成：只讀查詢轉接層 `app/providers/yuanta_spark.py`、手動連線檢查 `jobs/spark_probe.py` 與 workflow `Yuanta SPARK probe`。
+- 尚未完成：把查詢結果寫入資料庫、盤中訂閱、交易功能。交易功能另案設計，預設關閉。
 
-## 軌道一：股海燈塔
-1. 延續現有台股官方基本面與歷史行情流程。
-2. 綜合、長期、波段、當沖四榜的評分核心與資料完整性檢查。
-3. Streamlit 與 LINE 已有四榜介面／獨立通知設定；尚未完成全市場四榜資料產製。
-4. 缺少授權分鐘行情時，不發布當沖實時榜；不拿延遲行情冒充即時。
-5. 先以歷史資料做回測與模擬交易，並分離實際委託。
+## 已實測
+- 雲端 Ubuntu 24.04 安裝 `aspnetcore-runtime-8.0` 與 pythonnet 3.2.1 後，SDK 可以載入並建立連線物件。pythonnet 的 runtime config 必須同時列出 `Microsoft.NETCore.App` 與 `Microsoft.AspNetCore.App`。
+- 用 SDK 的真實 .NET 物件驗證過 K 線、報價表解析與通用轉換。
+- Windows 版套件缺少 Linux 原生 gRPC 函式庫，Actions 要用元大官方 **linux-x64** 版套件。
 
-## 軌道二：元大 API 開通準備
-取得正式核准通知後，逐項確認：
-- 行情 API、交易 API 是否分別授權；台股上市／上櫃與 ETF 的涵蓋範圍。
-- 官方 SDK／文件版本、支援的作業系統與 Python 版本。
-- 逐筆／快照／分鐘 K 棒可用性、歷史回補與頻率限制。
-- 認證方式、IP 白名單、連線時段、斷線重連、行情時區與時間戳。
-- 免費／付費行情條款、資料保存及轉發限制。
-- Render 雲端部署是否符合 SDK、固定 IP、連線與授權條件。
+## 支援的查詢（`QUERIES`）
+| 類別 | 功能 |
+|---|---|
+| 行情 | K 線（1/5/15/30/60 分、日、週、月）、報價表、標的資訊、當日分時明細、分價量表、已訂閱商品清單 |
+| 證券帳務 | 使用者權限、委託成交綜合回報、即時回報、庫存綜合總表、未實現損益明細、已實現損益、交割款、銀行餘額、預繳款項查詢、圈存查詢、條件單查詢 |
+| 期貨帳務 | 期貨／國際期貨庫存、權益數、保證金最佳化、複式單庫存（需期貨帳號） |
+
+沒有登錄在 `QUERIES` 的 SDK 方法都會被拒絕，包含下單、改單、刪單、預繳、圈存申請、條件單新增刪除。
+
+## 元大限制（轉接層已遵守）
+- GetKLine 每秒 1 次；其他查詢同功能每秒 3 次；預繳查詢 10 秒 1 次；圈存查詢 4 秒 1 次。
+- 報價表單次最多 600 檔，標的資訊單次 200 檔。
+- K 線：1 分 K 單次 1 天、回溯 20 天；5～60 分 K 單次 5 天、回溯 100 天；日 K 單次 1 年、回溯 10 年；週 K 5 年；月 K 10 年。
+- 已登入不可重複登入，登入失敗 4 秒才能再試，每帳號每日登入次數有上限。轉接層一次連線只登入一次，失敗不自動重試；workflow 拒絕「Re-run」。
+
+## 設定步驟（需要帳號持有人操作）
+1. 從元大 API 專區下載 **YuantaSparkAPI_linux-x64_Python** 套件，放到可用 HTTPS 下載的位置，取得檔案 SHA-256。
+2. GitHub repo → Settings → Environments 建立 `yuanta-spark`，限定 `main` 分支，建議開啟 Required reviewers。
+3. 在該 Environment 新增 secrets：
+   - `YUANTA_SPARK_ACCOUNT`：證券帳號（S + 分公司 4 碼 + 帳號 7 碼）
+   - `YUANTA_SPARK_PASSWORD`：登入密碼
+   - `YUANTA_SPARK_PFX_B64`：憑證 .pfx 檔的 base64 內容
+   - `YUANTA_SPARK_PFX_PASSWORD`：憑證密碼
+4. 新增 variables：`YUANTA_SPARK_SDK_URL`、`YUANTA_SPARK_SDK_SHA256`，可選 `YUANTA_SPARK_ENV`（`PROD` 或 `UAT`，預設 PROD）。variables 是公開可見的，下載網址不可帶 token 或簽章參數。
+5. Actions → Yuanta SPARK probe → Run workflow。輸出只有狀態碼與筆數。
 
 ## 安全要求
-- 不要將帳號、密碼、API 金鑰、憑證或私鑰提交到 GitHub。
-- 憑證僅在確認 SDK 後透過安全的部署環境變數／祕密管理配置。
-- 交易權限即使核准，也不會自動啟用實盤下單。
-- `app/day_trader/yuanta_readiness.py` 只做開通條件檢核，並非真實 API 連線。
+- repo 與 Actions log 是公開的。程式不輸出帳號、姓名、身分證字號、餘額或持股；SDK 的主控台輸出被丟棄，log 資料夾用完即刪。
+- 帳號、密碼、憑證只放 GitHub Environment secrets，不提交到 repo（`.gitignore` 已排除 `*.pfx`、SDK 目錄與 SDK log）。
+- SDK 解壓前驗證 SHA-256、拒絕路徑穿越與 symlink，解壓後設為唯讀。SDK 要求更新版本時直接中止，由人工下載新版並更新 SHA-256。
+- 測試環境需先向營業員申請固定 IP 防火牆；GitHub runner 沒有固定 IP。正式環境 IP 規則待確認。
+- K 線成交量單位（股或張）與是否還原除權息尚未和交易所資料比對，所以欄位名稱是 `volume_raw`，比對前不混入現有日線資料。
 
-## 上線驗收
-確認授權 → SDK 沙盒或只讀連線 → 時戳與延遲驗證 → 限流／斷線測試 → 歷史回測 → 人工審查。實盤委託須另外明確授權。
+## 下一步
+1. 連線檢查通過後，影子比對 SPARK 日 K 與現有交易所日線（收盤價、成交量單位、日期）。
+2. 比對一致後，新增獨立的 `sparkdaily:*` 資料來源補追蹤清單與缺口股票，不覆蓋 FinMind／交易所資料。
+3. 交易功能另開 PR：預設關閉、明確開關、先在 UAT 驗證、單筆與每日上限、完整交易紀錄、不由排程自動下單。

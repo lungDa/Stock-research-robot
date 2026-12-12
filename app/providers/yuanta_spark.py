@@ -1,0 +1,840 @@
+"""Read-only Yuanta SPARK SDK adapter.
+
+The official SDK is a .NET 8 assembly loaded through pythonnet. It is never
+committed to this repository; ``YUANTA_SPARK_SDK_DIR`` points at the official
+package for the host OS (linux-x64 on GitHub Actions).
+
+Safety rules enforced here:
+- Only the read-only ``Get*Sync`` functions registered in ``QUERIES`` can be
+  called (including earmark, prefunded-margin and strategy *queries*). Every
+  SDK method that sends, changes or deletes anything is refused.
+- Credentials come from the environment and are never logged. The login reply
+  (customer name and national ID) is discarded without being inspected.
+- Calls are spaced by Yuanta's published per-function limits.
+- A session is single use: one Open, one Login, no automatic re-login.
+"""
+from __future__ import annotations
+
+import base64
+import binascii
+import json
+import math
+import os
+import queue
+import re
+import shutil
+import sys
+import tempfile
+import threading
+import time as _time
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta, timezone
+
+from app.services.freshness import TAIPEI
+
+SOURCE = "yuanta_spark"
+DAILY_SOURCE = "yuanta_spark_daily"
+SYMBOL = re.compile(r"^([0-9]{4,6}[A-Z]?)\.(TW|TWO)$")
+CODE = re.compile(r"^[0-9]{4,6}[A-Z]?$")
+STOCK_ACCOUNT = re.compile(r"^S[0-9]{11}$")
+FUTURES_ACCOUNT = re.compile(r"^F[0-9A-Z]{17}$")
+CLOCK = re.compile(r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]$")
+MARKETS = {"TW": "TWSE", "TWO": "TWOTC"}
+SUFFIXES = {name: suffix for suffix, name in MARKETS.items()}
+ENVIRONMENTS = ("PROD", "UAT")
+CURRENCIES = frozenset({"TWD", "USA", "CNA", "JPA"})
+
+# KLineType member names exposed by the SDK, with Yuanta's documented limits:
+# (days per single query, maximum days back from today).
+PERIODS = {
+    "1m": ("一分線", 1, 20),
+    "5m": ("五分線", 5, 100),
+    "15m": ("十五分線", 5, 100),
+    "30m": ("三十分線", 5, 100),
+    "60m": ("六十分線", 5, 100),
+    "1d": ("日線", 365, 3650),
+    "1w": ("周線", 5 * 365, 3650),
+    "1mo": ("月線", 3650, 3650),
+}
+INTRADAY = frozenset({"1m", "5m", "15m", "30m", "60m"})
+MAX_WATCHLIST = 600
+MAX_INFO = 200
+
+LOGIN_OK = frozenset({"0001", "00001"})
+CONNECTED = 1
+OPEN_FAILURES = {2: "disconnected", 3: "network_error", 4: "sdk_update_required", 5: "not_connected"}
+LOGIN_FAILURES = {3: "not_logged_in", 4: "wrong_account", 5: "no_permission", 9: "certificate_error",
+                  10: "logged_out", 11: "account_error", 13: "usage_limit", 14: "suspended"}
+
+
+class SparkError(RuntimeError):
+    """A SPARK failure whose message is safe to log (no credentials or data)."""
+
+    def __init__(self, code, detail=""):
+        self.code = code
+        super().__init__(f"{code}: {detail}" if detail else code)
+
+
+@dataclass(frozen=True)
+class SparkSettings:
+    sdk_dir: str
+    account: str = field(repr=False)
+    password: str = field(repr=False)
+    pfx_path: str = field(default="", repr=False)
+    pfx_password: str = field(default="", repr=False)
+    environment: str = "PROD"
+
+    @classmethod
+    def from_env(cls, env=None, *, pfx_path=None):
+        env = os.environ if env is None else env
+        values = {
+            "sdk_dir": env.get("YUANTA_SPARK_SDK_DIR", "").strip(),
+            "account": env.get("YUANTA_SPARK_ACCOUNT", "").strip().upper(),
+            "password": env.get("YUANTA_SPARK_PASSWORD", ""),
+            "pfx_path": (pfx_path or env.get("YUANTA_SPARK_PFX_PATH", "")).strip(),
+            "pfx_password": env.get("YUANTA_SPARK_PFX_PASSWORD", ""),
+            "environment": env.get("YUANTA_SPARK_ENV", "PROD").strip().upper() or "PROD",
+        }
+        missing = [name for name in ("sdk_dir", "account", "password") if not values[name]]
+        if missing:
+            raise SparkError("not_configured", ",".join(missing))
+        if not os.path.isabs(values["sdk_dir"]):
+            raise SparkError("not_configured", "SDK directory must be absolute")
+        if not (STOCK_ACCOUNT.fullmatch(values["account"]) or FUTURES_ACCOUNT.fullmatch(values["account"])):
+            raise SparkError("invalid_account_format")
+        if values["environment"] not in ENVIRONMENTS:
+            raise SparkError("invalid_environment")
+        if values["pfx_path"]:
+            path = values["pfx_path"]
+            if not os.path.isabs(path) or not os.path.isfile(path) or os.path.getsize(path) == 0:
+                raise SparkError("invalid_certificate", "pfx must be an absolute path to a non-empty file")
+            if not values["pfx_password"]:
+                raise SparkError("not_configured", "pfx password")
+        elif sys.platform != "win32":
+            raise SparkError("not_configured", "pfx certificate is required outside Windows")
+        return cls(**values)
+
+    @property
+    def kind(self):
+        return "stock" if self.account.startswith("S") else "futures"
+
+
+@contextmanager
+def pfx_from_env(env=None, failures=None):
+    """Yield an absolute certificate path.
+
+    ``YUANTA_SPARK_PFX_PATH`` wins when set. Otherwise ``YUANTA_SPARK_PFX_B64``
+    (a CI secret) is written to a private 0600 temp file removed afterwards.
+    If removal fails, ``"pfx"`` is appended to ``failures`` when given (so the
+    original error is kept); otherwise ``cleanup_failed`` is raised.
+    """
+    env = os.environ if env is None else env
+    if env.get("YUANTA_SPARK_PFX_PATH", "").strip():
+        yield env["YUANTA_SPARK_PFX_PATH"].strip()
+        return
+    encoded = "".join(env.get("YUANTA_SPARK_PFX_B64", "").split())
+    if not encoded:
+        yield ""
+        return
+    try:
+        raw = base64.b64decode(encoded, validate=True)
+    except (binascii.Error, ValueError):
+        raise SparkError("invalid_certificate", "YUANTA_SPARK_PFX_B64 is not base64") from None
+    if not raw:
+        raise SparkError("invalid_certificate", "empty certificate")
+    folder = tempfile.mkdtemp(prefix="spark-pfx-")
+    path = os.path.join(folder, "client.pfx")
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(raw)
+        yield path
+    finally:
+        try:
+            shutil.rmtree(folder)
+        except OSError:
+            if failures is None:
+                raise SparkError("cleanup_failed", "certificate temp file") from None
+            failures.append("pfx")
+
+
+def split_symbol(symbol):
+    match = SYMBOL.fullmatch(symbol) if isinstance(symbol, str) else None
+    if not match:
+        raise ValueError("SPARK supports listed/OTC symbols like 2330.TW or 6488.TWO")
+    return MARKETS[match.group(2)], match.group(1)
+
+
+def _shift_years(day, years):
+    try:
+        return day.replace(year=day.year + years)
+    except ValueError:  # 29 Feb
+        return day.replace(year=day.year + years, day=28)
+
+
+def kline_windows(period, start, end, *, today):
+    """Split [start, end] into the per-query windows Yuanta allows."""
+    if period not in PERIODS:
+        raise ValueError("unknown K-line period")
+    if not all(type(value) is date for value in (start, end, today)):
+        raise ValueError("start, end and today must be dates")
+    _, span, lookback = PERIODS[period]
+    if start > end or end > today:
+        raise ValueError("invalid K-line date range")
+    floor = today - timedelta(days=lookback) if period in INTRADAY else _shift_years(today, -(lookback // 365))
+    if start < floor:
+        raise ValueError(f"{period} K-line history starts at {floor.isoformat()}")
+    windows, cursor = [], start
+    while cursor <= end:
+        if period in INTRADAY:
+            stop = cursor + timedelta(days=span - 1)
+        else:
+            stop = _shift_years(cursor, span // 365) - timedelta(days=1)
+        stop = min(end, stop)
+        windows.append((cursor, stop))
+        cursor = stop + timedelta(days=1)
+    return windows
+
+
+def _number(value):
+    if isinstance(value, bool):
+        raise ValueError("boolean is not a number")
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("non-finite number")
+    return number
+
+
+def _count(value):
+    if isinstance(value, int) and not isinstance(value, bool):
+        if value < 0:
+            raise ValueError("invalid count")
+        return value
+    number = _number(value)
+    if number < 0 or number != int(number):
+        raise ValueError("invalid count")
+    return int(number)
+
+
+def _stamp(value):
+    """Convert a System.DateTime (or datetime) to Taipei time.
+
+    .NET ``Kind`` Utc is converted; Local/Unspecified are exchange (Taipei) time.
+    """
+    if isinstance(value, datetime):
+        return value.replace(tzinfo=TAIPEI) if value.tzinfo is None else value.astimezone(TAIPEI)
+    parts = [int(getattr(value, name)) for name in ("Year", "Month", "Day", "Hour", "Minute", "Second")]
+    micro = int(getattr(value, "Millisecond", 0) or 0) * 1000
+    if str(getattr(value, "Kind", "")) == "Utc":
+        return datetime(*parts, micro, tzinfo=timezone.utc).astimezone(TAIPEI)
+    return datetime(*parts, micro, tzinfo=TAIPEI)
+
+
+def _period_floor(period, first):
+    """Earliest stamp a bar overlapping ``first`` may carry (period start)."""
+    if period == "1w":
+        return first - timedelta(days=first.weekday())
+    if period == "1mo":
+        return first.replace(day=1)
+    return first
+
+
+def parse_kline(result, symbol, period, *, first=None, last=None):
+    """Validate a KLineResult.
+
+    Returns ``(bars, rejected)``. Raises when the reply is malformed or for
+    another symbol, a daily/intraday bar falls outside the requested window, or
+    two bars for the same time disagree.
+    """
+    market, code = split_symbol(symbol)
+    if result is None or not hasattr(result, "KLineList"):
+        raise SparkError("malformed_reply", "KLineResult")
+    if str(getattr(result, "StockCode", "")).strip() != code or str(getattr(result, "MarketNo", "")) != market:
+        raise SparkError("symbol_mismatch")
+    bars, rejected = {}, 0
+    for row in list(result.KLineList or []):
+        try:
+            at = _stamp(row.TimeStamp)
+            o, h, l, c = (_number(getattr(row, name)) for name in ("OpenPrice", "HighPrice", "LowPrice", "ClosePrice"))
+            volume = _count(row.DealVol)
+        except (AttributeError, TypeError, ValueError, OverflowError):
+            rejected += 1
+            continue
+        if min(o, h, l, c) <= 0 or h < max(o, c, l) or l > min(o, c):
+            rejected += 1
+            continue
+        # Weekly/monthly bars may be stamped at the period start, so they only
+        # need to overlap the requested window.
+        if first is not None and not _period_floor(period, first) <= at.date() <= last:
+            raise SparkError("bar_out_of_range")
+        key = at.isoformat() if period in INTRADAY else at.date().isoformat()
+        # Volume unit (shares or lots) is not verified yet: keep it raw.
+        item = {"time": key, "open": o, "high": h, "low": l, "close": c, "volume_raw": volume}
+        if key in bars and bars[key] != item:
+            raise SparkError("conflicting_bars")
+        bars[key] = item
+    return [bars[key] for key in sorted(bars)], rejected
+
+
+QUOTE_FIELDS = {
+    "open": "OpenPrice", "high": "HighPrice", "low": "LowPrice", "last": "DealPrice",
+    "bid": "BuyPrice", "ask": "SellPrice", "previous_close": "YstPrice",
+    "limit_up": "UpStopPrice", "limit_down": "DownStopPrice",
+}
+
+
+def parse_watchlist(result, symbols, *, now):
+    """Map QueryWatchListResult rows to ``({symbol: snapshot}, rejected)``."""
+    if result is None or not hasattr(result, "QueryWatchList"):
+        raise SparkError("malformed_reply", "QueryWatchListResult")
+    wanted = set(symbols)
+    local_now = now.astimezone(TAIPEI)
+    snapshots, rejected = {}, 0
+    for row in list(result.QueryWatchList or []):
+        try:
+            suffix = SUFFIXES.get(str(row.MarketNo))
+            symbol = f"{str(row.StkCode).strip()}.{suffix}"
+            if not suffix or symbol not in wanted:
+                rejected += 1
+                continue
+            item = {"symbol": symbol, "name": str(row.StkName or "").strip(), "source": SOURCE,
+                    "fetched_at": local_now.isoformat(), "total_volume_raw": _count(row.TotalVol)}
+            for name, attr in QUOTE_FIELDS.items():
+                value = _number(getattr(row, attr))
+                item[name] = value if value > 0 else None
+            stamp = _stamp(row.Time)
+            item["quote_time"] = stamp.isoformat()
+        except (AttributeError, TypeError, ValueError, OverflowError):
+            rejected += 1
+            continue
+        traded = [item[k] for k in ("open", "last") if item[k] is not None]
+        high, low = item["high"], item["low"]
+        if (high is not None and max(traded + [low or 0]) > high) \
+                or (low is not None and traded and min(traded) < low) \
+                or stamp > local_now + timedelta(minutes=5):
+            rejected += 1
+            continue
+        if symbol in snapshots:
+            raise SparkError("duplicate_symbol")
+        snapshots[symbol] = item
+    return snapshots, rejected
+
+
+MAX_ITEMS = 20000
+MAX_DEPTH = 8
+
+
+def to_plain(value, *, depth=0):
+    """Convert SDK result objects (public fields/properties) to JSON-safe data.
+
+    Strict: oversized, too deep or unreadable replies raise instead of being
+    silently truncated, so account data is never reported as complete when it
+    is not.
+    """
+    if depth > MAX_DEPTH:
+        raise SparkError("reply_too_deep")
+    if value is None or isinstance(value, (bool, int, str)):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise SparkError("malformed_reply", "non-finite number")
+        return value
+    if isinstance(value, datetime):
+        return _stamp(value).isoformat()
+    if isinstance(value, (list, tuple)):
+        return _plain_items(value, depth)
+    get_type = getattr(value, "GetType", None)
+    if callable(get_type):
+        kind = get_type()
+        name = str(getattr(kind, "FullName", ""))
+        if name == "System.DateTime":
+            return _stamp(value).isoformat()
+        if getattr(kind, "IsEnum", False):
+            return str(value)
+        if getattr(kind, "IsPrimitive", False) or name in ("System.String", "System.Decimal"):
+            text = str(value)
+            try:
+                number = float(text)
+            except ValueError:
+                return text
+            if not math.isfinite(number):
+                raise SparkError("malformed_reply", "non-finite number")
+            return int(text) if re.fullmatch(r"-?[0-9]+", text) else number
+        if hasattr(value, "Count") and hasattr(value, "GetEnumerator"):
+            return _plain_items(value, depth)
+        out = {}
+        for member in list(kind.GetFields()) + list(kind.GetProperties()):
+            if getattr(member, "IsStatic", False):
+                continue
+            if hasattr(member, "GetIndexParameters") and len(member.GetIndexParameters()):
+                continue
+            try:
+                item = getattr(value, member.Name)
+            except Exception:
+                raise SparkError("malformed_reply", "unreadable field") from None
+            out[member.Name] = to_plain(item, depth=depth + 1)
+        return out
+    if hasattr(value, "__dict__"):
+        return {key: to_plain(item, depth=depth + 1)
+                for key, item in vars(value).items() if not key.startswith("_")}
+    raise SparkError("malformed_reply", "unsupported value")
+
+
+def _plain_items(items, depth):
+    out = []
+    for item in items:
+        if len(out) >= MAX_ITEMS:
+            raise SparkError("reply_too_large")
+        out.append(to_plain(item, depth=depth + 1))
+    return out
+
+
+def shape(plain):
+    """Describe a converted reply without any values (safe for public logs)."""
+    if isinstance(plain, dict):
+        return {"fields": len(plain),
+                "lists": {key: len(item) for key, item in sorted(plain.items()) if isinstance(item, list)}}
+    if isinstance(plain, list):
+        return {"rows": len(plain)}
+    return {"type": type(plain).__name__}
+
+
+class RateLimiter:
+    def __init__(self, intervals, clock=_time.monotonic, sleep=_time.sleep):
+        self._intervals, self._clock, self._sleep = dict(intervals), clock, sleep
+        self._last = {}
+
+    def wait(self, function):
+        gap = self._intervals[function]
+        last = self._last.get(function)
+        if last is not None:
+            remaining = gap - (self._clock() - last)
+            if remaining > 0:
+                self._sleep(remaining)
+        self._last[function] = self._clock()
+
+
+# Registered read-only queries: name -> (SDK method, account kind, seconds
+# between calls). Yuanta limits: GetKLine 1/s, other queries 3/s,
+# GetPrefundedMargin 1 per 10 s, GetStockEarmark 1 per 4 s.
+QUERIES = {
+    "kline": ("GetKLineSync", "any", 1.1),
+    "watchlist": ("GetWatchListAllSync", "any", 0.4),
+    "stock_information": ("GetStockInformationSync", "any", 0.4),
+    "tick_detail": ("GetStkTickDetailSync", "any", 0.4),
+    "classify_price": ("GetStkClassifyPriceSync", "any", 0.4),
+    "quote_list": ("GetQuoteListSync", "any", 0.4),
+    "user_permission": ("GetUserPermissionSync", "any", 0.4),
+    "order_trade_report": ("GetOrderTradeReportSync", "any", 0.4),
+    "real_report": ("GetRealReportSync", "any", 0.4),
+    "real_report_merge": ("GetRealReportMergeSync", "any", 0.4),
+    "store_summary": ("GetStoreSummarySync", "stock", 0.4),
+    "unrealized_detail": ("GetUnrealizedGainLossDetailSync", "stock", 0.4),
+    "realized_gain_loss": ("GetHisRealizedGainLossSync", "stock", 0.4),
+    "transaction_outlay": ("GetStkTransactionOutlaySync", "stock", 0.4),
+    "bank_balance": ("GetBankBalanceSync", "stock", 0.4),
+    "prefunded_margin": ("GetPrefundedMarginSync", "stock", 10.5),
+    "stock_earmark": ("GetStockEarmarkSync", "stock", 4.5),
+    "condition_strategy": ("GetConditionStrategySync", "stock", 0.4),
+    "condition_strategy_history": ("GetHisConditionStrategySync", "stock", 0.4),
+    "fut_store_summary": ("GetFutStoreSummarySync", "futures", 0.4),
+    "ov_fut_store_summary": ("GetOVFutStoreSummarySync", "futures", 0.4),
+    "fut_interest_store": ("GetFutInterestStoreSync", "futures", 0.4),
+    "fut_deposit_optimum": ("GetFutDepositOptimumSync", "futures", 0.4),
+    "fut_spread_store": ("GetFutSprStoreSync", "futures", 0.4),
+}
+QUERY_METHODS = frozenset(method for method, _, _ in QUERIES.values())
+# Queries that never return account data.
+MARKET_QUERIES = frozenset({"kline", "watchlist", "stock_information", "tick_detail", "classify_price", "quote_list"})
+
+
+def _slash(day):
+    if type(day) is not date:
+        raise ValueError("expected a date")
+    return day.strftime("%Y/%m/%d")
+
+
+def _code(code):
+    if code and not CODE.fullmatch(code):
+        raise ValueError("invalid stock code")
+    return code
+
+
+def runtime_config_path(folder):
+    """pythonnet needs both shared frameworks; the SDK references ASP.NET Core."""
+    path = os.path.join(folder, "runtimeconfig.json")
+    config = {"runtimeOptions": {"tfm": "net8.0", "frameworks": [
+        {"name": "Microsoft.NETCore.App", "version": "8.0.0"},
+        {"name": "Microsoft.AspNetCore.App", "version": "8.0.0"},
+    ]}}
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump(config, handle)
+    return path
+
+
+_SDK = None
+
+
+def load_sdk(sdk_dir):  # pragma: no cover - needs the official SDK and .NET 8
+    """Load the official SDK through pythonnet once per process."""
+    global _SDK
+    if _SDK is not None:
+        return _SDK
+    dll = os.path.join(sdk_dir, "YuantaSparkAPI.dll")
+    if not os.path.isabs(sdk_dir) or not os.path.isfile(dll):
+        raise SparkError("sdk_missing", "YuantaSparkAPI.dll not found in YUANTA_SPARK_SDK_DIR")
+    import pythonnet
+
+    folder = tempfile.mkdtemp(prefix="spark-rt-")
+    try:
+        pythonnet.load("coreclr", runtime_config=runtime_config_path(folder))
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)  # Holds no secrets.
+    import clr
+
+    clr.AddReference(dll)
+    clr.AddReference("System.Collections")
+    import YuantaOneAPI
+    from System.Collections.Generic import List
+
+    _SDK = (YuantaOneAPI, List)
+    return _SDK
+
+
+class SparkSession:
+    """One logged-in, read-only SPARK connection. Single-use context manager."""
+
+    def __init__(self, settings, *, sdk=None, list_type=None, log_dir=None, timeout=20.0,
+                 limiter=None, clock=None):
+        if not isinstance(settings, SparkSettings):
+            raise TypeError("settings must be SparkSettings")
+        self.settings = settings
+        self._sdk, self._list = (sdk, list_type) if sdk is not None else load_sdk(settings.sdk_dir)
+        # SDK logs may contain account data; a folder created here is deleted on close.
+        self._owns_log_dir = not log_dir
+        self._log_dir = log_dir or tempfile.mkdtemp(prefix="spark-log-")
+        self._timeout = timeout
+        self._limiter = limiter or RateLimiter({method: gap for method, _, gap in QUERIES.values()})
+        self._now = clock or (lambda: datetime.now(TAIPEI))
+        self._events = queue.Queue()
+        self._trader = None
+        self._handler = None
+        self._state = "new"
+        self._lock = threading.RLock()
+        self._keep_values = True
+        self.cleanup_failures = []
+
+    @property
+    def state(self):
+        return self._state
+
+    # SDK callback; runs on a .NET thread. Keep it minimal.
+    def _on_response(self, mark, index, name, handle, value):
+        # After login only event codes are kept, so account data never lingers.
+        self._events.put((int(mark), int(index), str(name or ""), value if self._keep_values else None))
+
+    def _await(self, accept, failure, what):
+        deadline = _time.monotonic() + self._timeout
+        while True:
+            remaining = deadline - _time.monotonic()
+            if remaining <= 0:
+                raise SparkError("timeout", what)
+            try:
+                event = self._events.get(timeout=remaining)
+            except queue.Empty:
+                raise SparkError("timeout", what) from None
+            reason = failure(event)
+            if reason:
+                raise SparkError(reason, what)
+            if accept(event):
+                return event
+
+    def __enter__(self):
+        with self._lock:
+            return self._enter()
+
+    def _enter(self):
+        if self._state != "new":
+            raise SparkError("session_reused")
+        self._state = "opening"
+        sdk = self._sdk
+        try:
+            self._trader = sdk.YuantaSparkAPITrader(self._log_dir)
+            self._handler = sdk.OnResponseEventHandler(self._on_response)
+            self._trader.OnResponse += self._handler
+            self._open()
+            self._login()
+        except BaseException:
+            self.close()
+            raise
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
+
+    @staticmethod
+    def _connection_failure(event):
+        mark, index, _, _ = event
+        return OPEN_FAILURES.get(index) if mark == 0 else None
+
+    def _open(self):
+        self._trader.Open(getattr(self._sdk.enumEnvironmentMode, self.settings.environment))
+
+        def failure(event):
+            reason = self._connection_failure(event)
+            if reason:
+                return reason
+            mark, index, _, value = event
+            if mark == 0 and index == 0 and "無法" in str(value):
+                return "open_failed"
+            return None
+
+        self._await(lambda e: e[0] == 0 and e[1] == CONNECTED, failure, "open")
+        self._state = "connected"
+        self._check_events()  # A disconnect right behind Connect must stop the login.
+
+    def _login(self):
+        s = self.settings
+        accepted = (self._trader.Login(s.pfx_path, s.pfx_password, s.account, s.password)
+                    if s.pfx_path else self._trader.Login(s.account, s.password))
+        if accepted is False:
+            raise SparkError("login_rejected", "SDK refused the login call")
+
+        def failure(event):
+            reason = self._connection_failure(event)
+            if reason:
+                return reason
+            mark, index, name, value = event
+            if mark == 1 and name == "Login":
+                code = str(getattr(getattr(value, "LoginStatus", None), "MsgCode", ""))
+                return None if code in LOGIN_OK else f"login_failed_{code if re.fullmatch(r'[0-9]{4,5}', code) else 'unknown'}"
+            if mark == 1 and name == "" and index in LOGIN_FAILURES:
+                return LOGIN_FAILURES[index]
+            return None
+
+        # The reply carries the customer name and national ID: never stored.
+        self._await(lambda e: e[0] == 1 and e[2] == "Login", failure, "login")
+        self._keep_values = False
+        self._state = "logged_in"
+        self._check_events()  # A suspension may arrive right behind the login reply.
+
+    def _drop_events(self):
+        while True:
+            try:
+                self._events.get_nowait()
+            except queue.Empty:
+                return
+
+    def close(self):
+        """Release the connection. Returns the names of cleanup steps that failed."""
+        with self._lock:
+            return self._close()
+
+    def _close(self):
+        self._keep_values = False
+        self._drop_events()
+        trader, self._trader = self._trader, None
+        was_logged_in = self._state == "logged_in"
+        self._state = "closed"
+        failed = []
+        if trader is None:
+            self._remove_logs(failed)
+            self.cleanup_failures.extend(failed)
+            return failed
+        if self._handler is not None:
+            try:
+                trader.OnResponse -= self._handler
+            except Exception:
+                failed.append("unsubscribe")
+        for step in ("LogOut", "Close", "Dispose"):
+            if step == "LogOut" and not was_logged_in:
+                continue
+            try:
+                getattr(trader, step)()
+            except Exception:
+                failed.append(step)
+        self._handler = None
+        self._drop_events()
+        self._remove_logs(failed)
+        self.cleanup_failures.extend(failed)
+        return failed
+
+    def _remove_logs(self, failed):
+        if self._owns_log_dir and os.path.exists(self._log_dir):
+            try:
+                shutil.rmtree(self._log_dir)
+            except OSError:
+                failed.append("log_dir")
+
+    def _check_events(self):
+        """Drain callbacks; a disconnect, logout, limit or suspension ends the session."""
+        while True:
+            try:
+                mark, index, name, _ = self._events.get_nowait()
+            except queue.Empty:
+                return
+            reason = OPEN_FAILURES.get(index) if mark == 0 else (
+                LOGIN_FAILURES.get(index) if mark == 1 and name == "" else None)
+            if reason:
+                self.close()
+                raise SparkError(reason, "after login")
+
+    def _call(self, name, *args):
+        if name not in QUERIES:
+            raise PermissionError(f"{name} is not a registered read-only SPARK query")
+        method, kind, _ = QUERIES[name]
+        if kind != "any" and kind != self.settings.kind:
+            raise SparkError("wrong_account_kind", f"{name} needs a {kind} account")
+        with self._lock:
+            if self._state != "logged_in" or self._trader is None:
+                raise SparkError("not_logged_in")
+            self._check_events()
+            self._limiter.wait(method)
+            self._check_events()  # Events may arrive while waiting for the rate limit.
+            try:
+                reply = getattr(self._trader, method)(*args)
+                success = reply is not None and reply.Success is True
+                value = reply.objValue if success else None
+            except Exception as exc:
+                # Any query failure ends the session; there is no automatic re-login.
+                self.close()
+                raise SparkError("query_failed", f"{name} {type(exc).__name__}") from None
+            if not success:
+                self.close()
+                raise SparkError("query_failed", name)
+            if value is None:
+                self.close()
+                raise SparkError("malformed_reply", f"{name} returned no object")
+            self._check_events()
+        return value
+
+    def _market(self, name):
+        return getattr(self._sdk.enumMarketType, name)
+
+    def _lang(self):
+        return self._sdk.enumLangType.UTF8
+
+    def _instrument_list(self, item_type, symbols, limit):
+        symbols = sorted(set(symbols))
+        if not 0 < len(symbols) <= limit:
+            raise ValueError(f"symbol count must be 1..{limit}")
+        items = self._list[item_type]()
+        for symbol in symbols:
+            market, code = split_symbol(symbol)
+            item = item_type()
+            item.MarketType = self._market(market)
+            item.StockCode = code
+            items.Add(item)
+        return symbols, items
+
+    # Market data -----------------------------------------------------------
+    def kline(self, symbol, period, start, end):
+        """Return ``(bars, rejected)`` for one symbol, splitting long ranges."""
+        market, code = split_symbol(symbol)
+        if period not in PERIODS:
+            raise ValueError("unknown K-line period")
+        member = getattr(self._sdk.KLineType, PERIODS[period][0])
+        merged, rejected = {}, 0
+        for first, last in kline_windows(period, start, end, today=self._now().date()):
+            value = self._call("kline", self.settings.account, member, self._market(market), code,
+                               _slash(first), _slash(last), self._lang())
+            bars, dropped = parse_kline(value, symbol, period, first=first, last=last)
+            rejected += dropped
+            for bar in bars:
+                if bar["time"] in merged and merged[bar["time"]] != bar:
+                    raise SparkError("conflicting_bars")
+                merged[bar["time"]] = bar
+        return [merged[key] for key in sorted(merged)], rejected
+
+    def watchlist(self, symbols):
+        """Return ``({symbol: snapshot}, rejected)`` for up to 600 symbols."""
+        symbols, quotes = self._instrument_list(self._sdk.Quote, symbols, MAX_WATCHLIST)
+        value = self._call("watchlist", self.settings.account, quotes, self._lang(), False)
+        return parse_watchlist(value, symbols, now=self._now())
+
+    def stock_information(self, symbols):
+        _, items = self._instrument_list(self._sdk.StkInfo, symbols, MAX_INFO)
+        return to_plain(self._call("stock_information", self.settings.account, items, self._lang()))
+
+    def tick_detail(self, symbol, *, last_count=20, start="09:00:00", end="13:30:00", by_range=False):
+        market, code = split_symbol(symbol)
+        if not (CLOCK.fullmatch(start) and CLOCK.fullmatch(end)) or not 0 < int(last_count) <= 1000:
+            raise ValueError("invalid tick query")
+        select = getattr(self._sdk.enumStkTickSelectType, "區間查詢" if by_range else "最後筆數")
+        return to_plain(self._call("tick_detail", self.settings.account, self._market(market), code,
+                                   select, start, end, int(last_count), self._lang()))
+
+    def classify_price(self, symbol):
+        market, code = split_symbol(symbol)
+        return to_plain(self._call("classify_price", self.settings.account, self._market(market), code, self._lang()))
+
+    def quote_list(self):
+        return to_plain(self._call("quote_list", self.settings.account))
+
+    # Account (read-only) ---------------------------------------------------
+    def user_permission(self):
+        return to_plain(self._call("user_permission", self.settings.account, self._lang()))
+
+    def order_trade_report(self, *, hide_cancelled=False):
+        return to_plain(self._call("order_trade_report", bool(hide_cancelled), self.settings.account, self._lang()))
+
+    def real_report(self, merged=False):
+        name = "real_report_merge" if merged else "real_report"
+        return to_plain(self._call(name, self.settings.account, self._lang()))
+
+    def store_summary(self):
+        return to_plain(self._call("store_summary", self.settings.account, self._lang()))
+
+    def unrealized_detail(self, symbol):
+        market, code = split_symbol(symbol)
+        return to_plain(self._call("unrealized_detail", self.settings.account, self._market(market), code, self._lang()))
+
+    def realized_gain_loss(self, start, end):
+        if _slash(start) and start > end:
+            raise ValueError("invalid date range")
+        return to_plain(self._call("realized_gain_loss", self.settings.account, _slash(start), _slash(end), self._lang()))
+
+    def transaction_outlay(self):
+        return to_plain(self._call("transaction_outlay", self.settings.account, self._lang()))
+
+    def bank_balance(self):
+        return to_plain(self._call("bank_balance", self.settings.account, self._lang()))
+
+    def prefunded_margin(self, currency="TWD"):
+        if currency not in CURRENCIES:
+            raise ValueError("unsupported currency")
+        return to_plain(self._call("prefunded_margin", self.settings.account, currency, self._lang()))
+
+    def stock_earmark(self):
+        return to_plain(self._call("stock_earmark", self.settings.account, self._lang()))
+
+    def condition_strategy(self, strategy_type=6, code=""):
+        if int(strategy_type) not in range(1, 7):
+            raise ValueError("invalid strategy type")
+        return to_plain(self._call("condition_strategy", self.settings.account, int(strategy_type), _code(code),
+                                   self._lang()))
+
+    def condition_strategy_history(self, start, end, strategy_type=6, code=""):
+        if int(strategy_type) not in range(1, 7) or _slash(start) and start > end:
+            raise ValueError("invalid strategy query")
+        return to_plain(self._call("condition_strategy_history", self.settings.account, int(strategy_type),
+                                   _code(code), _slash(start), _slash(end), self._lang()))
+
+    # Futures account (read-only) -------------------------------------------
+    def fut_store_summary(self, overseas=False):
+        name = "ov_fut_store_summary" if overseas else "fut_store_summary"
+        return to_plain(self._call(name, self.settings.account, self._lang()))
+
+    def fut_interest_store(self, detail=False, currency="TWD"):
+        if currency not in CURRENCIES:
+            raise ValueError("unsupported currency")
+        return to_plain(self._call("fut_interest_store", self.settings.account, "2" if detail else "1", currency,
+                                   self._lang()))
+
+    def fut_deposit_optimum(self):
+        return to_plain(self._call("fut_deposit_optimum", self.settings.account, self._lang()))
+
+    def fut_spread_store(self):
+        return to_plain(self._call("fut_spread_store", self.settings.account, self._lang()))
