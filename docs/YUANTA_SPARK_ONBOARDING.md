@@ -9,7 +9,7 @@
 ## 已實測
 - 雲端 Ubuntu 24.04 安裝 `aspnetcore-runtime-8.0` 與 pythonnet 3.2.1 後，SDK 可以載入並建立連線物件。pythonnet 的 runtime config 必須同時列出 `Microsoft.NETCore.App` 與 `Microsoft.AspNetCore.App`。
 - 用 SDK 的真實 .NET 物件驗證過 K 線、報價表解析與通用轉換。
-- Windows 版套件缺少 Linux 原生 gRPC 函式庫，Actions 要用元大官方 **linux-x64** 版套件。
+- Windows 版套件缺少 Linux 原生 gRPC 函式庫（實測載入失敗）；官方 **linux-x64** 版含 `libgrpc_csharp_ext.x64.so`，實測可載入。Actions 使用 linux-x64 版。
 
 ## 支援的查詢（`QUERIES`）
 | 類別 | 功能 |
@@ -27,15 +27,16 @@
 - 已登入不可重複登入，登入失敗 4 秒才能再試，每帳號每日登入次數有上限。轉接層一次連線只登入一次，失敗不自動重試；workflow 拒絕「Re-run」。
 
 ## 設定步驟（需要帳號持有人操作）
-1. 從元大 API 專區下載 **YuantaSparkAPI_linux-x64_Python** 套件，放到可用 HTTPS 下載的位置，取得檔案 SHA-256。
-2. GitHub repo → Settings → Environments 建立 `yuanta-spark`，限定 `main` 分支，建議開啟 Required reviewers。
-3. 在該 Environment 新增 secrets：
+SDK 由 workflow 直接從元大官方網址下載 `YuantaSparkAPI_linux-x64_Python.zip`，並比對 workflow 內固定的 SHA-256（2026-12-12 版本：`19e9db4f…aac045853`）。元大更新 SDK 時網址不變、SHA-256 會變，workflow 會停下來，確認新版後再更新 SHA-256。不需要本機電腦。
+
+1. GitHub repo → Settings → Environments 建立 `yuanta-spark`，限定 `main` 分支，建議開啟 Required reviewers。
+2. 在該 Environment 新增 secrets：
    - `YUANTA_SPARK_ACCOUNT`：證券帳號（S + 分公司 4 碼 + 帳號 7 碼）
    - `YUANTA_SPARK_PASSWORD`：登入密碼
    - `YUANTA_SPARK_PFX_B64`：憑證 .pfx 檔的 base64 內容
    - `YUANTA_SPARK_PFX_PASSWORD`：憑證密碼
-4. 新增 variables：`YUANTA_SPARK_SDK_URL`、`YUANTA_SPARK_SDK_SHA256`，可選 `YUANTA_SPARK_ENV`（`PROD` 或 `UAT`，預設 PROD）。variables 是公開可見的，下載網址不可帶 token 或簽章參數。
-5. Actions → Yuanta SPARK probe → Run workflow。輸出只有狀態碼與筆數。
+3. 可選 variable `YUANTA_SPARK_ENV`：`PROD`（預設）或 `UAT`。
+4. Actions → Yuanta SPARK probe → Run workflow。輸出只有狀態碼與筆數。
 
 ## 安全要求
 - repo 與 Actions log 是公開的。程式不輸出帳號、姓名、身分證字號、餘額或持股；SDK 的主控台輸出被丟棄，log 資料夾用完即刪。
