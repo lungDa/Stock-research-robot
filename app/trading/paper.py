@@ -6,7 +6,8 @@ from app.db import Session
 from app.trading.fees import PaperFeeSetting, fee_breakdown
 from app.trading.tw_rules import validate_order_mode
 from app.trading.models import (PaperAccount, PaperOrder, PaperExecution,
-                                PaperPosition, PaperRiskLimit, PaperAllocation, PaperOrderDetail)
+                                PaperPosition, PaperRiskLimit, PaperAllocation, PaperOrderDetail,
+                                PaperRiskRule, PaperTradePlan)
 
 class PaperTradeRejected(ValueError): pass
 
@@ -165,3 +166,162 @@ def update_fee_settings(user, mode, discount, minimum_fee):
         if not cfg: raise PaperTradeRejected("模擬費率設定不存在")
         cfg.mode=mode;cfg.discount=Decimal(str(discount));cfg.minimum_fee=Decimal(str(minimum_fee))
     return {"mode":mode,"discount":str(discount),"minimum_fee":str(minimum_fee)}
+
+
+# --- Day-trade risk rules, sizing and plans (adapted from day-trader-skill, MIT) ---
+
+def _rules_row(s, a):
+    from app.trading.risk_gate import default_rules
+    row = s.get(PaperRiskRule, a.id)
+    if row is None:
+        d = default_rules(a.initial_cash)
+        row = PaperRiskRule(account_id=a.id, max_loss_per_trade=d.max_loss_per_trade,
+                            max_daily_loss=d.max_daily_loss, max_trades_per_day=d.max_trades_per_day,
+                            min_reward_risk=d.min_reward_risk, cash_buffer_pct=d.cash_buffer_pct,
+                            no_entries_before="09:05", no_entries_after="13:00")
+        s.add(row); s.flush()
+    return row
+
+
+def _rules(row):
+    from app.trading.risk_gate import RiskRules, parse_hhmm
+    return RiskRules(max_loss_per_trade=Decimal(row.max_loss_per_trade),
+                     max_daily_loss=Decimal(row.max_daily_loss),
+                     max_trades_per_day=row.max_trades_per_day,
+                     min_reward_risk=Decimal(row.min_reward_risk),
+                     cash_buffer_pct=Decimal(row.cash_buffer_pct),
+                     no_entries_before=parse_hhmm(row.no_entries_before),
+                     no_entries_after=parse_hhmm(row.no_entries_after))
+
+
+def _cents(value):
+    return format(Decimal(value).quantize(Decimal("0.01")), "f")
+
+
+def _rules_dict(row):
+    return {"max_loss_per_trade": _cents(row.max_loss_per_trade), "max_daily_loss": _cents(row.max_daily_loss),
+            "max_trades_per_day": row.max_trades_per_day, "min_reward_risk": _cents(row.min_reward_risk),
+            "cash_buffer_pct": _cents(row.cash_buffer_pct), "no_entries_before": row.no_entries_before,
+            "no_entries_after": row.no_entries_after}
+
+
+def _account(s, user, lock=False):
+    q = select(PaperAccount).where(PaperAccount.user == user)
+    a = s.scalar(q.with_for_update() if lock else q)
+    if not a: raise PaperTradeRejected("模擬帳戶不存在")
+    return a
+
+
+def risk_rules(user):
+    with Session.begin() as s:
+        return _rules_dict(_rules_row(s, _account(s, user)))
+
+
+def update_risk_rules(user, **changes):
+    from app.trading.risk_gate import parse_hhmm
+    allowed = {"max_loss_per_trade", "max_daily_loss", "max_trades_per_day", "min_reward_risk",
+               "cash_buffer_pct", "no_entries_before", "no_entries_after"}
+    if set(changes) - allowed: raise PaperTradeRejected("不支援的風控欄位")
+    with Session.begin() as s:
+        row = _rules_row(s, _account(s, user, lock=True))
+        values = {**_rules_dict(row), **{k: v for k, v in changes.items() if v is not None}}
+        try:
+            money = {k: Decimal(str(values[k])) for k in ("max_loss_per_trade", "max_daily_loss",
+                                                          "min_reward_risk", "cash_buffer_pct")}
+            trades = values["max_trades_per_day"]
+            before, after = parse_hhmm(values["no_entries_before"]), parse_hhmm(values["no_entries_after"])
+        except (InvalidOperation, TypeError, ValueError) as exc:
+            raise PaperTradeRejected(f"風控設定無效：{exc}") from exc
+        if (any(not v.is_finite() for v in money.values()) or money["max_loss_per_trade"] <= 0
+                or money["max_daily_loss"] < money["max_loss_per_trade"] or money["min_reward_risk"] < 0
+                or not 0 <= money["cash_buffer_pct"] < 100 or type(trades) is not int or not 1 <= trades <= 50
+                or not before < after):
+            raise PaperTradeRejected("風控設定無效：每日虧損上限須不小於每筆上限，筆數1至50，時段開始須早於結束")
+        for k, v in money.items(): setattr(row, k, v)
+        row.max_trades_per_day = trades
+        row.no_entries_before, row.no_entries_after = values["no_entries_before"], values["no_entries_after"]
+        return _rules_dict(row)
+
+
+def _day_context(s, a, day, read=None):
+    from app.trading.risk_gate import DayContext
+    from app.services.trading_calendar import cached_read, session
+    done = s.scalars(select(PaperTradePlan).where(PaperTradePlan.account_id == a.id,
+                     PaperTradePlan.trade_date == day, PaperTradePlan.status == "EXECUTED")).all()
+    return DayContext(trades_today=len(done), risk_used_today=sum((p.max_loss for p in done), Decimal(0)),
+                      symbols_today=frozenset(p.symbol for p in done),
+                      session_open=session(day, read or cached_read))
+
+
+def _now(now):
+    from app.services.freshness import local_now
+    return now or local_now()
+
+
+def plan_trade(user, symbol, entry, stop, target, asset_type="STOCK", order_mode="REGULAR", now=None):
+    """Size a long entry from its stop and run the risk gate. Stores the plan only on PASS."""
+    from app.services.freshness import TAIPEI
+    from app.trading.risk_gate import check_entry
+    from app.trading.sizing import SizingRejected, size_long
+    symbol = normalize_symbol(symbol)
+    now = _now(now)
+    day = now.astimezone(TAIPEI).date()
+    with Session.begin() as s:
+        a = _account(s, user, lock=True)
+        if a.halted: raise PaperTradeRejected("模擬交易已緊急停止")
+        row = _rules_row(s, a)
+        rules = _rules(row)
+        limits = s.get(PaperRiskLimit, a.id)
+        cfg = s.get(PaperFeeSetting, a.id)
+        if not limits or not cfg: raise PaperTradeRejected("模擬帳戶設定不完整")
+        held = s.scalar(select(PaperPosition).where(PaperPosition.account_id == a.id,
+                        PaperPosition.symbol == symbol))
+        try:
+            sized = size_long(entry, stop, target, trade_date=day, asset_type=asset_type, order_mode=order_mode,
+                              max_loss=rules.max_loss_per_trade, cash=a.cash,
+                              cash_buffer_pct=rules.cash_buffer_pct, max_order_value=limits.max_order_value,
+                              max_position_value=limits.max_position_value,
+                              position_value=(held.quantity if held else 0) * Decimal(str(entry)),
+                              fees=(cfg.mode, cfg.discount, cfg.minimum_fee))
+        except (SizingRejected, InvalidOperation, ValueError) as exc:
+            return {"verdict": "BLOCK", "reasons": [f"張數試算：{exc}"], "checks": [], "plan": None,
+                    "rules": _rules_dict(row)}
+        sized["symbol"] = symbol
+        result = check_entry(sized, rules, _day_context(s, a, day), now)
+        plan_id = None
+        if result["verdict"] == "PASS":
+            p = PaperTradePlan(account_id=a.id, trade_date=day, symbol=symbol, asset_type=asset_type,
+                               order_mode=order_mode, entry=Decimal(sized["entry"]), stop=Decimal(sized["stop"]),
+                               target=Decimal(sized["target"]), quantity=sized["shares"],
+                               max_loss=Decimal(sized["max_loss_twd"]), status="PLANNED")
+            s.add(p); s.flush(); plan_id = p.id
+        return {**result, "plan_id": plan_id, "plan": sized, "rules": _rules_dict(row)}
+
+
+def execute_plan(user, plan_id, now=None):
+    """Fill a stored PASS plan at its entry price after re-checking today's limits."""
+    from app.services.freshness import TAIPEI
+    from app.trading.risk_gate import check_entry
+    now = _now(now)
+    day = now.astimezone(TAIPEI).date()
+    with Session.begin() as s:
+        a = _account(s, user, lock=True)
+        p = s.get(PaperTradePlan, plan_id) if type(plan_id) is int else None
+        if not p or p.account_id != a.id: raise PaperTradeRejected("找不到這筆計畫")
+        if p.status == "EXECUTED":
+            return {"order_id": p.order_id, "status": "FILLED", "duplicate": True, "plan_id": p.id}
+        if p.trade_date != day: raise PaperTradeRejected("計畫已過期，請重新試算")
+        rules = _rules(_rules_row(s, a))
+        plan = {"symbol": p.symbol, "entry": str(p.entry), "stop": str(p.stop),
+                "max_loss_twd": str(p.max_loss),
+                "reward_risk": str(((p.target - p.entry) / (p.entry - p.stop)).quantize(Decimal("0.01"), rounding="ROUND_FLOOR"))}
+        verdict = check_entry(plan, rules, _day_context(s, a, day), now)
+        if verdict["verdict"] != "PASS":
+            raise PaperTradeRejected("風控阻擋：" + "；".join(verdict["reasons"]))
+        args = (p.symbol, p.quantity, p.entry, p.asset_type, p.order_mode)
+    symbol, quantity, entry, asset_type, order_mode = args
+    fill = execute(user, f"plan-{plan_id}", symbol, "BUY", quantity, entry, asset_type, order_mode)
+    with Session.begin() as s:
+        p = s.get(PaperTradePlan, plan_id)
+        p.status, p.order_id = "EXECUTED", fill["order_id"]
+    return {**fill, "plan_id": plan_id}
