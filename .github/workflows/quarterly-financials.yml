@@ -1,0 +1,42 @@
+name: MOPS quarterly income summaries
+# One MOPS t163sb04 request covers a market-quarter (~1,000 companies). Keeps
+# 13 quarters for the LINE "財報 2330" single-quarter summary. Older quarters
+# are downloaded once; the latest two are refreshed every 3 days.
+on:
+  workflow_dispatch:
+    inputs:
+      max_requests:
+        description: '本輪最多下載幾份季報彙總（冷啟動共 26 份）'
+        required: false
+        default: '8'
+  schedule:
+    # 07:20 and 21:20 Taipei.
+    - cron: '20 13,23 * * *'
+permissions:
+  contents: read
+concurrency:
+  group: quarterly-financials
+  cancel-in-progress: false
+jobs:
+  quarterly:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      DATABASE_URL: ${{ secrets.DATABASE_URL }}
+      USER_TOKENS_JSON: ${{ secrets.USER_TOKENS_JSON }}
+      MAX_REQUESTS: ${{ inputs.max_requests || '8' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install --disable-pip-version-check -r requirements-worker.txt
+      - name: Check database and maintenance state
+        run: |
+          python -c "import os; assert os.getenv('DATABASE_URL','').startswith(('postgres','postgresql')), 'DATABASE_URL missing'"
+          python -m jobs.maintenance_guard
+      - name: Download quarterly summaries
+        timeout-minutes: 12
+        run: |
+          case "$MAX_REQUESTS" in ''|*[!0-9]*) echo "max_requests must be a number"; exit 2;; esac
+          python -m jobs.refresh_quarterly_financials --seconds 600 --max-requests "$MAX_REQUESTS"

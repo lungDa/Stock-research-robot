@@ -1,0 +1,90 @@
+"""Download MOPS quarterly income summaries (t163sb04, one request per market-quarter).
+
+Keeps the last 13 fiscal quarters so single quarters, year-over-year changes
+and trailing four quarters can be derived. Quarters older than the latest two
+are downloaded once; the latest two are refreshed when older than 3 days,
+because late filers and restatements arrive after the deadline.
+
+Usage: python -m jobs.refresh_quarterly_financials [--max-requests 8] [--seconds 600]
+"""
+import argparse
+import time
+from datetime import date
+
+from app.db import get, init_db, leased, put
+from app.providers import mops_bulk as mb
+from app.providers import quarterly_financials as qf
+from app.services.freshness import local_now
+
+MARKETS = {'TW': 'sii', 'TWO': 'otc'}
+KEEP_QUARTERS = 13
+REFRESH_SECONDS = 3 * 86400
+PAUSE_SECONDS = 4
+QUARTER_END = {1: (3, 31), 2: (6, 30), 3: (9, 30), 4: (12, 31)}
+
+
+def quarters(today, count=KEEP_QUARTERS):
+    """Newest first: (year, season) whose quarter has ended."""
+    year, q = today.year, (today.month - 1) // 3  # the quarter before the current one
+    if q == 0:
+        year, q = year - 1, 4
+    out = []
+    while len(out) < count:
+        out.append((year, q))
+        year, q = (year, q - 1) if q > 1 else (year - 1, 4)
+    return out
+
+
+def run(*, max_requests=8, seconds=600, now=None, download=None, pause=PAUSE_SECONDS):
+    init_db()
+    now = now or local_now()
+    started = time.monotonic()
+    download = download or (lambda market, year, season: mb.download('t163sb04', market, year, season=season))
+    with leased('quarterly_financials:worker', seconds + 120) as owned:
+        if not owned:
+            return {'status': 'busy'}
+        done = skipped = failed = 0
+        wanted = quarters(now.date())
+        for index, (year, q) in enumerate(wanted):
+            for market, typek in MARKETS.items():
+                key = qf.snapshot_key(market, year, f'{q:02d}')
+                record = get(key)
+                recent = index < 2
+                if record and (not recent or time.time() - record.get('at', 0) < REFRESH_SECONDS):
+                    continue
+                if done + failed + skipped >= max_requests or time.monotonic() - started > seconds:
+                    return _finish(done, skipped, failed, 'budget')
+                try:
+                    html = download(typek, year, f'{q:02d}')
+                except Exception:
+                    # Redirects, throttling and timeouts: stop politely and retry next run.
+                    failed += 1
+                    return _finish(done, skipped, failed, 'download_failed')
+                try:
+                    rows = qf.parse(html, typek, year, f'{q:02d}')
+                except mb.ContractError:
+                    skipped += 1  # not published yet, or the page changed; keep any older snapshot
+                    time.sleep(pause)
+                    continue
+                put(key, {'at': time.time(), 'year': year, 'quarter': q, 'market': market,
+                          'basis': 'ytd_cumulative_thousand_twd', 'rows': rows})
+                done += 1
+                time.sleep(pause)
+        return _finish(done, skipped, failed, 'complete')
+
+
+def _finish(done, skipped, failed, reason):
+    result = {'status': 'partial' if failed else 'finished', 'downloaded': done, 'skipped': skipped,
+              'failed': failed, 'stopped': reason}
+    print(result)
+    return result
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--max-requests', type=int, default=8)
+    parser.add_argument('--seconds', type=int, default=600)
+    args = parser.parse_args()
+    outcome = run(max_requests=args.max_requests, seconds=args.seconds)
+    if outcome['status'] == 'partial':
+        raise SystemExit(1)

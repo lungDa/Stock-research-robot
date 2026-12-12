@@ -1,0 +1,41 @@
+name: Material news and insider filings
+# Official TWSE/TPEx OpenAPI daily reports (每日重大訊息, 內部人持股轉讓事前申報).
+# Notices are filed outside trading hours too, so this runs all week. The first
+# successful run of each feed only records a baseline; after that, new notices
+# for stocks on a subscriber's watchlist are pushed to LINE once.
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Preview only (no LINE push)'
+        type: boolean
+        default: false
+  schedule:
+    - cron: '7,37 * * * *'
+permissions:
+  contents: read
+concurrency:
+  group: disclosures
+  cancel-in-progress: false
+jobs:
+  disclosures:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      DATABASE_URL: ${{ secrets.DATABASE_URL }}
+      USER_TOKENS_JSON: ${{ secrets.USER_TOKENS_JSON }}
+      LINE_CHANNEL_ACCESS_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
+      DRY_RUN: ${{ inputs.dry_run && '--dry-run' || '' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install --disable-pip-version-check -r requirements-worker.txt
+      - name: Check database and maintenance state
+        run: |
+          python -c "import os; assert os.getenv('DATABASE_URL','').startswith(('postgres','postgresql')), 'DATABASE_URL missing'"
+          python -m jobs.maintenance_guard
+      - name: Fetch notices and push watchlist matches
+        timeout-minutes: 6
+        run: python -m jobs.watch_disclosures $DRY_RUN

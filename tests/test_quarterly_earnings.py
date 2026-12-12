@@ -1,0 +1,107 @@
+"""MOPS quarterly summaries and the single-quarter 'what changed' summary."""
+import pytest
+
+from app.providers import mops_bulk as mb
+from app.providers import quarterly_financials as qf
+from app.services import earnings_change as ec
+from jobs import refresh_quarterly_financials as job
+
+GENERAL = ("<tr class='tblHead'><th>公司<br>代號</th><th>公司名稱</th><th>營業收入</th><th>營業成本</th>"
+           "<th>營業毛利（毛損）淨額</th><th>營業利益（損失）</th><th>本期淨利（淨損）</th>"
+           "<th>淨利（淨損）歸屬於母公司業主</th><th>基本每股盈餘（元）</th></tr>")
+BANK = ("<tr class='tblHead'><th>公司代號</th><th>公司名稱</th><th>利息淨收益</th><th>本期稅後淨利（淨損）</th>"
+        "<th>淨利（損）歸屬於母公司業主</th><th>基本每股盈餘（元）</th></tr>")
+
+
+def page(market="上市", season="第三季", extra=""):
+    rows = "".join(f"<tr><td>{1100 + i}</td><td>公司{i}</td><td>1,000</td><td>600</td><td>400</td>"
+                   f"<td>200</td><td>150</td><td>140</td><td>1.40</td></tr>" for i in range(120))
+    return (f"<html><body><table><tr><td>{market}公司{season}資料</td></tr></table>"
+            "<table><tr><td>單位：新台幣仟元</td></tr></table>"
+            f"<table class='hasBorder'>{GENERAL}{rows}{extra}</table>"
+            f"<table class='hasBorder'>{BANK}<tr><td>2801</td><td>彰銀</td><td>22,964</td><td>9,000</td>"
+            "<td>9,000</td><td>0.85</td></tr></table></body></html>")
+
+
+def test_parse_keeps_general_columns_and_blanks_bank_margins():
+    rows = qf.parse(page(), "sii", 2026, "03")
+    assert rows["1100"] == {"sector": "general", "revenue": 1000.0, "gross_profit": 400.0, "operating_income": 200.0,
+                            "net_income": 150.0, "net_income_parent": 140.0, "eps": 1.4}
+    assert rows["2801"]["sector"] == "other" and rows["2801"]["gross_profit"] is None
+    assert rows["2801"]["net_income"] == 9000.0 and rows["2801"]["eps"] == 0.85
+
+
+@pytest.mark.parametrize("html", [page(market="上櫃"), page(season="第二季"),
+                                  page().replace("單位：新台幣仟元", "單位：元")])
+def test_parse_rejects_wrong_caption_or_unit(html):
+    with pytest.raises(mb.ContractError):
+        qf.parse(html, "sii", 2026, "03")
+
+
+def test_form_carries_season():
+    assert mb.form_for("t163sb04", "otc", 2026, "02")["season"] == "02"
+    assert mb.form_for("t163sb04", "otc", 2026)["season"] == "04"
+    with pytest.raises(ValueError):
+        mb.form_for("t163sb04", "otc", 2026, "05")
+
+
+def cum(rev, gp, op, ni, eps, sector="general"):
+    return {"sector": sector, "revenue": rev, "gross_profit": gp, "operating_income": op,
+            "net_income": ni, "net_income_parent": ni, "eps": eps}
+
+
+def test_single_quarter_from_cumulative_never_crosses_years():
+    data = {(2026, 1): cum(100, 40, 20, 10, 1.0), (2026, 2): cum(230, 95, 50, 25, 2.5),
+            (2026, 3): cum(390, 165, 90, 45, 4.5), (2025, 4): cum(380, 150, 80, 40, 4.0)}
+    s = ec.single_quarters(data)
+    assert s[(2026, 3)]["revenue"] == 160 and s[(2026, 2)]["revenue"] == 130
+    assert s[(2026, 1)]["revenue"] == 100
+    assert s[(2025, 4)]["revenue"] is None  # 2025Q3 cumulative missing
+
+
+def test_summary_growth_margins_ttm_and_sign_changes():
+    data = {(2025, 1): cum(100, 30, 10, -5, -0.5), (2025, 2): cum(200, 60, 20, 0, 0.0),
+            (2025, 3): cum(300, 90, 30, 5, 0.5), (2025, 4): cum(400, 120, 40, 10, 1.0),
+            (2026, 1): cum(120, 48, 24, 12, 1.2)}
+    s = ec.summary("1101.TW", data)
+    assert s["quarter"] == "2026Q1" and s["eps_basis"] == "單季申報"
+    assert s["yoy"]["revenue"] == pytest.approx(0.2)
+    assert s["yoy"]["net_income"] == "轉盈" and s["yoy"]["eps"] == "轉盈"
+    assert s["yoy"]["margin_pp"]["gross_margin"] == pytest.approx(10.0)  # 40% vs 30%
+    assert s["qoq"]["revenue"] == pytest.approx(0.2)  # 2025Q4 single = 100
+    assert s["ttm_eps"] == pytest.approx(0.5 + 0.5 + 0.5 + 1.2)
+    assert s["ttm_gross_margin"] == pytest.approx((30 + 30 + 30 + 48) / (100 + 100 + 100 + 120))
+    text = ec.format_summary(s, "1101／上市")
+    assert "年增：營收 +20.0%｜淨利 轉盈｜EPS 轉盈｜毛利率 +10.0pp" in text
+
+
+def test_bank_summary_has_no_margins_and_missing_prior_is_said():
+    data = {(2026, 1): cum(100, None, None, 30, 0.8, sector="other")}
+    s = ec.summary("2801.TW", data)
+    text = ec.format_summary(s)
+    assert "毛利率" not in text and "年增：缺前期資料" in text
+
+
+def test_load_reads_snapshots_by_market():
+    store = {qf.snapshot_key("TWO", 2026, "03"): {"rows": {"6488": cum(1, 1, 1, 1, 1.0)}}}
+    rows = ec.load("6488.TWO", quarters=2, read=lambda keys: {k: store.get(k) for k in keys}, latest=(2026, 3))
+    assert list(rows) == [(2026, 3)]
+
+
+def test_quarters_list_and_job_stops_on_download_failure(monkeypatch):
+    from datetime import date, datetime
+    assert job.quarters(date(2026, 12, 12), 3) == [(2026, 3), (2026, 2), (2026, 1)]
+    assert job.quarters(date(2027, 2, 1), 2) == [(2026, 4), (2026, 3)]
+    calls = []
+
+    def download(typek, year, season):
+        calls.append((typek, year, season))
+        if typek == "otc":
+            raise mb.ContractError("No direct successful response")
+        return page(season=qf.SEASON_LABEL[season])
+
+    now = datetime(2026, 12, 12, 21, 0)
+    result = job.run(max_requests=5, now=now, download=download, pause=0)
+    assert result["downloaded"] == 1 and result["failed"] == 1 and result["stopped"] == "download_failed"
+    from app.db import get
+    assert get(qf.snapshot_key("TW", 2026, "03"))["rows"]["1100"]["eps"] == 1.4
