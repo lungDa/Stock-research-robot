@@ -144,3 +144,26 @@ def test_reverify_quarantines_and_verifies_after_neighbours_arrive():
     store = {k: get(k) for k in [qf.snapshot_key("TW", y, f"{q:02d}") for y, q in keep]}
     assert ec.load("1100.TW", quarters=3, read=lambda ks: {k: store.get(k) for k in ks}, latest=(2026, 3)) == {
         (2026, 2): {**smaller["1100"], "_verified": False}}
+
+
+def test_run_quarantines_both_snapshots_when_the_server_ignores_the_year():
+    from datetime import datetime
+    from app.db import get
+
+    def download(typek, year, season):  # same table for every year of a season
+        return page(season=qf.SEASON_LABEL[season]) if typek == "sii" else "查無資料"
+
+    result = job.run(max_requests=10, now=datetime(2026, 12, 12, 21), download=download, pause=0)
+    assert result["failed"] == 1  # 2025Q3 collided with the stored 2026Q3
+    assert get(qf.snapshot_key("TW", 2025, "03"))["quarantined"] is True
+    assert get(qf.snapshot_key("TW", 2026, "03"))["quarantined"] is True
+    assert get(qf.snapshot_key("TW", 2026, "03"))["year_verified"] is False
+
+
+def test_unverified_flag_follows_every_cumulative_behind_the_numbers():
+    rows = {(2026, 3): cum(300, 120, 60, 45, 3.0), (2026, 2): cum(200, 80, 40, 30, 2.0),
+            (2025, 3): cum(270, 108, 54, 40, 2.7), (2025, 2): cum(180, 72, 36, 27, 1.8)}
+    verified = {k: {**v, "_verified": True} for k, v in rows.items()}
+    assert ec.summary("2330.TW", verified)["unverified"] is False
+    verified[(2025, 2)]["_verified"] = False  # only the YoY base's prior cumulative is unverified
+    assert ec.summary("2330.TW", verified)["unverified"] is True

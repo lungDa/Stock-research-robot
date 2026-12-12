@@ -50,14 +50,16 @@ def verify(market, year, q, rows, read=get):
     """
     verified = False
     for other in [y for y in range(year - 4, year + 5) if y != year]:
-        doc = read(qf.snapshot_key(market, other, f'{q:02d}'))
-        old = (doc or {}).get('rows') or {}
+        doc = read(qf.snapshot_key(market, other, f'{q:02d}')) or {}
+        old = doc.get('rows') or {}
         common = [c for c in rows if c in old]
+        # A quarantined snapshot still counts as conflict evidence, never as proof.
         if len(common) >= 50 and sum(_same(rows[c], old[c]) for c in common) >= 0.9 * len(common):
             return 'same_as_other_year', False
-        verified = verified or len(common) >= 50
+        verified = verified or (len(common) >= 50 and not doc.get('quarantined'))
     if q > 1:
-        prev = ((read(qf.snapshot_key(market, year, f'{q - 1:02d}')) or {}).get('rows')) or {}
+        prev_doc = read(qf.snapshot_key(market, year, f'{q - 1:02d}')) or {}
+        prev = {} if prev_doc.get('quarantined') else (prev_doc.get('rows') or {})
         pairs = [(rows[c].get('revenue'), prev[c].get('revenue')) for c in rows
                  if c in prev and rows[c].get('sector') == 'general' and prev[c].get('sector') == 'general'
                  and rows[c].get('revenue') is not None and prev[c].get('revenue') is not None]
@@ -124,14 +126,16 @@ def run(*, max_requests=8, seconds=600, now=None, download=None, pause=PAUSE_SEC
                     time.sleep(pause)
                     continue
                 problem, verified = verify(market, year, q, rows)
+                # Store even a conflicting download, quarantined, so reverify() also
+                # quarantines the stored snapshot it collides with (which may be the bad one).
+                put(key, {'at': time.time(), 'year': year, 'quarter': q, 'market': market,
+                          'basis': 'ytd_cumulative_thousand_twd', 'year_verified': verified,
+                          'quarantined': problem is not None, 'problem': problem, 'rows': rows})
+                reverify(market, wanted)
                 if problem:
                     failed += 1
-                    time.sleep(pause)
-                    continue
-                put(key, {'at': time.time(), 'year': year, 'quarter': q, 'market': market,
-                          'basis': 'ytd_cumulative_thousand_twd', 'year_verified': verified, 'rows': rows})
-                reverify(market, wanted)
-                done += 1
+                else:
+                    done += 1
                 time.sleep(pause)
         return _finish(done, skipped, failed, 'complete')
 

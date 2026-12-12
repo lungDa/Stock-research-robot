@@ -52,8 +52,10 @@ def single_quarters(cumulative):
     """Derive single-quarter values; a quarter whose prior cumulative is missing stays None."""
     out = {}
     for (y, q), row in cumulative.items():
-        single = {"sector": row.get("sector")}
         prior = cumulative.get((y, q - 1)) if q > 1 else None
+        # A derived quarter is only as trustworthy as every cumulative it came from.
+        verified = row.get("_verified") is not False and (q == 1 or prior is None or prior.get("_verified") is not False)
+        single = {"sector": row.get("sector"), "_verified": verified}
         for field in AMOUNTS:
             value = row.get(field)
             if q == 1:
@@ -97,9 +99,7 @@ def summary(symbol, cumulative):
     qoq_key, yoy_key = _prev(y, q), (y - 1, q)
     qoq, yoy = singles.get(qoq_key), singles.get(yoy_key)
     m_cur = margins(cur)
-    used = [cumulative.get(k) for k in [(y, q), (y, q - 1) if q > 1 else None, qoq_key, yoy_key] if k]
-    unverified = any(r is not None and r.get("_verified") is False for r in used)
-    result = {"symbol": symbol, "quarter": f"{y}Q{q}", "sector": cur.get("sector"), "unverified": unverified,
+    result = {"symbol": symbol, "quarter": f"{y}Q{q}", "sector": cur.get("sector"),
               "revenue": cur.get("revenue"), "net_income": cur.get("net_income"), "eps": cur.get("eps"),
               "margins": m_cur, "eps_basis": "累計差推算" if q > 1 else "單季申報"}
     for label, other in (("qoq", qoq), ("yoy", yoy)):
@@ -114,13 +114,16 @@ def summary(symbol, cumulative):
             "margin_pp": {k: (m_cur[k] - m_other[k]) * 100 if m_cur[k] is not None and m_other[k] is not None
                           else None for k in m_cur},
         }
+    used = [cur, qoq, yoy]
     last4 = [singles.get(k) for k in _last_n((y, q), 4)]
     if all(r and r.get("eps") is not None for r in last4):
+        used += last4
         result["ttm_eps"] = sum(r["eps"] for r in last4)
         rev = [r.get("revenue") for r in last4]
         gp = [r.get("gross_profit") for r in last4]
         if cur.get("sector") == "general" and all(v is not None for v in rev + gp) and sum(rev) > 0:
             result["ttm_gross_margin"] = sum(gp) / sum(rev)
+    result["unverified"] = any(r is not None and r.get("_verified") is False for r in used)
     return result
 
 
