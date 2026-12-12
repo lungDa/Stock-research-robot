@@ -1,7 +1,7 @@
 """Dedicated, tenant-scoped paper trading ledger; no live broker credentials."""
 from datetime import datetime, timezone
 from decimal import Decimal
-from sqlalchemy import String, Numeric, Integer, ForeignKey, UniqueConstraint, CheckConstraint, DateTime, Boolean, Date
+from sqlalchemy import String, Numeric, Integer, ForeignKey, UniqueConstraint, CheckConstraint, DateTime, Boolean, Date, Index
 from datetime import date
 from sqlalchemy.orm import Mapped, mapped_column
 from app.db import Base
@@ -85,6 +85,7 @@ class PaperRiskRule(Base):
     cash_buffer_pct: Mapped[Decimal] = mapped_column(Numeric(5, 2), nullable=False)
     no_entries_before: Mapped[str] = mapped_column(String(5), nullable=False, default="09:05")
     no_entries_after: Mapped[str] = mapped_column(String(5), nullable=False, default="13:00")
+    require_plan_for_buy: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     __table_args__ = (CheckConstraint("max_loss_per_trade > 0"), CheckConstraint("max_daily_loss > 0"),
                       CheckConstraint("max_trades_per_day > 0"), CheckConstraint("min_reward_risk >= 0"),
                       CheckConstraint("cash_buffer_pct >= 0 AND cash_buffer_pct < 100"),)
@@ -103,9 +104,13 @@ class PaperTradePlan(Base):
     target: Mapped[Decimal] = mapped_column(Numeric(20, 4), nullable=False)
     quantity: Mapped[int] = mapped_column(Integer, nullable=False)
     max_loss: Mapped[Decimal] = mapped_column(Numeric(20, 4), nullable=False)
+    net_reward_risk: Mapped[Decimal] = mapped_column(Numeric(12, 6), nullable=False)
     status: Mapped[str] = mapped_column(String(10), nullable=False, default="PLANNED")
-    order_id: Mapped[int | None] = mapped_column(ForeignKey("paper_orders.id"), nullable=True)
+    order_id: Mapped[int | None] = mapped_column(ForeignKey("paper_orders.id"), nullable=True, unique=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    executed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     __table_args__ = (CheckConstraint("quantity > 0"), CheckConstraint("stop < entry"),
                       CheckConstraint("target > entry"),
-                      CheckConstraint("status IN ('PLANNED','EXECUTED')"),)
+                      CheckConstraint("status IN ('PLANNED','EXECUTED')"),
+                      CheckConstraint("status = 'PLANNED' OR order_id IS NOT NULL"),
+                      Index("ix_paper_plan_account_day_status", "account_id", "trade_date", "status"),)

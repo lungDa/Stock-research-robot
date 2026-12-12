@@ -11,6 +11,7 @@ from decimal import Decimal
 from app.services.freshness import TAIPEI
 
 DEFAULT_WINDOW = (time(9, 5), time(13, 0))
+EXCHANGE_WINDOW = (time(9, 0), time(13, 30))  # regular and odd-lot intraday session
 
 
 @dataclass(frozen=True)
@@ -38,8 +39,8 @@ def check_entry(plan, rules, context, now):
     if now.utcoffset() is None:
         raise ValueError("now must be timezone-aware")
     local = now.astimezone(TAIPEI)
-    loss = Decimal(plan["max_loss_twd"])
-    rr = Decimal(plan["reward_risk"])
+    loss = Decimal(plan["estimated_stop_loss_twd"])
+    rr = Decimal(plan["net_reward_risk"])
     checks = []
 
     def add(name, ok, detail):
@@ -47,31 +48,40 @@ def check_entry(plan, rules, context, now):
 
     add("停損", Decimal(plan["stop"]) < Decimal(plan["entry"]), "停損價低於進場價")
     add("每筆虧損", loss <= rules.max_loss_per_trade,
-        f"停損虧損 {loss} 元 / 上限 {rules.max_loss_per_trade} 元")
-    add("報酬風險比", rr >= rules.min_reward_risk, f"{rr} / 最低 {rules.min_reward_risk}")
+        f"停損虧損 {loss:.0f} 元 / 上限 {rules.max_loss_per_trade:.0f} 元")
+    add("報酬風險比（扣費稅）", rr >= rules.min_reward_risk,
+        f"{rr.quantize(Decimal('0.01'), rounding='ROUND_FLOOR')} / 最低 {rules.min_reward_risk}")
     after = context.risk_used_today + loss
     add("當日虧損上限", after <= rules.max_daily_loss,
-        f"今日已用 {context.risk_used_today} 元，加這筆 {after} 元 / 上限 {rules.max_daily_loss} 元")
+        f"今日已用 {context.risk_used_today:.0f} 元，加這筆 {after:.0f} 元 / 上限 {rules.max_daily_loss:.0f} 元")
     add("每日筆數", context.trades_today < rules.max_trades_per_day,
         f"今日已進場 {context.trades_today} 筆 / 上限 {rules.max_trades_per_day} 筆")
-    add("重複進場", plan["symbol"] not in context.symbols_today, "同一檔今日只進場一次")
+    add("重複進場", base_code(plan["symbol"]) not in {base_code(x) for x in context.symbols_today},
+        "同一檔今日只進場一次")
     if context.session_open is None:
         add("交易日", False, "缺少可核對的交易日曆")
     else:
         add("交易日", context.session_open, "今日為交易日" if context.session_open else "今日休市")
-    in_window = rules.no_entries_before <= local.time() < rules.no_entries_after
+    start = max(rules.no_entries_before, EXCHANGE_WINDOW[0])
+    end = min(rules.no_entries_after, EXCHANGE_WINDOW[1])
+    in_window = start <= local.time() < end
     add("進場時段", in_window,
-        f"現在 {local:%H:%M}，允許 {rules.no_entries_before:%H:%M}–{rules.no_entries_after:%H:%M}")
+        f"現在 {local:%H:%M}，允許 {start:%H:%M}–{end:%H:%M}")
     reasons = [f"{c['check']}：{c['detail']}" for c in checks if not c["ok"]]
     return {"verdict": "BLOCK" if reasons else "PASS", "checks": checks, "reasons": reasons,
             "checked_at": local.isoformat(timespec="seconds")}
 
 
+def base_code(symbol):
+    return symbol.split(".")[0]
+
+
 def default_rules(initial_cash):
     cash = Decimal(str(initial_cash))
-    return RiskRules(max_loss_per_trade=(cash / 100).quantize(Decimal("1")),
-                     max_daily_loss=(cash * 3 / 100).quantize(Decimal("1")),
-                     max_trades_per_day=3, min_reward_risk=Decimal("1.5"),
+    per_trade = max(Decimal("1"), (cash / 100).quantize(Decimal("1")))
+    return RiskRules(max_loss_per_trade=per_trade,
+                     max_daily_loss=max(per_trade, (cash * 3 / 100).quantize(Decimal("1"))),
+                     max_trades_per_day=3, min_reward_risk=Decimal("1.2"),
                      cash_buffer_pct=Decimal("10"))
 
 

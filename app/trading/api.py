@@ -26,19 +26,20 @@ class FeeInput(BaseModel):
     minimum_fee: Decimal = Field(default=Decimal("20"), ge=0, le=10000)
 
 class RiskRuleInput(BaseModel):
-    max_loss_per_trade: Decimal | None = Field(default=None, gt=0, le=100000000)
-    max_daily_loss: Decimal | None = Field(default=None, gt=0, le=100000000)
+    max_loss_per_trade: Decimal | None = Field(default=None, gt=0, le=100000000, decimal_places=2)
+    max_daily_loss: Decimal | None = Field(default=None, gt=0, le=100000000, decimal_places=2)
     max_trades_per_day: int | None = Field(default=None, ge=1, le=50)
-    min_reward_risk: Decimal | None = Field(default=None, ge=0, le=100)
-    cash_buffer_pct: Decimal | None = Field(default=None, ge=0, lt=100)
+    min_reward_risk: Decimal | None = Field(default=None, ge=0, le=100, decimal_places=2)
+    cash_buffer_pct: Decimal | None = Field(default=None, ge=0, lt=100, decimal_places=2)
+    require_plan_for_buy: bool | None = None
     no_entries_before: str | None = Field(default=None, pattern=r"^[0-2][0-9]:[0-5][0-9]$")
     no_entries_after: str | None = Field(default=None, pattern=r"^[0-2][0-9]:[0-5][0-9]$")
 
 class PlanInput(BaseModel):
     symbol: str = Field(min_length=4, max_length=30)
-    entry: Decimal = Field(gt=0)
-    stop: Decimal = Field(gt=0)
-    target: Decimal = Field(gt=0)
+    entry: Decimal = Field(gt=0, decimal_places=2)
+    stop: Decimal = Field(gt=0, decimal_places=2)
+    target: Decimal = Field(gt=0, decimal_places=2)
     asset_type: str = Field(default="STOCK", pattern=r"^(STOCK|ETF)$")
     order_mode: str = Field(default="REGULAR", pattern=r"^(REGULAR|ODD_LOT|DAY_TRADE)$")
 

@@ -23,7 +23,7 @@ def _price(value, label):
         price = Decimal(str(value))
     except (InvalidOperation, TypeError, ValueError):
         raise SizingRejected(f"{label}無效") from None
-    if not price.is_finite() or price <= 0 or price.as_tuple().exponent < -2:
+    if not price.is_finite() or price <= 0 or price.normalize().as_tuple().exponent < -2:
         raise SizingRejected(f"{label}必須為正且最多兩位小數")
     return price
 
@@ -50,15 +50,37 @@ def on_tick_grid(price, asset_type, trade_date):
     return price % tick_for(price, asset_type, trade_date) == 0
 
 
+def day_trade_tax(price, shares, trade_date):
+    """Reduced tax on a same-day stock round trip, or None once the reduction has ended."""
+    if trade_date > DAY_TRADE_TAX_END:
+        return None
+    return (Decimal(str(price)) * shares * DAY_TRADE_SELL_TAX).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+
+
 def round_trip_loss(entry, stop, shares, *, asset_type, order_mode, trade_date, fees):
-    """Loss in TWD if bought at entry and sold exactly at stop, fees and tax included."""
+    """Loss in TWD if bought at entry and sold exactly at exit, fees and tax included.
+
+    A DAY_TRADE plan assumes the position is closed the same day; the paper
+    ledger applies the reduced tax only to a sell it can pair with today's buys.
+    """
     mode, discount, minimum = fees
     buy = fee_breakdown(entry, shares, "BUY", asset_type, mode, discount, minimum)
     sell = fee_breakdown(stop, shares, "SELL", asset_type, mode, discount, minimum)
     tax = sell["transaction_tax"]
-    if order_mode == "DAY_TRADE" and asset_type == "STOCK" and trade_date <= DAY_TRADE_TAX_END:
-        tax = (sell["gross"] * DAY_TRADE_SELL_TAX).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+    if order_mode == "DAY_TRADE" and asset_type == "STOCK":
+        reduced = day_trade_tax(stop, shares, trade_date)
+        if reduced is not None:
+            tax = reduced
     return buy["gross"] - sell["gross"] + buy["broker_fee"] + sell["broker_fee"] + tax
+
+
+def net_reward_risk(entry, stop, target, shares, **fee_args):
+    """(net profit at target) / (net loss at stop), both after fees and tax."""
+    risk = round_trip_loss(entry, stop, shares, **fee_args)
+    reward = -round_trip_loss(entry, target, shares, **fee_args)
+    if risk <= 0:
+        raise SizingRejected("停損虧損計算異常")
+    return reward, risk, reward / risk
 
 
 def size_long(entry, stop, target, *, trade_date, asset_type="STOCK", order_mode="REGULAR",
@@ -96,6 +118,7 @@ def size_long(entry, stop, target, *, trade_date, asset_type="STOCK", order_mode
     ceiling_units = 999 if order_mode == "ODD_LOT" else 1000  # 1000 lots = 1,000,000 shares
     spendable = cash * (1 - buffer_pct / 100)
     caps = {
+        "交易單位上限": Decimal(ceiling_units * unit),
         "每筆最大虧損": (max_loss / (entry - stop)),
         "單筆上限": max_order_value / entry,
         "單檔上限": max(Decimal(0), max_position_value - position_value) / entry,
@@ -103,7 +126,7 @@ def size_long(entry, stop, target, *, trade_date, asset_type="STOCK", order_mode
     }
     units = {name: int((value / unit).to_integral_value(rounding=ROUND_FLOOR)) for name, value in caps.items()}
     binding = min(units, key=units.get)
-    count = min(min(units.values()), ceiling_units)
+    count = min(units.values())
     fee_args = dict(asset_type=asset_type, order_mode=order_mode, trade_date=trade_date, fees=fees)
     mode, discount, minimum = fees
     # Fees can push a share count just over the loss or cash limit; step down until both fit.
@@ -116,7 +139,8 @@ def size_long(entry, stop, target, *, trade_date, asset_type="STOCK", order_mode
         binding = "每筆最大虧損" if loss > max_loss else "現金（扣除保留）"
         count -= 1
     if count <= 0:
-        reason = {"每筆最大虧損": "停損太遠，每筆最大虧損連最小單位都放不下",
+        reason = {"交易單位上限": "交易單位上限為零",
+                  "每筆最大虧損": "停損太遠，每筆最大虧損（或今日剩餘風險額度）連最小單位都放不下",
                   "單筆上限": "單筆上限連最小單位都放不下",
                   "單檔上限": "此檔已達單檔持倉上限",
                   "現金（扣除保留）": "扣除現金保留後，可用現金不足最小單位"}[binding]
@@ -124,18 +148,22 @@ def size_long(entry, stop, target, *, trade_date, asset_type="STOCK", order_mode
             reason += "；可改用盤中零股試算"
         raise SizingRejected(reason)
     shares = count * unit
-    loss = round_trip_loss(entry, stop, shares, **fee_args)
-    reward = round_trip_loss(entry, target, shares, **fee_args)  # negative = profit
+    reward, loss, net_rr = net_reward_risk(entry, stop, target, shares, **fee_args)
+    if reward <= 0:
+        raise SizingRejected(f"到停利價扣除費稅後仍不賺錢（{reward} 元），請拉高停利或減少零股手續費影響")
     return {
         "shares": shares,
         "lots": shares // LOT if unit == LOT else None,
         "binding_limit": binding,
         "entry": str(entry), "stop": str(stop), "target": str(target),
         "order_value": str(entry * shares),
-        "max_loss_twd": str(loss),
-        "net_profit_at_target_twd": str(-reward),
+        "estimated_stop_loss_twd": str(loss),
+        "net_profit_at_target_twd": str(reward),
         "risk_per_share": str(entry - stop),
-        "reward_risk": str(((target - entry) / (entry - stop)).quantize(Decimal("0.01"), rounding=ROUND_FLOOR)),
+        "net_reward_risk": format(net_rr, "f"),
+        "net_reward_risk_display": str(net_rr.quantize(Decimal("0.01"), rounding=ROUND_FLOOR)),
+        "gross_reward_risk": str(((target - entry) / (entry - stop)).quantize(Decimal("0.01"), rounding=ROUND_FLOOR)),
+        "stop_order_active": False,
         "asset_type": asset_type, "order_mode": order_mode,
         "note": "模擬試算；停損單在跳空或急跌時可能以更差價格成交",
     }
