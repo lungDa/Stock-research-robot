@@ -105,3 +105,24 @@ def test_quarters_list_and_job_stops_on_download_failure(monkeypatch):
     assert result["downloaded"] == 1 and result["failed"] == 1 and result["stopped"] == "download_failed"
     from app.db import get
     assert get(qf.snapshot_key("TW", 2026, "03"))["rows"]["1100"]["eps"] == 1.4
+
+
+def test_verify_rejects_a_year_the_server_ignored_and_shrinking_cumulatives():
+    from app.db import put
+    rows = qf.parse(page(), "sii", 2026, "03")
+    put(qf.snapshot_key("TW", 2025, "03"), {"rows": rows})
+    assert job.verify("TW", 2026, 3, rows) == ("same_as_other_year", False)
+    bigger = {c: {**r, "revenue": (r["revenue"] or 0) * 2} for c, r in rows.items()}
+    put(qf.snapshot_key("TW", 2026, "02"), {"rows": bigger})
+    changed = {c: {**r, "eps": 9.9} for c, r in rows.items()}
+    assert job.verify("TW", 2026, 3, changed) == ("cumulative_shrank", False)
+
+
+def test_changed_page_is_a_failure_not_a_skip():
+    from datetime import datetime
+    broken = page().replace("營業收入", "營收合計").replace("基本每股盈餘（元）", "EPS").replace("本期淨利（淨損）", "x")
+    r = job.run(max_requests=1, now=datetime(2026, 12, 12, 21), download=lambda *a: broken, pause=0)
+    assert r["failed"] == 1 and r["status"] == "partial"
+    empty = "<html><body>查無資料</body></html>"
+    r = job.run(max_requests=1, now=datetime(2026, 12, 12, 21), download=lambda *a: empty, pause=0)
+    assert r["skipped"] == 1 and r["failed"] == 0

@@ -35,6 +35,39 @@ def quarters(today, count=KEEP_QUARTERS):
     return out
 
 
+def _same(a, b):
+    return a.get('eps') == b.get('eps') and a.get('revenue') == b.get('revenue')
+
+
+def verify(market, year, q, rows, read=get):
+    """The page shows no fiscal year, so bind it with two checks before storing.
+
+    1. Not the same table as a stored snapshot of the same quarter in another
+       year (catches a server that ignored the requested year).
+    2. Cumulative revenue of the general-industry companies does not shrink
+       from the previous quarter of the same year (when that is stored).
+    Returns (problem or None, verified flag).
+    """
+    verified = False
+    for other in (year - 1, year + 1, year - 2):
+        doc = read(qf.snapshot_key(market, other, f'{q:02d}'))
+        old = (doc or {}).get('rows') or {}
+        common = [c for c in rows if c in old]
+        if len(common) >= 50 and sum(_same(rows[c], old[c]) for c in common) >= 0.9 * len(common):
+            return 'same_as_other_year', False
+        verified = verified or len(common) >= 50
+    if q > 1:
+        prev = ((read(qf.snapshot_key(market, year, f'{q - 1:02d}')) or {}).get('rows')) or {}
+        pairs = [(rows[c].get('revenue'), prev[c].get('revenue')) for c in rows
+                 if c in prev and rows[c].get('sector') == 'general' and prev[c].get('sector') == 'general'
+                 and rows[c].get('revenue') is not None and prev[c].get('revenue') is not None]
+        if len(pairs) >= 50:
+            if sum(now >= before for now, before in pairs) < 0.9 * len(pairs):
+                return 'cumulative_shrank', False
+            verified = True
+    return None, verified
+
+
 def run(*, max_requests=8, seconds=600, now=None, download=None, pause=PAUSE_SECONDS):
     init_db()
     now = now or local_now()
@@ -63,14 +96,27 @@ def run(*, max_requests=8, seconds=600, now=None, download=None, pause=PAUSE_SEC
                 try:
                     rows = qf.parse(html, typek, year, f'{q:02d}')
                 except mb.ContractError:
-                    skipped += 1  # not published yet, or the page changed; keep any older snapshot
+                    if unpublished(html):
+                        skipped += 1  # not filed yet; keep any older snapshot
+                    else:
+                        failed += 1  # the page changed shape: surface it, do not hide it as a skip
+                    time.sleep(pause)
+                    continue
+                problem, verified = verify(market, year, q, rows)
+                if problem:
+                    failed += 1
                     time.sleep(pause)
                     continue
                 put(key, {'at': time.time(), 'year': year, 'quarter': q, 'market': market,
-                          'basis': 'ytd_cumulative_thousand_twd', 'rows': rows})
+                          'basis': 'ytd_cumulative_thousand_twd', 'year_verified': verified, 'rows': rows})
                 done += 1
                 time.sleep(pause)
         return _finish(done, skipped, failed, 'complete')
+
+
+def unpublished(html):
+    """MOPS answers an unfiled quarter with a no-data notice and no company table."""
+    return ('查無' in html or '無符合' in html or '尚未' in html) and '公司代號' not in html
 
 
 def _finish(done, skipped, failed, reason):

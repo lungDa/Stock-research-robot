@@ -16,7 +16,6 @@ import uuid
 from datetime import datetime, timezone
 
 from sqlalchemy import DateTime, Integer, String, Text, UniqueConstraint, Index, select
-from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db import Base, Session, get, put
@@ -74,6 +73,8 @@ class DisclosureDelivery(Base):
     user: Mapped[str] = mapped_column(String(100), nullable=False)
     event_id: Mapped[int] = mapped_column(Integer, nullable=False)
     revision: Mapped[str] = mapped_column(String(64), nullable=False)
+    text: Mapped[str] = mapped_column(Text, nullable=False)
+    # pending -> sent | failed | superseded (newer revision queued) | expired | dropped (unsubscribed)
     status: Mapped[str] = mapped_column(String(10), nullable=False, default="pending")
     batch: Mapped[str | None] = mapped_column(String(40), nullable=True, index=True)
     attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
@@ -106,13 +107,14 @@ def _date(value):
         return ""
 
 
-def _time(value):
+def _clock(value):
+    """HH:MM:SS from MOPS times such as 70003 (07:00:03) or 143000."""
     digits = re.sub(r"\D", "", str(value or ""))
     if not digits or len(digits) > 6:
         return ""
     digits = digits.zfill(6)
-    hh, mm = int(digits[:2]), int(digits[2:4])
-    return f"{hh:02d}:{mm:02d}" if hh < 24 and mm < 60 else ""
+    hh, mm, ss = int(digits[:2]), int(digits[2:4]), int(digits[4:])
+    return f"{hh:02d}:{mm:02d}:{ss:02d}" if hh < 24 and mm < 60 and ss < 60 else ""
 
 
 def tags_for(subject, clause=""):
@@ -127,13 +129,14 @@ def parse_material(row, market):
     day = _date(_pick(row, "發言日期"))
     if not re.fullmatch(r"[0-9]{4,6}[A-Z]?", code) or not subject or not day:
         return None
-    at = _time(_pick(row, "發言時間"))
+    at_full = _clock(_pick(row, "發言時間"))
+    at = at_full[:5]
     clause = _pick(row, "符合條款")
     body = _pick(row, "說明")
     symbol = f"{code}.{market}"
     return {"kind": "material", "market": market, "symbol": symbol,
             "name": _pick(row, "公司名稱", "CompanyName"),
-            "event_key": _hash("material", market, code, day, at, subject),
+            "event_key": _hash("material", market, code, day, at_full, subject),
             "revision": _hash(clause, _date(_pick(row, "事實發生日")), body),
             "published": f"{day} {at}".strip(), "subject": subject, "clause": clause,
             "fact_date": _date(_pick(row, "事實發生日")), "summary": body[:300],
@@ -192,6 +195,8 @@ def fetch(kind, market, loader=None):
     rows = payload.get("records", []) if isinstance(payload, dict) else payload
     events = [e for e in (PARSERS[kind](r, market) for r in rows if isinstance(r, dict)) if e]
     blanks = sum(1 for r in rows if isinstance(r, dict) and not _pick(r, "公司代號", "SecuritiesCompanyCode"))
+    if blanks and not (blanks == 1 and len(rows) == 1):
+        raise ValueError(f"{kind}/{market} 有 {blanks}/{len(rows)} 筆缺公司代號，欄位可能改名")
     malformed = len(rows) - len(events) - blanks
     if malformed > max(2, len(rows) // 10):
         raise ValueError(f"{kind}/{market} 欄位格式異常：{malformed}/{len(rows)} 筆無法解析")
@@ -199,55 +204,61 @@ def fetch(kind, market, loader=None):
     return events, complete
 
 
-def ingest(events, *, baseline=False):
-    """Insert new events and new revisions; return the stored rows that need delivery."""
+def ingest(events, recipients=None, *, baseline=False):
+    """Store new events and new revisions and queue their deliveries in ONE transaction.
+
+    recipients: {user: set(symbols)}. A crash can no longer leave an event
+    stored but never queued. Returns the ids of events that were new or revised.
+    """
+    recipients = recipients or {}
     fresh = []
     with Session.begin() as s:
         for e in events:
             row = s.scalar(select(DisclosureEvent).where(DisclosureEvent.kind == e["kind"],
                                                          DisclosureEvent.event_key == e["event_key"]))
             if row is None:
+                # The worker lease makes this the only writer; a duplicate key would abort the
+                # whole batch (retried next run) rather than half-commit it.
                 row = DisclosureEvent(kind=e["kind"], market=e["market"], symbol=e["symbol"],
-                                      event_key=e["event_key"], revision=e["revision"], published=e["published"],
-                                      payload=json.dumps(e, ensure_ascii=False), baseline=int(baseline))
+                                      event_key=e["event_key"], revision=e["revision"],
+                                      published=e["published"], payload=json.dumps(e, ensure_ascii=False),
+                                      baseline=int(baseline))
                 s.add(row)
-                try:
-                    with s.begin_nested():
-                        s.flush()
-                except IntegrityError:
-                    continue
-                if not baseline:
-                    fresh.append(row.id)
+                s.flush()
+                payload = e
             elif row.revision != e["revision"]:
+                payload = {**e, "revised": True}
                 row.revision = e["revision"]
-                row.payload = json.dumps({**e, "revised": True}, ensure_ascii=False)
+                row.payload = json.dumps(payload, ensure_ascii=False)
                 row.updated_at = _utcnow()
-                if not baseline:
-                    fresh.append(row.id)
-    return fresh
-
-
-def queue(event_ids, recipients):
-    """recipients: {user: set(symbols)}. One pending row per user and revision."""
-    queued = 0
-    with Session.begin() as s:
-        for event in s.scalars(select(DisclosureEvent).where(DisclosureEvent.id.in_(event_ids))).all():
+            else:
+                continue
+            if baseline:
+                continue
+            fresh.append(row.id)
+            text = format_event(payload)
             for user, symbols in recipients.items():
-                if event.symbol not in symbols:
+                if row.symbol not in symbols:
                     continue
+                # An unsent older revision is replaced, so one push never carries both.
+                for old in s.scalars(select(DisclosureDelivery).where(
+                        DisclosureDelivery.user == user, DisclosureDelivery.event_id == row.id,
+                        DisclosureDelivery.status == "pending", DisclosureDelivery.batch.is_(None))).all():
+                    old.status = "superseded"
                 exists = s.scalar(select(DisclosureDelivery.id).where(
-                    DisclosureDelivery.user == user, DisclosureDelivery.event_id == event.id,
-                    DisclosureDelivery.revision == event.revision))
+                    DisclosureDelivery.user == user, DisclosureDelivery.event_id == row.id,
+                    DisclosureDelivery.revision == row.revision))
                 if exists is None:
-                    s.add(DisclosureDelivery(user=user, event_id=event.id, revision=event.revision))
-                    queued += 1
-    return queued
+                    s.add(DisclosureDelivery(user=user, event_id=row.id, revision=row.revision, text=text))
+    return fresh
 
 
 def _shares_text(n):
     if n is None:
         return "—"
-    return f"{n:,} 股（{n / 1000:,.0f} 張）" if n >= 1000 else f"{n:,} 股"
+    if n >= 1000 and n % 1000 == 0:
+        return f"{n:,} 股（{n // 1000:,} 張）"
+    return f"{n:,} 股"
 
 
 def format_event(e):
@@ -278,51 +289,61 @@ def chunk(texts, limit=4800):
     return [p[:limit] for p in pages]
 
 
-def send_pending(push, remaining, *, max_attempts=5):
-    """Group each user's pending rows into pages, give each page a stable retry key, push."""
-    sent = failed = 0
-    with Session() as s:
-        users = sorted(set(s.scalars(select(DisclosureDelivery.user).where(DisclosureDelivery.status == "pending"))))
+def send_pending(push, remaining, *, allowed=None, max_attempts=5, max_age_hours=48, now=None):
+    """Group each user's pending rows into pages with a stable retry key and push them.
+
+    Each row carries the exact text queued for it, so a retry resends the same
+    page. Rows for users no longer subscribed (allowed(user, symbol) false) are
+    dropped; rows older than max_age_hours expire instead of arriving as a burst.
+    """
+    from datetime import timedelta
+    now = now or _utcnow()
+    cutoff = now - timedelta(hours=max_age_hours)
+    sent = failed = expired = dropped = 0
+    with Session.begin() as s:
+        pending = s.scalars(select(DisclosureDelivery).where(DisclosureDelivery.status == "pending")).all()
+        symbols = dict(s.execute(select(DisclosureEvent.id, DisclosureEvent.symbol).where(
+            DisclosureEvent.id.in_([r.event_id for r in pending]))).all()) if pending else {}
+        for r in pending:
+            created = r.created_at if r.created_at.tzinfo else r.created_at.replace(tzinfo=timezone.utc)
+            if created < cutoff:
+                r.status, expired = "expired", expired + 1
+            elif allowed is not None and not allowed(r.user, symbols.get(r.event_id)):
+                r.status, dropped = "dropped", dropped + 1
+        users = sorted({r.user for r in pending if r.status == "pending"})
     for user in users:
         with Session.begin() as s:
             rows = s.scalars(select(DisclosureDelivery).where(DisclosureDelivery.user == user,
                              DisclosureDelivery.status == "pending").order_by(DisclosureDelivery.id)).all()
-            unbatched = [r for r in rows if r.batch is None]
-            if unbatched:
-                events = {e.id: json.loads(e.payload) for e in s.scalars(select(DisclosureEvent).where(
-                    DisclosureEvent.id.in_([r.event_id for r in unbatched]))).all()}
-                texts = [(r, format_event(events[r.event_id])) for r in unbatched if r.event_id in events]
-                page, size = str(uuid.uuid4()), 0
-                for r, text in texts:
-                    if size and size + len(text) + 2 > 4800:
+            page, size = str(uuid.uuid4()), 0
+            for r in rows:
+                if r.batch is None:
+                    if size and size + len(r.text) + 2 > 4800:
                         page, size = str(uuid.uuid4()), 0
-                    r.batch, size = page, size + len(text) + 2
+                    r.batch, size = page, size + len(r.text) + 2
             batches = {}
             for r in rows:
-                batches.setdefault(r.batch, []).append(r.id)
-        for batch, ids in batches.items():
+                batches.setdefault(r.batch, []).append((r.id, r.text))
+        for batch, items in batches.items():
             if remaining <= 5:
-                return {"sent": sent, "failed": failed, "stopped": "line_quota"}
-            with Session() as s:
-                rows = s.scalars(select(DisclosureDelivery).where(DisclosureDelivery.id.in_(ids))
-                                 .order_by(DisclosureDelivery.id)).all()
-                events = {e.id: json.loads(e.payload) for e in s.scalars(select(DisclosureEvent).where(
-                    DisclosureEvent.id.in_([r.event_id for r in rows]))).all()}
-                text = "\n\n".join(format_event(events[r.event_id]) for r in rows if r.event_id in events)[:4900]
+                return {"sent": sent, "failed": failed, "expired": expired, "dropped": dropped,
+                        "stopped": "line_quota"}
+            ids = [i for i, _ in items]
+            text = "\n\n".join(t for _, t in items)[:4900]
             try:
                 push(user, text, batch)
-                status, sent, remaining = "sent", sent + 1, remaining - 1
+                ok, sent, remaining = True, sent + 1, remaining - 1
             except Exception:
-                status, failed = None, failed + 1
+                ok, failed = False, failed + 1
             with Session.begin() as s:
                 for r in s.scalars(select(DisclosureDelivery).where(DisclosureDelivery.id.in_(ids))).all():
-                    if status:
-                        r.status = status
+                    if ok:
+                        r.status = "sent"
                     else:
                         r.attempts += 1
                         if r.attempts >= max_attempts:
                             r.status = "failed"
-    return {"sent": sent, "failed": failed}
+    return {"sent": sent, "failed": failed, "expired": expired, "dropped": dropped}
 
 
 def recent(kind, symbol, limit=5):

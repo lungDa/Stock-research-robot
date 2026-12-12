@@ -255,3 +255,33 @@ def test_api_end_to_end(calendar, monkeypatch):
 def app_():
     from app.api.server import app
     return app
+
+
+def test_realised_gap_loss_uses_more_of_the_day_than_planned(calendar):
+    create_account("alice")
+    update_risk_rules("alice", max_loss_per_trade=Decimal("3000"), max_daily_loss=Decimal("6000"))
+    p = plan_trade("alice", "2330", "100", "98", "104", now=NOW)
+    execute_plan("alice", p["plan_id"], now=NOW)
+    # Gap far through the stop: sell 1000 at 94 => about -6,400 after costs.
+    execute("alice", "gap-exit", "2330.TW", "SELL", 1000, "94", now=NOW)
+    nxt = plan_trade("alice", "2317", "100", "98", "104", now=NOW)
+    assert nxt["verdict"] == "BLOCK" and any("剩餘風險額度" in r or "當日虧損上限" in r for r in nxt["reasons"])
+
+
+def test_direct_buys_count_as_entries_when_the_gate_is_back_on(calendar):
+    create_account("alice")
+    update_risk_rules("alice", require_plan_for_buy=False, max_trades_per_day=1)
+    execute("alice", "direct", "2330.TW", "BUY", 1000, "100", now=NOW)
+    update_risk_rules("alice", require_plan_for_buy=True)
+    r = plan_trade("alice", "2330", "100", "98", "104", now=NOW)
+    assert r["verdict"] == "BLOCK" and any("每日筆數" in x for x in r["reasons"])
+    assert any("重複進場" in x for x in r["reasons"])
+
+
+def test_odd_lot_buys_are_not_paired_for_day_trade_tax(calendar):
+    create_account("alice")
+    update_risk_rules("alice", require_plan_for_buy=False)
+    execute("alice", "odd", "2330.TW", "BUY", 999, "100", order_mode="ODD_LOT", now=NOW)
+    execute("alice", "odd2", "2330.TW", "BUY", 1, "100", order_mode="ODD_LOT", now=NOW)
+    sell = execute("alice", "dt", "2330.TW", "SELL", 1000, "100", order_mode="DAY_TRADE", now=NOW)
+    assert sell["transaction_tax"] == "300"  # full rate: nothing bought as DAY_TRADE today

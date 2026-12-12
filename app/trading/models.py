@@ -114,3 +114,13 @@ class PaperTradePlan(Base):
                       CheckConstraint("status IN ('PLANNED','EXECUTED')"),
                       CheckConstraint("status = 'PLANNED' OR order_id IS NOT NULL"),
                       Index("ix_paper_plan_account_day_status", "account_id", "trade_date", "status"),)
+
+class PaperRealizedPnl(Base):
+    """Realised P&L of each simulated sell, after fees and tax (additive table)."""
+    __tablename__ = "paper_realized_pnl"
+    order_id: Mapped[int] = mapped_column(ForeignKey("paper_orders.id"), primary_key=True)
+    account_id: Mapped[int] = mapped_column(ForeignKey("paper_accounts.id"), nullable=False)
+    symbol: Mapped[str] = mapped_column(String(30), nullable=False)
+    trade_date: Mapped[date] = mapped_column(Date, nullable=False)
+    realized: Mapped[Decimal] = mapped_column(Numeric(20, 4), nullable=False)
+    __table_args__ = (Index("ix_paper_realized_account_day", "account_id", "trade_date"),)

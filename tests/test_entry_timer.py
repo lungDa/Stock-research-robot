@@ -68,3 +68,9 @@ def test_bar_sources():
         SparkBarSource().completed_bars("2330.TW", date(2026, 12, 14))
     data = bars([100, 101])
     assert FixtureBarSource(data).completed_bars("2330.TW", date(2026, 12, 14)) == data
+
+
+def test_yesterdays_bars_are_not_todays_signal():
+    data = bars([100, 101, 100.5, 101.2, 102], highs=[100.5, 101.5, 101, 101.8, 102.5])
+    r = check(data, symbol="X", now=at(9, 40) + timedelta(days=3))
+    assert r["state"] == "unavailable" and "今天" in r["reason"]

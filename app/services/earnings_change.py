@@ -77,12 +77,10 @@ def margins(row):
 def _growth(now, before):
     if now is None or before is None:
         return None
+    if before > 0 and now < 0:
+        return "轉虧"
     if before <= 0:
-        if now > 0 and before < 0:
-            return "轉盈"
-        if now < 0 and before > 0:
-            return "轉虧"
-        return None
+        return "轉盈" if before < 0 and now > 0 else None
     return (now - before) / before
 
 

@@ -81,6 +81,8 @@ def _validate(bars, now):
         day = day or end.date()
         if end.date() != day:
             raise ValueError("K棒跨日")
+        if day != now.date():
+            raise ValueError("K棒不是今天的資料")
         if end > now:
             continue  # not completed yet
         if checked and end - checked[-1].end != INTERVAL:

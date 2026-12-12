@@ -38,10 +38,14 @@ def slot_of(end):
     return minutes // 5
 
 
-def session_ratios(bars):
-    """[(o, h, l, c) / previous close] for slots 1..53 of one complete session."""
+def session_ratios(bars, day=None):
+    """[(o, h, l, c) / previous close] for slots 1..53 of one complete, validated session."""
+    from app.day_trader.entry_timer import _validate
     if len(bars) != SLOTS:
         raise ValueError("a complete session has 54 five-minute bars")
+    checked = _validate(bars, bars[-1].end.astimezone(TAIPEI))
+    if len(checked) != SLOTS or (day is not None and checked[0].end.astimezone(TAIPEI).date() != day):
+        raise ValueError("session bars do not match their date")
     out = [None]
     for prev, bar in zip(bars, bars[1:]):
         p = prev.close
@@ -68,12 +72,22 @@ def simulate(history, *, trade_date, entry_end, entry, stop, target, shares, ass
     entry, stop, target = float(entry), float(stop), float(target)
     if not stop < entry < target:
         raise ValueError("expected stop < entry < target")
-    past = {d: session_ratios(b) for d, b in sorted(history.items()) if d < trade_date}
+    past = {}
+    for d, bars in sorted(history.items()):
+        if d >= trade_date:
+            continue
+        try:
+            past[d] = session_ratios(bars, d)
+        except ValueError:
+            continue  # incomplete, misaligned or mislabelled sessions are left out
     if len(past) < 20:
         return {"status": "insufficient_history", "n_history_days": len(past),
                 "reason": "至少需要 20 個完整的歷史交易日"}
-    start = slot_of(entry_end) + 1
-    last = slot_of(entry_end.replace(hour=flat_by.hour, minute=flat_by.minute))
+    local_entry = entry_end.astimezone(TAIPEI)
+    if local_entry.date() != trade_date:
+        raise ValueError("entry_end must be on the trade date (Taipei)")
+    start = slot_of(local_entry) + 1
+    last = slot_of(local_entry.replace(hour=flat_by.hour, minute=flat_by.minute))
     if start > last:
         return {"status": "too_late", "reason": "進場後已無剩餘K棒"}
     fee_args = dict(asset_type=asset_type, order_mode=order_mode, trade_date=trade_date, fees=fees)
@@ -113,7 +127,8 @@ def simulate(history, *, trade_date, entry_end, entry, stop, target, shares, ass
         "p_target_first": outcomes["target"] / n, "p_stop_first": outcomes["stop"] / n,
         "p_neither": outcomes["neither"] / n,
         "mean_net_r": sum(rs) / n, "median_net_r": median(rs), "net_r_p05": _percentile(rs, 5),
-        "close_percentiles": {str(p): round(_percentile(closes, p), 2) for p in (5, 25, 50, 75, 95)},
+        "price_at_flat_percentiles": {str(p): round(_percentile(closes, p), 2) for p in (5, 25, 50, 75, 95)},
+        "flat_by": flat_by.strftime("%H:%M"),
         "gap_fills": gaps, "both_touched_count": both,
         "standard_error_pp": round((0.25 / n) ** 0.5 * 100, 2),
         "note": "以近期歷史重抽的模擬，不是預測；財報、停牌、消息面可能超出樣本",
@@ -128,6 +143,10 @@ def history_orb(history, *, trade_date, target_r=1.0, shares=1000, asset_type="S
     rs = []
     for day, bars in sorted(history.items()):
         if day >= trade_date or len(bars) != SLOTS:
+            continue
+        try:
+            session_ratios(bars, day)
+        except ValueError:
             continue
         signal = check(bars, symbol="history", setup="orb", now=bars[-1].end)
         if signal["state"] != "triggered":
@@ -168,6 +187,5 @@ def verdict(result):
     if result.get("status") != "ok":
         return result.get("reason", "資料不足")
     t, s = result["p_target_first"], result["p_stop_first"]
-    edge = "接近擲硬幣" if abs(t - s) < 0.1 else ("停利機率較高" if t > s else "停損機率較高")
-    return (f"停利先到 {t:.1%}｜停損先到 {s:.1%}｜收盤未觸及 {result['p_neither']:.1%}｜"
-            f"平均淨 R {result['mean_net_r']:+.2f}｜{edge}（{result['n_history_days']} 日樣本）")
+    return (f"停利先到 {t:.1%}｜停損先到 {s:.1%}｜未觸及 {result['p_neither']:.1%}｜"
+            f"平均淨 R {result['mean_net_r']:+.2f}｜樣本 {result['n_history_days']} 日")

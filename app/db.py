@@ -6,11 +6,13 @@ from app.config import settings
 url=settings.database_url.replace('postgres://','postgresql+psycopg://',1)
 if url.startswith('postgresql://'): url=url.replace('postgresql://','postgresql+psycopg://',1)
 if url.startswith('sqlite'):
-    engine = create_engine(url, pool_pre_ping=True, connect_args={'check_same_thread': False})
+    # hide_parameters keeps bound values (user ids, message text) out of tracebacks in public CI logs.
+    engine = create_engine(url, pool_pre_ping=True, hide_parameters=True, connect_args={'check_same_thread': False})
 else:
     engine = create_engine(
         url,
         pool_pre_ping=True,
+        hide_parameters=True,
         pool_size=3,
         max_overflow=2,
         pool_timeout=5,

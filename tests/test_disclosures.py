@@ -24,6 +24,8 @@ def test_parse_material_both_markets_and_tags():
     assert tw["symbol"] == "3443.TW" and tw["published"] == "2026-12-11 02:00" and tw["tags"] == ["增減資"]
     two = d.parse_material(MATERIAL_TWO, "TWO")
     assert two["symbol"] == "6488.TWO" and two["published"] == "2026-12-11 07:00"
+    other_second = d.parse_material({**MATERIAL_TWO, "發言時間": "70004"}, "TWO")
+    assert other_second["event_key"] != two["event_key"]
     assert two["subject"] == "公告本公司董事會決議 發放現金股利" and set(two["tags"]) == {"股利", "董事會"}
     assert d.parse_material({**MATERIAL_TW, "公司代號": ""}, "TW") is None
 
@@ -52,16 +54,35 @@ def test_fetch_rejects_a_changed_format():
     bad = [{"foo": "bar", "公司代號": "2330"}] * 10
     with pytest.raises(ValueError, match="格式異常"):
         d.fetch("material", "TW", loader_for({("material", "TW"): bad}))
+    renamed = [{"Code": "2330", "主旨": "x", "發言日期": "1151211"}] * 3
+    with pytest.raises(ValueError, match="改名"):
+        d.fetch("material", "TW", loader_for({("material", "TW"): renamed}))
     assert d.fetch("insider", "TWO", loader_for({("insider", "TWO"): [TPEX_EMPTY]})) == ([], True)
 
 
-def test_ingest_dedupes_and_tracks_revisions():
+def test_ingest_dedupes_tracks_revisions_and_supersedes_unsent():
     e = d.parse_material(MATERIAL_TW, "TW")
-    first = d.ingest([e])
-    assert len(first) == 1 and d.ingest([e]) == []
+    who = {"Ualice": {"3443.TW"}}
+    first = d.ingest([e], who)
+    assert len(first) == 1 and d.ingest([e], who) == []
     revised = d.parse_material({**MATERIAL_TW, "說明": "更正後內容"}, "TW")
-    assert d.ingest([revised]) == first
+    assert d.ingest([revised], who) == first
     assert d.recent("material", "3443.TW")[0]["revised"] is True
+    pages = []
+    d.send_pending(lambda u, t, k: pages.append(t), 100)
+    assert len(pages) == 1 and pages[0].count("海外第一次") == 1 and "（更正）" in pages[0]
+
+
+def test_event_and_delivery_are_one_transaction(monkeypatch):
+    from app.services import disclosures as mod
+    e = d.parse_material(MATERIAL_TW, "TW")
+    real = mod.format_event
+    monkeypatch.setattr(mod, "format_event", lambda payload: (_ for _ in ()).throw(RuntimeError("crash")))
+    with pytest.raises(RuntimeError):
+        d.ingest([e], {"Ualice": {"3443.TW"}})
+    monkeypatch.setattr(mod, "format_event", real)
+    assert d.recent("material", "3443.TW") == []  # rolled back together
+    assert len(d.ingest([e], {"Ualice": {"3443.TW"}})) == 1
 
 
 def test_job_baselines_then_pushes_only_new_watchlist_matches(monkeypatch):
@@ -73,21 +94,20 @@ def test_job_baselines_then_pushes_only_new_watchlist_matches(monkeypatch):
     feeds[("material", "TWO")] = [MATERIAL_TWO]
     second = job.run(loader=loader_for(feeds), push=lambda u, t, k: sent.append((u, t, k)), quota=lambda: 200)
     # An empty first answer is a valid baseline, so a notice that appears later is new.
-    assert second["queued"] == 1 and sent[0][0] == "Ualice"
+    assert second["new_or_revised"] == 1 and sent[0][0] == "Ualice"
     newer = {**MATERIAL_TWO, "發言時間": "143000", "主旨": "澄清媒體報導"}
     feeds[("material", "TWO")] = [MATERIAL_TWO, newer]
     third = job.run(loader=loader_for(feeds), push=lambda u, t, k: sent.append((u, t, k)), quota=lambda: 200)
-    assert third["queued"] == 1 and len(sent) == 2
+    assert third["new_or_revised"] == 1 and len(sent) == 2
     user, text, key = sent[1]
     assert user == "Ualice" and "澄清媒體報導" in text and "14:30" in text and key != sent[0][2]
     fourth = job.run(loader=loader_for(feeds), push=lambda u, t, k: sent.append((u, t, k)), quota=lambda: 200)
-    assert fourth["queued"] == 0 and len(sent) == 2
+    assert fourth["new_or_revised"] == 0 and len(sent) == 2
 
 
 def test_failed_push_keeps_the_same_retry_key_then_gives_up(monkeypatch):
     e = d.parse_material(MATERIAL_TW, "TW")
-    ids = d.ingest([e])
-    d.queue(ids, {"Ualice": {"3443.TW"}})
+    d.ingest([e], {"Ualice": {"3443.TW"}})
     keys = []
 
     def boom(user, text, key):
@@ -97,13 +117,46 @@ def test_failed_push_keeps_the_same_retry_key_then_gives_up(monkeypatch):
     for _ in range(5):
         assert d.send_pending(boom, 100)["failed"] == 1
     assert len(set(keys)) == 1
-    assert d.send_pending(boom, 100) == {"sent": 0, "failed": 0}
+    assert d.send_pending(boom, 100)["failed"] == 0 and len(keys) == 5
 
 
 def test_quota_floor_stops_sending():
-    ids = d.ingest([d.parse_material(MATERIAL_TW, "TW")])
-    d.queue(ids, {"Ualice": {"3443.TW"}})
+    d.ingest([d.parse_material(MATERIAL_TW, "TW")], {"Ualice": {"3443.TW"}})
     assert d.send_pending(lambda *a: None, 5)["stopped"] == "line_quota"
+
+
+def test_unsubscribed_and_stale_rows_are_not_sent():
+    from datetime import datetime, timedelta, timezone
+    d.ingest([d.parse_material(MATERIAL_TW, "TW")], {"Ualice": {"3443.TW"}, "Ubob": {"3443.TW"}})
+    sent = []
+    r = d.send_pending(lambda u, t, k: sent.append(u), 100, allowed=lambda u, sym: u == "Ubob")
+    assert sent == ["Ubob"] and r["dropped"] == 1
+    d.ingest([d.parse_material({**MATERIAL_TW, "主旨 ": "另一則"}, "TW")], {"Ualice": {"3443.TW"}})
+    later = datetime.now(timezone.utc) + timedelta(hours=49)
+    assert d.send_pending(lambda *a: sent.append("x"), 100, now=later)["expired"] == 1
+
+
+def test_incomplete_first_answer_does_not_baseline(monkeypatch):
+    monkeypatch.setattr(job, "recipients", lambda: {})
+    def partial(url):
+        return {"records": [MATERIAL_TW], "complete": False}
+    r = job.run(loader=partial, push=lambda *a: None, quota=lambda: 200)
+    assert r["feeds"]["material:TW"]["status"] == "waiting_complete_baseline"
+    assert not d.feed_state("material", "TW").get("baselined")
+
+
+def test_dry_run_stores_nothing(monkeypatch):
+    monkeypatch.setattr(job, "recipients", lambda: (_ for _ in ()).throw(AssertionError("not needed")))
+    r = job.run(dry_run=True, loader=loader_for({("material", "TW"): [MATERIAL_TW]}))
+    assert r["feeds"]["material:TW"]["status"] == "preview" and d.recent("material", "3443.TW") == []
+
+
+def test_main_hides_exception_details(monkeypatch, capsys):
+    monkeypatch.setattr(job, "run", lambda **k: (_ for _ in ()).throw(RuntimeError("Ualice secret text")))
+    with pytest.raises(SystemExit):
+        job.main([])
+    out = capsys.readouterr().out
+    assert "RuntimeError" in out and "Ualice" not in out
 
 
 def test_chunk_splits_on_whole_events():

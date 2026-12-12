@@ -39,7 +39,7 @@ def test_probabilities_sum_to_one_and_seed_repeats():
     assert r["p_target_first"] + r["p_stop_first"] + r["p_neither"] == pytest.approx(1)
     assert run(history()) == r
     assert run(history(), seed=8) != r
-    assert r["close_percentiles"]["5"] <= r["close_percentiles"]["50"] <= r["close_percentiles"]["95"]
+    assert r["price_at_flat_percentiles"]["5"] <= r["price_at_flat_percentiles"]["50"] <= r["price_at_flat_percentiles"]["95"]
     assert "樣本" in verdict(r)
 
 
@@ -83,3 +83,20 @@ def test_session_ratios_need_complete_sessions():
 def test_history_orb_counts_fired_sessions():
     r = history_orb(history(drift=0.001), trade_date=TRADE)
     assert r["sessions"] == 40 and r["fired"] == r["target_first"] + r["stop_first"] + r["neither"]
+
+
+def test_mislabelled_future_session_is_dropped_and_utc_entry_works():
+    hist = history(n=25)
+    rng = random.Random(9)
+    future = TRADE + timedelta(days=5)
+    hist[TRADE - timedelta(days=100)] = session(future, rng)  # future bars under a past key
+    r = run(hist)
+    assert r["n_history_days"] == 25
+    from datetime import timezone
+    utc_entry = datetime(2026, 12, 14, 1, 20, tzinfo=timezone.utc)  # 09:20 Taipei
+    assert run(hist, entry_end=utc_entry)["status"] == "ok"
+
+
+def test_earnings_turn_to_loss():
+    from app.services.earnings_change import _growth
+    assert _growth(-1, 2) == "轉虧" and _growth(1, -2) == "轉盈" and _growth(1, 0) is None

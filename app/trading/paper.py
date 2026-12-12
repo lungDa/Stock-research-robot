@@ -7,7 +7,7 @@ from app.trading.fees import PaperFeeSetting, fee_breakdown
 from app.trading.tw_rules import validate_order_mode
 from app.trading.models import (PaperAccount, PaperOrder, PaperExecution,
                                 PaperPosition, PaperRiskLimit, PaperAllocation, PaperOrderDetail,
-                                PaperRiskRule, PaperTradePlan)
+                                PaperRiskRule, PaperTradePlan, PaperRealizedPnl)
 
 class PaperTradeRejected(ValueError): pass
 
@@ -51,14 +51,25 @@ def create_account(user, starting_cash="1000000"):
             s.add(PaperAllocation(account_id=a.id, strategy=name, percentage=Decimal(pct)))
         return a.id
 
-def _same_day_buy_left(s, account_id, symbol, day):
-    """Shares bought today and not yet sold today, for day-trade tax pairing."""
-    from datetime import datetime, time, timedelta
+def _day_bounds(day):
+    from datetime import datetime, time, timedelta, timezone
     from app.services.freshness import TAIPEI
-    start = datetime.combine(day, time(0), TAIPEI)
-    rows = s.execute(select(PaperOrder.side, PaperOrder.quantity).where(
-        PaperOrder.account_id == account_id, PaperOrder.symbol == symbol,
-        PaperOrder.created_at >= start, PaperOrder.created_at < start + timedelta(days=1))).all()
+    start = datetime.combine(day, time(0), TAIPEI).astimezone(timezone.utc)
+    return start, start + timedelta(days=1)
+
+
+def _same_day_buy_left(s, account_id, symbol, day):
+    """DAY_TRADE shares bought today and not yet sold as DAY_TRADE today.
+
+    Odd-lot, after-hours and regular buys are not paired, so the reduced tax
+    only applies to same-day round trips marked as day trades.
+    """
+    start, end = _day_bounds(day)
+    rows = s.execute(select(PaperOrder.side, PaperOrder.quantity)
+                     .join(PaperOrderDetail, PaperOrderDetail.order_id == PaperOrder.id)
+                     .where(PaperOrder.account_id == account_id, PaperOrder.symbol == symbol,
+                            PaperOrderDetail.order_mode == "DAY_TRADE",
+                            PaperOrder.created_at >= start, PaperOrder.created_at < end)).all()
     bought = sum(q for side, q in rows if side == "BUY")
     sold = sum(q for side, q in rows if side == "SELL")
     return max(0, bought - sold)
@@ -130,6 +141,7 @@ def _fill(s, a, client_order_id, symbol, side, quantity, px, asset_type, order_m
     else:
         if not p or p.quantity < quantity: raise PaperTradeRejected("模擬庫存不足")
         average = p.cost_basis / p.quantity
+        realized = fees['net_cash'] - average * quantity
         p.quantity -= quantity
         p.cost_basis = Decimal(0) if p.quantity == 0 else p.cost_basis - average * quantity
         a.cash += fees['net_cash']
@@ -140,6 +152,10 @@ def _fill(s, a, client_order_id, symbol, side, quantity, px, asset_type, order_m
     s.add(PaperExecution(order_id=order.id, quantity=quantity, price=px))
     s.add(PaperOrderDetail(order_id=order.id, asset_type=asset_type, order_mode=order_mode,
                           **{key: fees[key] for key in ('broker_fee','transaction_tax','net_cash')}))
+    if side == "SELL":
+        from app.services.freshness import TAIPEI
+        s.add(PaperRealizedPnl(order_id=order.id, account_id=a.id, symbol=symbol,
+                               trade_date=now.astimezone(TAIPEI).date(), realized=realized.quantize(Decimal("0.0001"))))
     return {"order_id": order.id, "status": "FILLED", "duplicate": False, "broker_fee":str(fees['broker_fee']),"transaction_tax":str(fees['transaction_tax']),"net_cash":str(fees['net_cash'])}
 
 
@@ -324,14 +340,41 @@ def update_risk_rules(user, **changes):
         return _rules_dict(row)
 
 
-def _day_context(s, a, day, read=None):
-    from app.trading.risk_gate import DayContext
-    from app.services.trading_calendar import cached_read, session
-    done = s.scalars(select(PaperTradePlan).where(PaperTradePlan.account_id == a.id,
-                     PaperTradePlan.trade_date == day, PaperTradePlan.status == "EXECUTED")).all()
-    return DayContext(trades_today=len(done), risk_used_today=sum((p.max_loss for p in done), Decimal(0)),
-                      symbols_today=frozenset(p.symbol for p in done),
-                      session_open=session(day, read or cached_read))
+def _session_read(s):
+    """Calendar reads on the caller's own connection, inside its transaction."""
+    import json
+    from app.db import Document
+
+    def read(key, default=None):
+        row = s.get(Document, key)
+        return json.loads(row.payload) if row else default
+    return read
+
+
+def _day_context(s, a, day):
+    """Today's entries and risk, from the ledger itself.
+
+    Every BUY today counts as an entry (direct buys too). Risk used per stock is
+    the larger of the planned stop loss and the realised loss, so a gap through
+    the stop uses up more of the day's limit than the plan said.
+    """
+    from app.trading.risk_gate import DayContext, base_code
+    from app.services.trading_calendar import session
+    start, end = _day_bounds(day)
+    buys = s.scalars(select(PaperOrder.symbol).where(PaperOrder.account_id == a.id, PaperOrder.side == "BUY",
+                     PaperOrder.created_at >= start, PaperOrder.created_at < end)).all()
+    planned = {}
+    for p in s.scalars(select(PaperTradePlan).where(PaperTradePlan.account_id == a.id,
+                       PaperTradePlan.trade_date == day, PaperTradePlan.status == "EXECUTED")).all():
+        planned[base_code(p.symbol)] = planned.get(base_code(p.symbol), Decimal(0)) + p.max_loss
+    realized = {}
+    for symbol, pnl in s.execute(select(PaperRealizedPnl.symbol, PaperRealizedPnl.realized).where(
+            PaperRealizedPnl.account_id == a.id, PaperRealizedPnl.trade_date == day)).all():
+        realized[base_code(symbol)] = realized.get(base_code(symbol), Decimal(0)) + pnl
+    used = sum((max(planned.get(code, Decimal(0)), -realized.get(code, Decimal(0)))
+                for code in set(planned) | set(realized)), Decimal(0))
+    return DayContext(trades_today=len(buys), risk_used_today=max(Decimal(0), used),
+                      symbols_today=frozenset(buys), session_open=session(day, _session_read(s)))
 
 
 def _now(now):

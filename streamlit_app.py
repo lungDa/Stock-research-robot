@@ -681,7 +681,7 @@ if personal:
                 r_trades=c3.number_input('每日最多進場筆數',min_value=1,max_value=50,value=int(rules.get('max_trades_per_day',3)))
                 c4,c5=st.columns(2)
                 r_rr=c4.number_input('最低報酬風險比（扣費稅）',min_value=0.0,max_value=100.0,value=float(rules.get('min_reward_risk','1.2')),step=0.1)
-                r_buffer=c5.number_input('現金保留比例（%）',min_value=0.0,max_value=99.0,value=float(rules.get('cash_buffer_pct','10')),step=1.0)
+                r_buffer=c5.number_input('現金保留比例（%）',min_value=0.0,max_value=99.99,value=float(rules.get('cash_buffer_pct','10')),step=1.0)
                 c6,c7=st.columns(2)
                 r_before=c6.text_input('最早進場時間',rules.get('no_entries_before','09:05'))
                 r_after=c7.text_input('最晚進場時間（不含）',rules.get('no_entries_after','13:00'))
@@ -704,14 +704,19 @@ if personal:
                     plan_stop=q2.number_input('停損價',min_value=0.01,value=98.0,step=0.5,format='%.2f')
                     plan_target=q3.number_input('停利價',min_value=0.01,value=104.0,step=0.5,format='%.2f')
                     run_plan=st.form_submit_button('試算並檢查風控')
+                plan_inputs=(plan_symbol.strip(),plan_asset,plan_mode,f'{plan_entry:.2f}',f'{plan_stop:.2f}',f'{plan_target:.2f}')
                 if run_plan:
-                    st.session_state.paper_plan=api('POST','/paper/plans',json={'symbol':plan_symbol.strip(),'asset_type':plan_asset,
-                        'order_mode':plan_mode,'entry':f'{plan_entry:.2f}','stop':f'{plan_stop:.2f}','target':f'{plan_target:.2f}'})
+                    st.session_state.paper_plan=api('POST','/paper/plans',json={'symbol':plan_inputs[0],'asset_type':plan_asset,
+                        'order_mode':plan_mode,'entry':plan_inputs[3],'stop':plan_inputs[4],'target':plan_inputs[5]})
+                    st.session_state.paper_plan_inputs=plan_inputs
                 plan_result=st.session_state.get('paper_plan')
+                if plan_result and st.session_state.get('paper_plan_inputs')!=plan_inputs:
+                    st.info('輸入已變更，請重新試算。')
+                    plan_result=None
                 if plan_result:
                     sized=plan_result.get('plan') or {}
                     if plan_result.get('verdict')=='PASS':
-                        st.success(f"PASS｜{sized.get('shares')} 股｜停損虧損約 {sized.get('estimated_stop_loss_twd')} 元｜停利淨賺約 {sized.get('net_profit_at_target_twd')} 元｜報酬風險比（扣費稅）{sized.get('net_reward_risk_display')}｜限制來源：{sized.get('binding_limit')}")
+                        st.success(f"PASS｜{sized.get('symbol')}｜進場 {sized.get('entry')}／停損 {sized.get('stop')}／停利 {sized.get('target')}｜{sized.get('shares')} 股｜停損虧損約 {sized.get('estimated_stop_loss_twd')} 元｜停利淨賺約 {sized.get('net_profit_at_target_twd')} 元｜報酬風險比（扣費稅）{sized.get('net_reward_risk_display')}｜限制來源：{sized.get('binding_limit')}")
                     else:
                         st.error('BLOCK｜'+'；'.join(plan_result.get('reasons',[])))
                     if plan_result.get('checks'):
