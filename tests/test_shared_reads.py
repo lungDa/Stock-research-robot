@@ -15,7 +15,7 @@ def _count_selects():
 
 
 def test_listed_key_is_fetched_once_and_each_read_is_a_fresh_object():
-    put('fundamentals:index:TW', {'2330': {'fields': {'eps': 1}}})
+    put('fundamentals:index:TW', {'2330': {'name': '台積電', 'fields': {'eps': 1}}})
     seen, stop = _count_selects()
     try:
         with shared_reads(['fundamentals:index:TW']) as stats:
@@ -25,10 +25,10 @@ def test_listed_key_is_fetched_once_and_each_read_is_a_fresh_object():
             third = get_many(['fundamentals:index:TW'])['fundamentals:index:TW']
     finally:
         stop()
-    assert second == third == {'2330': {'fields': {'eps': 1}}}
+    assert second == third == {'2330': {'name': '台積電', 'fields': {'eps': 1}}}
     assert second is not third
     assert len(seen) == 1
-    assert stats == {'hits': 2, 'fetched': 1, 'fetched_bytes': len(db.json.dumps({'2330': {'fields': {'eps': 1}}}, ensure_ascii=False).encode())}
+    assert stats == {'hits': 2, 'fetched': 1, 'fetched_bytes': len(db.json.dumps({'2330': {'name': '台積電', 'fields': {'eps': 1}}}, ensure_ascii=False).encode())}
 
 
 def test_unlisted_keys_are_always_read_from_the_database():
