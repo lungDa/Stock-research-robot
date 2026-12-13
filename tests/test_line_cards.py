@@ -311,10 +311,12 @@ def test_text_fallback_respects_utf16_limit(monkeypatch):
 
 def test_malformed_https_url_gets_no_button():
     for bad in ('https://bad host/app', 'https://exa mple.com', 'https://example.com/\x07', 'https://-x.com',
-                'https://example.com/<a>'):
+                'https://example.com/<a>', 'https://example.com/\n', 'https://example.com/%',
+                'https://example.com/%ZZ', 'https://example.com/%2'):
         assert lc.symbol_url(bad, '2330.TW') is None, bad
         assert 'footer' not in lc.bubble('t', url=bad)
     assert lc.symbol_url('https://stock-research-robot.onrender.com', '2330.TW').endswith('?symbol=2330.TW')
+    assert lc.https_origin('https://example.com/a%20b') == 'https://example.com/a%20b'
 
 
 def test_legacy_batch_text_is_byte_identical(notices):

@@ -36,7 +36,8 @@ _URI_SAFE = re.compile(r"^[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+$")
 def https_origin(url):
     """Scheme, host and path of a plain https URL, or None if anything looks off."""
     try:
-        if not isinstance(url, str) or not _URI_SAFE.match(url):
+        if (not isinstance(url, str) or not _URI_SAFE.fullmatch(url)
+                or re.search(r'%(?![0-9A-Fa-f]{2})', url)):
             return None
         parsed = urlsplit(url)
         if not _HOST.match(parsed.hostname or ''):
