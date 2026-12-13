@@ -149,7 +149,7 @@ def test_database_error_in_batch_is_not_retried_per_symbol(monkeypatch):
 
 
 def test_quote_error_fails_after_the_earlier_symbols_are_acted_on(monkeypatch):
-    pushes = _scenario(monkeypatch, 3)
+    pushes = _scenario(monkeypatch, 7)  # one block: the error is inside it
     order = notify.watches('Ualice')  # 1301, 2002, 2317 (pending retry), 2330, ...
     def quote(symbol):
         if symbol == '2330.TW':
@@ -165,7 +165,7 @@ def test_quote_error_fails_after_the_earlier_symbols_are_acted_on(monkeypatch):
 
 
 def test_second_fallback_rating_error_keeps_the_first_push_saved(monkeypatch):
-    pushes = _scenario(monkeypatch, 3)
+    pushes = _scenario(monkeypatch, 7)  # one block: both ratings fall back inside it
     monkeypatch.setattr(notify, 'rated_many', lambda *a, **k: (_ for _ in ()).throw(ValueError('batch')))
     seen = []
     def one(d, user, config):
@@ -206,3 +206,31 @@ def test_rated_many_rates_with_the_strategy_it_is_given(monkeypatch):
     multifactor.rated_many([{'symbol': '2330.TW'}], 'Ualice', pinned)
     multifactor.rated_many([{'symbol': '2330.TW'}], 'Ualice')
     assert used[0] is pinned and used[1]['daily_cap'] == 1
+
+
+def test_acting_past_the_full_budget_stops_with_the_cursor_on_the_next_symbol(monkeypatch, capsys):
+    pushes = _scenario(monkeypatch, 7)
+    clock = types.SimpleNamespace(now=0.0)
+    monkeypatch.setattr(notify, 'time', types.SimpleNamespace(monotonic=lambda: clock.now, time=time.time))
+    def slow_push(user, text, key):
+        clock.now += 100  # first push alone exceeds the 95 s budget
+        pushes.append((user, text, key))
+    monkeypatch.setattr(notify, 'push', slow_push)
+    notify.run()
+    order = notify.watches('Ualice')
+    # 1301 stale, 2002 unchanged, 2317 retry pushed (t=100 > 95): stop at 2330.
+    assert _texts(pushes) == [('Ualice', 'retry 2317')]
+    assert get('signal:cursor:Ualice')['next_symbol'] == order[order.index('2317.TW') + 1] == '2330.TW'
+    assert 'budget_exhausted' in capsys.readouterr().out
+
+
+def test_a_slow_first_symbol_still_moves_the_cursor(monkeypatch):
+    _scenario(monkeypatch, 3)
+    clock = types.SimpleNamespace(now=0.0)
+    monkeypatch.setattr(notify, 'time', types.SimpleNamespace(monotonic=lambda: clock.now, time=time.time))
+    def very_slow(symbol):
+        clock.now += 200
+        return _quote(symbol)
+    monkeypatch.setattr(notify, 'cached_quote', very_slow)
+    notify.run()
+    assert get('signal:cursor:Ualice')['next_symbol'] == notify.watches('Ualice')[1]

@@ -123,7 +123,14 @@ def _run(reads):
             ratings=rate([q for _,_,q in prepared if isinstance(q,dict)],user,c,timing)
             batches.append(len(prepared))
             # Act phase: the same per-symbol steps and writes as before, in order.
-            for symbol,state,d in prepared:
+            for index,(symbol,state,d) in enumerate(prepared):
+                # Reads stop at deadline-20; acting may run to the full budget.
+                # The block's first symbol always proceeds so a slow read can
+                # never leave the cursor stuck on the same symbol.
+                if index and time.monotonic()>deadline:
+                    put(cursor_key,{'next_symbol':symbol,'at':time.time()})
+                    report('budget_exhausted')
+                    return
                 position+=1
                 checked+=1
                 key='signal:state:'+user+':'+symbol
