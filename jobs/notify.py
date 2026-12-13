@@ -6,7 +6,9 @@ from app.config import settings
 from app.services.accounts import can_use_personal
 from app.db import init_db,get,put,claim,shared_reads,market_wide_keys
 from app.services.trading_calendar import calendar_snapshot
-from app.channels.line import quota,push
+from app.channels.line import quota
+from app.channels.line import push_payload as push  # sends stored text, one object or a list
+from app.services import line_cards
 from app.services.watchlist import subscribed,watches
 from app.services.research import cached_quote
 from app.services.multifactor import settings_for,rated,config_hash
@@ -27,6 +29,14 @@ def message(d,previous):
         f"{previous or '首次符合'} → {r['grade']}\n行情日 {d['date']}｜{d['currency']} {d['price']:.2f}\n"
         f"規則分數 {r['score'] if r['score'] is not None else '無'}｜完整度 {r['coverage']}%\n"
         +('缺資料：'+'、'.join(missing[:3]) if missing else '')).rstrip('\n')
+
+def payload(d,previous):
+    """One card for one grade change; the plain text is the fallback."""
+    r=d['rating'];missing=[x['label'] for x in r['checks'] if x['passed'] is None]
+    alt=f"股海燈塔｜{d.get('name') or d['symbol']} {previous or '首次符合'} → {r['grade']}"
+    return line_cards.single_push(
+        lambda:line_cards.flex([line_cards.signal_card(d,previous,missing,display_symbol(d['symbol']))],alt),
+        message(d,previous),'signal')
 
 @calendar_snapshot
 def run():
@@ -107,7 +117,7 @@ def _run(reads):
                     return
                 if not slot(user,day,c['daily_cap']):continue
                 pending={'day':day,'created_at':now,'retry_key':str(uuid.uuid4()),
-                         'grade':grade,'config_hash':revision,'text':message(d,previous),'last_attempt':0}
+                         'grade':grade,'config_hash':revision,'text':payload(d,previous),'last_attempt':0}
                 state={**state,'pending':pending};put(key,state)
             if remaining is None:remaining=quota()
             if remaining<=5:

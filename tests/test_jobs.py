@@ -1,3 +1,4 @@
+from app.services.line_cards import visible_text
 from datetime import datetime,timezone
 from app.db import put,get
 from app.services.watchlist import toggle
@@ -58,7 +59,7 @@ def test_independent_messages_daily_limit_and_no_unsubscribed(monkeypatch):
     calls=[];monkeypatch.setattr(notify,'push',lambda *a:calls.append(a))
     notify.run();notify.run()
     assert len(calls)==3 and all(x[0]=='Ualice' for x in calls)
-    assert all(sum(s in x[1] for s in ['2330','2412','2308','2317'])==1 for x in calls)
+    assert all(sum(s in visible_text(x[1]) for s in ['2330','2412','2308','2317'])==1 for x in calls)
 
 def test_downgrade_and_rule_change_baseline(monkeypatch):
     from app.services.multifactor import DEFAULT,config_hash
@@ -66,7 +67,7 @@ def test_downgrade_and_rule_change_baseline(monkeypatch):
     monkeypatch.setattr(notify,'push',lambda *a:calls.append(a))
     key='signal:state:Ualice:2330.TW'
     put(key,{'grade':'強力買','config_hash':config_hash(DEFAULT)})
-    notify.run();assert len(calls)==1 and '強力買 → 買' in calls[0][1]
+    notify.run();assert len(calls)==1 and '強力買 → 買' in visible_text(calls[0][1])
     put(key,{'grade':'觀望','config_hash':'old_rules'})
     notify.run();assert len(calls)==1
     assert get(key)['grade']=='買'

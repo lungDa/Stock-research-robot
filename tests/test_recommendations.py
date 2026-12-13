@@ -166,11 +166,15 @@ def test_job_send_idempotent_and_outside_window(monkeypatch):
     j=setup_job(monkeypatch);calls=[]
     monkeypatch.setattr(j,'quota',lambda:100)
     monkeypatch.setattr(j,'push',lambda *a:calls.append(a))
+    monkeypatch.setattr(j,'push_messages',lambda *a:calls.append(a))
     now=datetime(2026,11,10,11,30,tzinfo=TAIPEI)
     j.run('morning',False,now);j.run('morning',False,now)
-    assert len(calls)==2
+    # Summary and the stock cards travel in ONE push (one retry key, one quota unit).
+    assert len(calls)==1
+    payload=calls[0][1]
+    assert [m['type'] for m in payload]==['text','flex'] and '個人排名' in payload[0]['text']
     assert j.run('morning', False, now.replace(hour=13))['status'] == 'outside_send_window'
-    assert len(calls) == 2
+    assert len(calls) == 1
 
 
 @pytest.mark.parametrize('main_sent',[False,True])
@@ -193,6 +197,7 @@ def test_four_report_recovers_independently_of_existing_main_outbox(monkeypatch,
         return {'as_of':day,'rankings':{'long_term':[{'symbol':'2330.TW'}]}}
     monkeypatch.setattr(reporting,'refresh_cached',refresh)
     monkeypatch.setattr(reporting,'summary',lambda report:'new four')
+    monkeypatch.setattr(j,'four_payload',lambda report,summary:summary(report))
     monkeypatch.setattr(j,'collect',lambda *a:pytest.fail('must resume the saved main report'))
     monkeypatch.setattr(j,'quota',lambda:100)
     calls=[]

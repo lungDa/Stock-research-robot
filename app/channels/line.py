@@ -28,6 +28,18 @@ def push_message(user,message,key):
     if not isinstance(message,dict) or message.get('type') not in ('text','flex'):
         raise ValueError('不支援的 LINE 訊息格式')
     return send('push',{'to':user,'messages':[message]},key)
+def push_messages(user,messages,key):
+    """Push 1-5 message objects in ONE request: one retry key, billed once per recipient."""
+    if (not isinstance(messages,list) or not 1<=len(messages)<=5 or
+            any(not isinstance(m,dict) or m.get('type') not in ('text','flex') for m in messages)):
+        raise ValueError('不支援的 LINE 訊息格式')
+    return send('push',{'to':user,'messages':messages},key)
+def push_payload(user,payload,key):
+    """Send a stored outbox payload exactly as it was stored: text, one object or a list."""
+    if isinstance(payload,str):return push(user,payload,key)
+    if isinstance(payload,dict):return push_message(user,payload,key)
+    if isinstance(payload,list):return push_messages(user,payload,key)
+    raise ValueError('不支援的 LINE 訊息格式')
 
 class LineQuotaError(RuntimeError):
     """A quota decision could not be made safely from the LINE response."""

@@ -6,9 +6,9 @@ from app.services.freshness import local_now,TAIPEI
 from app.services.accounts import member_users,can_use_personal
 from app.services.market_recommendations import preferences,is_session,target_day,collect,rank,messages
 from app.services.multifactor import settings_for
-from app.channels.line import LineQuotaError,quota,push,push_message
+from app.channels.line import LineQuotaError,quota,push,push_message,push_messages
 from app.config import settings
-from app.services.recommendation_flex import recommendation_flex
+from app.services import line_cards
 from app.services.ranking_diagnostics import (
     RANKING_COUNT_FIELDS, RANKING_FAILURE_REASONS, RANKING_STATUSES, retain_github_latest, retain_top10_acceptance,
 )
@@ -131,7 +131,11 @@ def deliver(user,key,texts,dry_run,remaining,*,before_send=None,on_accept=None):
         if before_send is not None:
             before_send()
         if remaining<=5:raise RankingBlocked('line_quota_insufficient','LINE配額不足，保留未確認訊息')
-        if isinstance(entry['text'],dict):
+        # Each entry is exactly one push request; a list is several message
+        # objects sent together under the entry's single retry key.
+        if isinstance(entry['text'],list):
+            receipt=_line_request('line_push_failed',push_messages,user,entry['text'],entry['retry_key'])
+        elif isinstance(entry['text'],dict):
             receipt=_line_request('line_push_failed',push_message,user,entry['text'],entry['retry_key'])
         else:
             receipt=_line_request('line_push_failed',push,user,entry['text'],entry['retry_key'])
@@ -141,6 +145,29 @@ def deliver(user,key,texts,dry_run,remaining,*,before_send=None,on_accept=None):
                 on_accept()
         entry['sent']=True;remaining-=1;put(key,state)
     return remaining
+
+def ranking_payload(report,app_url):
+    """One push: the summary text plus one card per ranked stock."""
+    texts=messages(report)
+    if not report['items']:
+        return texts[0]
+    alt=f"股海燈塔｜個人排名 {report['slot_label']}｜{len(report['items'])} 檔"
+    return line_cards.single_push(
+        lambda:[line_cards.text_message(texts[0]),*line_cards.flex(line_cards.ranking_cards(report,app_url),alt)],
+        '\n\n'.join(texts),'top10')
+
+def four_payload(report,summary):
+    """One push: one card per research mode; empty modes say 資料不足."""
+    from app.day_trader.ranking import LABELS
+    text=summary(report)
+    if not text:return None
+    def build():
+        header=['股海燈塔｜四模式研究排名','行情日 '+str(report['as_of'])]
+        if report.get('scope')=='personal_watchlist':header.append('僅個人追蹤清單，非全市場。')
+        elif report.get('scope_label'):header.append(str(report['scope_label']))
+        return [line_cards.text_message('\n'.join(header)),
+                *line_cards.flex(line_cards.four_mode_cards(report,LABELS),'股海燈塔｜四模式研究排名')]
+    return line_cards.single_push(build,text,'four_modes')
 
 def ranking_snapshots(target):
     """Keep same-date market evidence across partial responses."""
@@ -221,7 +248,7 @@ def run(slot,dry_run=True,now=None,catch_up=False,*,observe_top10_acceptance=Non
                 continue
             try:
                 four_report=refresh_cached(user,str(target))
-                four_text=four_summary(four_report) if any(four_report['rankings'].values()) else None
+                four_text=four_payload(four_report,four_summary) if any(four_report['rankings'].values()) else None
             except Exception:
                 # This report is independent. Keep processing Top 10, but do
                 # not swallow outbox, quota or LINE delivery failures below.
@@ -273,16 +300,7 @@ def run(slot,dry_run=True,now=None,catch_up=False,*,observe_top10_acceptance=Non
             if gaps is not None:
                 put('market:price_gaps:'+str(target),{'at':time.time(),'target_date':str(target),'symbols':gaps})
             report={**rank(items,settings_for(user),today),'coverage':coverage,'target_date':str(target),'date':str(today),'slot':slot,'slot_label':'11:30' if slot=='morning' else '19:30','universe_partial':partial,'missing_markets':missing_markets,'generated_at':now.isoformat()}
-            texts=messages(report)
-            # Summary stays a plain text message; ranked stocks become one
-            # Flex carousel only when the configured public URL is valid.
-            flex_items=[{'symbol':d['symbol'],'name':d.get('name'),
-                         'score':d['rating'].get('score'),
-                         'relaxation_round':d.get('relaxation_round',0)}
-                        for d in report['items']]
-            flex=recommendation_flex(flex_items,settings.public_app_url)
-            if flex is not None:
-                texts=[texts[0],flex]
+            texts=[ranking_payload(report,settings.public_app_url)]
             if not dry_run:
                 require_current_window()
             put('recommendations:'+('preview:' if dry_run else 'latest:')+user,report)

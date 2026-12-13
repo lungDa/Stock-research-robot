@@ -304,15 +304,54 @@ def chunk(texts, limit=4800):
     return [p[:limit] for p in pages]
 
 
-def _push_batch(push, user, batch, rows):
-    ids = [r[0] for r in rows]
-    text = "\n\n".join(r[1] for r in rows)[:4900]
+RETRY_WINDOW_HOURS = 23  # LINE keeps a retry key for 24 hours after the first request
+EVENTS_PER_PUSH = 50     # 5 carousels x 10 cards in one request
+
+
+def _batch_key(batch):
+    return "disclosures:batch:" + batch
+
+
+def _cards_payload(items):
+    """One push for up to EVENTS_PER_PUSH notices: one card each. Raises CardError."""
+    from app.services import line_cards
+    cards = []
+    for _, text, event in items:
+        cards.append(line_cards.disclosure_card(event) if event else line_cards.text_card(text))
+    return line_cards.one_push(line_cards.flex(cards, f"股海燈塔｜重大訊息與申報 {len(items)} 則"))
+
+
+def _plan_pages(fresh):
+    """Split never-attempted rows into pushes. Cards first; a page whose cards do
+    not fit falls back to text pages that each stay under the text limit, so no
+    notice is cut off while every row is marked sent."""
+    from app.services import line_cards
+    pages = []
+    for start in range(0, len(fresh), EVENTS_PER_PUSH):
+        group = fresh[start:start + EVENTS_PER_PUSH]
+        try:
+            pages.append((group, _cards_payload(group)))
+            continue
+        except (line_cards.CardError, KeyError, TypeError, ValueError) as exc:
+            print({"event": "line_card_fallback", "source": "disclosures", "reason": type(exc).__name__}, flush=True)
+        page, size = [], 0
+        for item in group:
+            if page and size + len(item[1]) + 2 > 4800:
+                pages.append((page, "\n\n".join(r[1] for r in page)[:4900]))
+                page, size = [], 0
+            page.append(item)
+            size += len(item[1]) + 2
+        if page:
+            pages.append((page, "\n\n".join(r[1] for r in page)[:4900]))
+    return pages
+
+
+def _push_batch(push, user, batch, payload):
     try:
-        push(user, text, batch)
-        ok = True
+        push(user, payload, batch)
+        return True
     except Exception:
-        ok = False
-    return ok, ids
+        return False
 
 
 def _settle(ids, ok, max_attempts):
@@ -326,18 +365,28 @@ def _settle(ids, ok, max_attempts):
                     r.status = "failed"
 
 
+def _expire(ids):
+    with Session.begin() as s:
+        for r in s.scalars(select(DisclosureDelivery).where(DisclosureDelivery.id.in_(ids))).all():
+            r.status = "expired"
+
+
 def send_pending(push, remaining, *, allowed=None, max_attempts=5, max_age_hours=48, now=None):
-    """Push each user's pending rows as pages with stable retry keys.
+    """Push each user's pending rows as cards (or text pages) with stable retry keys.
 
     A page gets its batch id (= LINE retry key) only when quota is confirmed and
-    it is about to be sent. Pages already attempted keep their exact text and key
-    (the outcome may be unknown); rows never attempted can still be superseded by
-    a newer revision. Rows for users no longer subscribed are dropped; rows older
-    than max_age_hours expire instead of arriving as a stale burst.
+    it is about to be sent; its exact payload is stored under that id first.
+    Pages already attempted are re-sent from that snapshot (or, for batches from
+    before cards, as the same joined text), and only within 23 hours of the
+    first attempt, while LINE still deduplicates the key. Rows never attempted
+    can still be superseded by a newer revision. Rows for users no longer
+    subscribed are dropped; rows older than max_age_hours expire instead of
+    arriving as a stale burst.
     """
     from datetime import timedelta
     now = now or _utcnow()
     cutoff = now - timedelta(hours=max_age_hours)
+    retry_cutoff = now - timedelta(hours=RETRY_WINDOW_HOURS)
     sent = failed = expired = dropped = 0
     with Session.begin() as s:
         pending = s.scalars(select(DisclosureDelivery).where(DisclosureDelivery.status == "pending")).all()
@@ -358,32 +407,48 @@ def send_pending(push, remaining, *, allowed=None, max_attempts=5, max_age_hours
         with Session() as s:
             rows = s.scalars(select(DisclosureDelivery).where(DisclosureDelivery.user == user,
                              DisclosureDelivery.status == "pending").order_by(DisclosureDelivery.id)).all()
+            events = {e.id: e for e in s.scalars(select(DisclosureEvent).where(
+                DisclosureEvent.id.in_([r.event_id for r in rows])))} if rows else {}
             attempted, fresh = {}, []
             for r in rows:
+                created = r.created_at if r.created_at.tzinfo else r.created_at.replace(tzinfo=timezone.utc)
                 if r.batch:
-                    attempted.setdefault(r.batch, []).append((r.id, r.text))
+                    attempted.setdefault(r.batch, []).append((r.id, r.text, created))
                 else:
-                    fresh.append((r.id, r.text))
-        pages = list(attempted.items())
-        page, size = [], 0
-        for item in fresh:
-            if page and size + len(item[1]) + 2 > 4800:
-                pages.append((None, page))
-                page, size = [], 0
-            page.append(item)
-            size += len(item[1]) + 2
-        if page:
-            pages.append((None, page))
-        for batch, items in pages:
+                    event = events.get(r.event_id)
+                    # The event row holds the latest revision only; use it when it is
+                    # the revision this delivery was queued for, else the stored text.
+                    payload = json.loads(event.payload) if event and event.revision == r.revision else None
+                    fresh.append((r.id, r.text, payload))
+        pages = []
+        for batch, items in attempted.items():
+            snapshot = get(_batch_key(batch))
+            if snapshot:
+                first = datetime.fromisoformat(snapshot["first_attempt_at"])
+                payload = snapshot["payload"]
+            else:  # batch from before cards: same joined text, timed from the oldest row
+                first = min(created for _, _, created in items)
+                payload = "\n\n".join(text for _, text, _ in items)[:4900]
+            ids = [i for i, _, _ in items]
+            if first < retry_cutoff:
+                _expire(ids)
+                expired += len(ids)
+                continue
+            pages.append((batch, ids, payload))
+        pages += [(None, [i for i, _, _ in group], payload) for group, payload in _plan_pages(fresh)]
+        for batch, ids, payload in pages:
             if remaining <= 5:
                 return result(stopped="line_quota")
             if batch is None:
                 batch = str(uuid.uuid4())
+                # Snapshot first: a crash before the rows are tagged leaves only an
+                # unused snapshot, never a tagged batch without its exact payload.
+                put(_batch_key(batch), {"payload": payload, "first_attempt_at": now.isoformat()})
                 with Session.begin() as s:
                     for r in s.scalars(select(DisclosureDelivery).where(
-                            DisclosureDelivery.id.in_([i for i, _ in items]))).all():
+                            DisclosureDelivery.id.in_(ids))).all():
                         r.batch = batch
-            ok, ids = _push_batch(push, user, batch, items)
+            ok = _push_batch(push, user, batch, payload)
             if ok:
                 sent, remaining = sent + 1, remaining - 1
             else:
