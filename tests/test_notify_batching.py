@@ -49,6 +49,8 @@ def _scenario(monkeypatch, chunk, rated_calls=None):
     monkeypatch.setattr(notify, 'rated_many', batch)
     pushes = []
     monkeypatch.setattr(notify, 'push', lambda user, text, key: pushes.append((user, text, key)) or {'ok': True})
+    # These tests compare batching, not layout: keep the plain-text form (cards are covered in test_line_cards).
+    monkeypatch.setattr(notify, 'payload', notify.message)
     return pushes
 
 

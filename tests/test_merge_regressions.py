@@ -7,10 +7,9 @@ from app.ui.query_link import apply_symbol_link
 
 
 def test_recommendation_link_selects_stock_and_clears_stale_result_once():
-    from app.services.recommendation_flex import recommendation_flex
+    from app.services.line_cards import symbol_url
     from urllib.parse import urlsplit, parse_qs
-    card = recommendation_flex([{'symbol':'6488.TWO'}], 'https://example.com')
-    link = card['contents']['contents'][0]['footer']['contents'][0]['action']['uri']
+    link = symbol_url('https://example.com', '6488.TWO')
     params = {k:v[0] for k,v in parse_qs(urlsplit(link).query).items()}
     state = {'result':{'symbol':'2330.TW'}, 'download_pending':True}
     assert apply_symbol_link(params,state)=='6488.TWO'

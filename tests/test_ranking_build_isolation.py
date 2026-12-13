@@ -39,7 +39,6 @@ def worker(monkeypatch):
     monkeypatch.setattr(recommend, "settings_for", lambda user: {})
     monkeypatch.setattr(recommend, "rank", lambda *a: {"items": [], "matched": 0, "round": 0})
     monkeypatch.setattr(recommend, "messages", lambda report: ["top10 report"])
-    monkeypatch.setattr(recommend, "recommendation_flex", lambda *a: None)
 
     def push(user, message, key):
         pushes.append((message, key))
@@ -136,7 +135,11 @@ def test_midnight_between_two_pushes_preserves_first_acceptance_and_second_pendi
     clock = [start]
     monkeypatch.setattr(recommend, "local_now", lambda: clock[0])
     monkeypatch.setattr(reporting, "preferences", lambda user: {"enabled": False})
-    monkeypatch.setattr(recommend, "messages", lambda report: ["first", "second"])
+    # An outbox written before cards (summary and stocks as separate pushes).
+    store["recommendations:outbox:2026-11-25:evening:test-person"] = {
+        "created_at": __import__("time").time(),
+        "messages": [{"text": "first", "retry_key": "k1", "sent": False},
+                     {"text": "second", "retry_key": "k2", "sent": False}]}
 
     def first_push(user, message, key):
         pushes.append((message, key))

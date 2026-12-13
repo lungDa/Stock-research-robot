@@ -1,3 +1,4 @@
+from app.services.line_cards import visible_text
 """LINE wording for 資料不足, data-gap notifications, and shared event catalogs. Synthetic data only."""
 from unittest.mock import Mock
 import pytest
@@ -72,7 +73,7 @@ def test_legacy_gap_baseline_is_replaced_without_push(monkeypatch):
     # A later upgrade is reported against the real baseline.
     patch_rated(monkeypatch, lambda d, u: {**d, 'rating': {'grade': '買', 'score': 70, 'coverage': 100, 'checks': []}})
     notify.run()
-    assert len(calls) == 1 and '觀望 → 買' in calls[0][1]
+    assert len(calls) == 1 and '觀望 → 買' in visible_text(calls[0][1])
 
 
 def test_catalog_compaction_isolates_bad_company_rows():
@@ -202,7 +203,7 @@ def test_gap_between_real_grades_sends_once(monkeypatch):
     for grade in ('資料不足', '買', '買'):
         patch_rated(monkeypatch, lambda d, u, g=grade: {**d, 'rating': {'grade': g, 'score': 70, 'coverage': 100, 'checks': []}})
         notify.run()
-    assert len(calls) == 1 and '觀望 → 買' in calls[0][1]
+    assert len(calls) == 1 and '觀望 → 買' in visible_text(calls[0][1])
 
 
 def test_queued_gap_message_is_retired(monkeypatch):

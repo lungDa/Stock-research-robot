@@ -1,3 +1,4 @@
+from app.services.line_cards import visible_text
 """Exercise the close-to-LINE path with stored data and a simulated LINE transport."""
 from datetime import datetime, timedelta
 
@@ -49,6 +50,7 @@ def test_close_pipeline_waits_for_missing_index_then_sends_rank_once(monkeypatch
     monkeypatch.setattr(notify_defensive, 'quota', lambda: 100)
     sent = []
     monkeypatch.setattr(recommend, 'push', lambda *args: sent.append(args))
+    monkeypatch.setattr(recommend, 'push_messages', lambda *args: sent.append(args))
 
     assert monitor_defensive_risk.run(now)['state'] == 'insufficient_data'
     assert notify_defensive.run(send=True, now=now)['state'] == 'risk_unavailable'
@@ -67,4 +69,4 @@ def test_close_pipeline_waits_for_missing_index_then_sends_rank_once(monkeypatch
     assert notify_defensive.run(send=True, now=now)['events'] == 1
     assert rank_defensive_market.run_scheduled(now)['state'] == 'cached'
     assert notify_defensive.run(send=True, now=now)['events'] == 0
-    assert len(sent) == 1 and sent[0][0] == 'Ualice' and symbol in sent[0][1]
+    assert len(sent) == 1 and sent[0][0] == 'Ualice' and symbol in visible_text(sent[0][1])
