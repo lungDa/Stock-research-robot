@@ -7,7 +7,7 @@ import json
 from app.channels.line import quota
 from app.db import get, init_db, leased, put
 from app.services.accounts import member_users
-from app.services.defensive_notifications import RISK_SNAPSHOT, event, message, preference
+from app.services.defensive_notifications import RISK_SNAPSHOT, event, payload, preference
 from app.services.freshness import local_now
 from jobs.rank_defensive_market import SNAPSHOT
 from jobs.recommend import deliver
@@ -55,7 +55,7 @@ def run(*, send=False, now=None):
             kind = event(level, previous, symbols)
             state = {**previous, 'level': level, 'observed_at': stamp, 'ranking_stamp': ranking_stamp}
             if kind:
-                body = message(kind, level, stamp, items)
+                body = payload(kind, level, stamp, items)
                 if send:
                     identity = stamp if kind != 'ranking_changed' else json.dumps([stamp, symbols])
                     digest = hashlib.sha256(identity.encode()).hexdigest()[:24]

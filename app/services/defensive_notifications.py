@@ -32,9 +32,22 @@ def event(level, previous, symbols):
     return None
 
 
+LABELS = {'resolved': '風險解除', 'first': '首次風險提醒',
+          'escalated': '風險升級', 'ranking_changed': '逆勢榜單有重大變動'}
+
+
+def payload(kind, level, stamp, items):
+    """One push: a risk-status card, then one card per ranked symbol."""
+    from app.services import line_cards
+    shown = items if level >= 3 else []
+    return line_cards.single_push(
+        lambda: line_cards.flex(line_cards.defensive_cards(LABELS[kind], level, stamp, shown),
+                                f'股海燈塔｜{LABELS[kind]}｜風險 Level {level}'),
+        message(kind, level, stamp, items), 'defensive')
+
+
 def message(kind, level, stamp, items):
-    labels = {'resolved': '風險解除', 'first': '首次風險提醒',
-              'escalated': '風險升級', 'ranking_changed': '逆勢榜單有重大變動'}
+    labels = LABELS
     lines = [f'股海燈塔｜{labels[kind]}', f'風險 Level {level}', f'觀測時間 {stamp}']
     if level >= 3:
         if items:

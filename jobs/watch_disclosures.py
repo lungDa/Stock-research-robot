@@ -54,7 +54,7 @@ def run(*, dry_run=False, loader=None, push=None, quota=None):
         delivery = {"sent": 0, "failed": 0}
         if not dry_run:
             if push is None:
-                from app.channels.line import push as line_push, quota as line_quota
+                from app.channels.line import push_payload as line_push, quota as line_quota
                 push, quota = line_push, (quota or line_quota)
             # Keep LINE quota for the scheduled ranking and watchlist reports.
             delivery = disclosures.send_pending(

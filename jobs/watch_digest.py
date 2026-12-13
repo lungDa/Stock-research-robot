@@ -9,16 +9,18 @@ from app.services.market_recommendations import is_session
 from app.services.watchlist import subscribed, watches
 from jobs.recommend import deliver
 from app.services.grade_text import grade_text
+from app.services import line_cards
 
 
-def report(user, day, symbols, rows=None):
+def facts(user, day, symbols, rows=None):
+    """Per-symbol data shared by the text report and the cards."""
     if rows is None:
         rows = {row['symbol']: row for row in assistant.personal_ratings(user)}
-    lines = [f'股海燈塔｜每日追蹤報告 {day}']
+    result = []
     for symbol in symbols:
         row = rows.get(symbol)
         if not row or row.get('price') is None:
-            lines.append(f'{symbol}｜行情不足')
+            result.append({'symbol': symbol, 'missing': True})
             continue
         price, date = row['price'], row.get('date', '')
         history = {h['date']: h.get('close') for h in row.get('history', [])
@@ -30,10 +32,48 @@ def report(user, day, symbols, rows=None):
             if isinstance(close, (int, float)) and math.isfinite(close) and close > 0:
                 change = f'{(price / close - 1) * 100:+.2f}%'
         age_note = '（舊行情／待更新）' if symbol.endswith(('.TW','.TWO')) and (date != str(day) or row.get('data_status') == 'stale') else ''
-        lines.append(f"{row.get('name', symbol)}（{symbol}）｜{row.get('currency', '')} {price:.2f}｜{change}｜{grade_text(row)}｜{date}{age_note}")
+        result.append({'symbol': symbol, 'missing': False, 'name': row.get('name', symbol),
+                       'currency': row.get('currency', ''), 'price': price, 'change': change,
+                       'grade': ((row.get('rating') or {}).get('grade')), 'grade_text': grade_text(row),
+                       'date': date, 'age_note': age_note})
+    return result
+
+
+def report(user, day, symbols, rows=None):
+    lines = [f'股海燈塔｜每日追蹤報告 {day}']
+    for f in facts(user, day, symbols, rows):
+        if f['missing']:
+            lines.append(f"{f['symbol']}｜行情不足")
+            continue
+        lines.append(f"{f['name']}（{f['symbol']}）｜{f['currency']} {f['price']:.2f}｜{f['change']}｜{f['grade_text']}｜{f['date']}{f['age_note']}")
     if not symbols:
         lines.append('目前沒有追蹤標的。')
     return '\n'.join(lines)
+
+
+def card(f):
+    if f['missing']:
+        return line_cards.bubble(f['symbol'], badge='行情不足', badge_color=line_cards.GRADE_COLORS['資料不足'])
+    return line_cards.bubble(f['name'], f['symbol'],
+                             [('價格', f"{f['currency']} {f['price']:.2f}".strip()), ('漲跌', f['change']),
+                              ('行情日', f['date'])],
+                             badge=f['grade_text'], badge_color=line_cards.grade_color(f['grade']),
+                             notes=['舊行情／待更新'] if f['age_note'] else ())
+
+
+def payload(user, day, symbols, rows=None):
+    """One push: a title line, then one card per tracked symbol."""
+    if rows is None:
+        rows = {row['symbol']: row for row in assistant.personal_ratings(user)}
+    text = report(user, day, symbols, rows)
+    if not symbols:
+        return text
+    title = f'股海燈塔｜每日追蹤報告 {day}'
+    return line_cards.single_push(
+        lambda: [line_cards.text_message(title),
+                 *line_cards.flex([card(f) for f in facts(user, day, symbols, rows)],
+                                  f'{title}｜{len(symbols)} 檔')],
+        text, 'watch_digest')
 
 
 def run(now=None):
@@ -70,7 +110,7 @@ def run(now=None):
                 if remaining is None:
                     remaining = quota()
                 before = remaining
-                texts = [] if state else [report(user, day, symbols, rows)]
+                texts = [] if state else [payload(user, day, symbols, rows)]
                 remaining = deliver(user, key, texts, False, remaining)
                 sent += before - remaining
             except Exception:

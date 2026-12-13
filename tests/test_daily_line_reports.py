@@ -1,3 +1,4 @@
+from app.services.line_cards import visible_text
 from datetime import datetime
 from app.services.freshness import TAIPEI
 from jobs import recommend, watch_digest
@@ -55,7 +56,7 @@ def test_watch_digest_waits_until_evening_slot_then_sends_labeled_fallback(monke
     assert messages == []
     result = watch_digest.run(now.replace(hour=23))
     assert result['messages_sent'] == 1
-    assert '舊行情／待更新' in messages[0]
+    assert '舊行情／待更新' in visible_text(messages[0])
 
 
 def test_tpex_eps_registered_in_replenishment(monkeypatch):

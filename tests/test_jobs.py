@@ -1,6 +1,13 @@
+from app.services.line_cards import visible_text
 from datetime import datetime,timezone
 from app.db import put,get
 from app.services.watchlist import toggle
+
+
+def patch_rated(monkeypatch, fn):
+    """notify rates a block with rated_many; route each item through fn(d, user)."""
+    from jobs import notify
+    monkeypatch.setattr(notify, 'rated_many', lambda items, user, config=None: [fn(d, user) for d in items])
 
 def test_scan_continues_after_stock_failure(monkeypatch):
     import jobs.scan as scan
@@ -25,7 +32,7 @@ def setup_signals(monkeypatch):
     toggle('Ualice',True);add('Ualice','2330')
     monkeypatch.setattr(notify,'quota',lambda:100)
     monkeypatch.setattr(notify,'cached_quote',lambda symbol:dict(symbol=symbol,name='測試',price=100,currency='TWD',date=notify.local_now().date().isoformat(),cached_at=time.time()))
-    monkeypatch.setattr(notify,'rated',lambda d,u:{**d,'rating':{'grade':'買','score':90,'coverage':100,'checks':[]}})
+    patch_rated(monkeypatch, lambda d,u:{**d,'rating':{'grade':'買','score':90,'coverage':100,'checks':[]}})
     return notify
 
 def test_signal_once_and_opt_in(monkeypatch):
@@ -58,7 +65,7 @@ def test_independent_messages_daily_limit_and_no_unsubscribed(monkeypatch):
     calls=[];monkeypatch.setattr(notify,'push',lambda *a:calls.append(a))
     notify.run();notify.run()
     assert len(calls)==3 and all(x[0]=='Ualice' for x in calls)
-    assert all(sum(s in x[1] for s in ['2330','2412','2308','2317'])==1 for x in calls)
+    assert all(sum(s in visible_text(x[1]) for s in ['2330','2412','2308','2317'])==1 for x in calls)
 
 def test_downgrade_and_rule_change_baseline(monkeypatch):
     from app.services.multifactor import DEFAULT,config_hash
@@ -66,14 +73,14 @@ def test_downgrade_and_rule_change_baseline(monkeypatch):
     monkeypatch.setattr(notify,'push',lambda *a:calls.append(a))
     key='signal:state:Ualice:2330.TW'
     put(key,{'grade':'強力買','config_hash':config_hash(DEFAULT)})
-    notify.run();assert len(calls)==1 and '強力買 → 買' in calls[0][1]
+    notify.run();assert len(calls)==1 and '強力買 → 買' in visible_text(calls[0][1])
     put(key,{'grade':'觀望','config_hash':'old_rules'})
     notify.run();assert len(calls)==1
     assert get(key)['grade']=='買'
 
 def test_missing_first_observation_silent(monkeypatch):
     notify=setup_signals(monkeypatch);calls=[]
-    monkeypatch.setattr(notify,'rated',lambda d,u:{**d,'rating':{'grade':'資料不足','score':None,'coverage':0,'checks':[]}})
+    patch_rated(monkeypatch, lambda d,u:{**d,'rating':{'grade':'資料不足','score':None,'coverage':0,'checks':[]}})
     monkeypatch.setattr(notify,'push',lambda *a:calls.append(a))
     notify.run();notify.run();assert not calls
 
@@ -108,4 +115,4 @@ def test_digest_summary_reports_where_the_time_went(monkeypatch, capsys):
     import ast
     result=ast.literal_eval(summary)
     assert result['status']=='finished' and result['sent']==1 and result['checked']==1
-    assert set(result['seconds'])=={'quote','rating','push','nudge'} and result['skipped']=={'no_fresh_quote':0,'pending_wait':0}
+    assert set(result['seconds'])=={'state','quote','rating','push','nudge'} and result['batches']==[1] and result['skipped']=={'no_fresh_quote':0,'pending_wait':0}

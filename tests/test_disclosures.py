@@ -1,3 +1,4 @@
+from app.services.line_cards import visible_text
 """Material news and insider transfer filings: parsing, dedupe, baseline and LINE delivery."""
 import pytest
 
@@ -67,7 +68,7 @@ def test_ingest_dedupes_tracks_revisions_and_supersedes_unsent():
     assert d.recent("material", "3443.TW")[0]["revised"] is True
     pages = []
     d.send_pending(lambda u, t, k: pages.append(t), 100)
-    assert len(pages) == 1 and pages[0].count("海外第一次") == 1 and "（更正）" in pages[0]
+    assert len(pages) == 1 and visible_text(pages[0]).count("海外第一次") == 1 and "（更正）" in visible_text(pages[0])
 
 
 def test_event_and_delivery_are_one_transaction(monkeypatch):
@@ -97,7 +98,7 @@ def test_job_baselines_then_pushes_only_new_watchlist_matches(monkeypatch):
     third = job.run(loader=loader_for(feeds), push=lambda u, t, k: sent.append((u, t, k)), quota=lambda: 200)
     assert third["new_or_revised"] == 1 and len(sent) == 2
     user, text, key = sent[1]
-    assert user == "Ualice" and "澄清媒體報導" in text and "14:30" in text and key != sent[0][2]
+    assert user == "Ualice" and "澄清媒體報導" in visible_text(text) and "14:30" in visible_text(text) and key != sent[0][2]
     fourth = job.run(loader=loader_for(feeds), push=lambda u, t, k: sent.append((u, t, k)), quota=lambda: 200)
     assert fourth["new_or_revised"] == 0 and len(sent) == 2
 
@@ -198,4 +199,4 @@ def test_correction_after_a_quota_stop_replaces_the_unsent_original():
     d.ingest([d.parse_material({**MATERIAL_TW, "說明": "更正"}, "TW")], who)
     pages = []
     r = d.send_pending(lambda u, t, k: pages.append(t), 100)
-    assert r["sent"] == 1 and len(pages) == 1 and "（更正）" in pages[0]
+    assert r["sent"] == 1 and len(pages) == 1 and "（更正）" in visible_text(pages[0])

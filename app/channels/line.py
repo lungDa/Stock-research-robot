@@ -22,12 +22,32 @@ def send(endpoint,payload,retry_key=None):
 def reply(token,text):
     message={'type':'text','text':text[:4900]} if isinstance(text,str) else text
     send('reply',{'replyToken':token,'messages':[message]})
-def push(user,text,key): return send('push',{'to':user,'messages':[{'type':'text','text':text[:4900]}]},key)
+def _clip(text,limit=4900):
+    # LINE counts UTF-16 units; a plain [:n] can exceed the limit with emoji.
+    out,used=[],0
+    for ch in text:
+        used+=2 if ord(ch)>0xFFFF else 1
+        if used>limit:break
+        out.append(ch)
+    return ''.join(out)
+def push(user,text,key): return send('push',{'to':user,'messages':[{'type':'text','text':_clip(text)}]},key)
 def push_message(user,message,key):
     """Push one immutable LINE message object using the existing retry-key path."""
     if not isinstance(message,dict) or message.get('type') not in ('text','flex'):
         raise ValueError('不支援的 LINE 訊息格式')
     return send('push',{'to':user,'messages':[message]},key)
+def push_messages(user,messages,key):
+    """Push 1-5 message objects in ONE request: one retry key, billed once per recipient."""
+    if (not isinstance(messages,list) or not 1<=len(messages)<=5 or
+            any(not isinstance(m,dict) or m.get('type') not in ('text','flex') for m in messages)):
+        raise ValueError('不支援的 LINE 訊息格式')
+    return send('push',{'to':user,'messages':messages},key)
+def push_payload(user,payload,key):
+    """Send a stored outbox payload exactly as it was stored: text, one object or a list."""
+    if isinstance(payload,str):return push(user,payload,key)
+    if isinstance(payload,dict):return push_message(user,payload,key)
+    if isinstance(payload,list):return push_messages(user,payload,key)
+    raise ValueError('不支援的 LINE 訊息格式')
 
 class LineQuotaError(RuntimeError):
     """A quota decision could not be made safely from the LINE response."""

@@ -1,8 +1,15 @@
+from app.services.line_cards import visible_text
 """LINE wording for 資料不足, data-gap notifications, and shared event catalogs. Synthetic data only."""
 from unittest.mock import Mock
 import pytest
 from app.db import get, put
 from app.services.grade_text import gap_note, grade_text
+
+
+def patch_rated(monkeypatch, fn):
+    """notify rates a block with rated_many; route each item through fn(d, user)."""
+    from jobs import notify
+    monkeypatch.setattr(notify, 'rated_many', lambda items, user, config=None: [fn(d, user) for d in items])
 
 
 def row(grade, checks, states=None, market_usable=True):
@@ -44,11 +51,11 @@ def test_data_gap_is_not_pushed_and_keeps_last_real_grade(monkeypatch):
     monkeypatch.setattr(notify, 'push', lambda *a: calls.append(a))
     key = 'signal:state:Ualice:2330.TW'
     put(key, {'grade': '觀望', 'config_hash': config_hash(DEFAULT)})
-    monkeypatch.setattr(notify, 'rated', lambda d, u: {**d, 'rating': {'grade': '資料不足', 'score': None, 'coverage': 50, 'checks': []}})
+    patch_rated(monkeypatch, lambda d, u: {**d, 'rating': {'grade': '資料不足', 'score': None, 'coverage': 50, 'checks': []}})
     notify.run()
     assert not calls and get(key)['grade'] == '觀望'
     # When data returns with the same grade, nothing is pushed either.
-    monkeypatch.setattr(notify, 'rated', lambda d, u: {**d, 'rating': {'grade': '觀望', 'score': 50, 'coverage': 100, 'checks': []}})
+    patch_rated(monkeypatch, lambda d, u: {**d, 'rating': {'grade': '觀望', 'score': 50, 'coverage': 100, 'checks': []}})
     notify.run()
     assert not calls
 
@@ -60,13 +67,13 @@ def test_legacy_gap_baseline_is_replaced_without_push(monkeypatch):
     monkeypatch.setattr(notify, 'push', lambda *a: calls.append(a))
     key = 'signal:state:Ualice:2330.TW'
     put(key, {'grade': '資料不足', 'config_hash': config_hash(DEFAULT)})
-    monkeypatch.setattr(notify, 'rated', lambda d, u: {**d, 'rating': {'grade': '觀望', 'score': 50, 'coverage': 100, 'checks': []}})
+    patch_rated(monkeypatch, lambda d, u: {**d, 'rating': {'grade': '觀望', 'score': 50, 'coverage': 100, 'checks': []}})
     notify.run()
     assert not calls and get(key)['grade'] == '觀望'
     # A later upgrade is reported against the real baseline.
-    monkeypatch.setattr(notify, 'rated', lambda d, u: {**d, 'rating': {'grade': '買', 'score': 70, 'coverage': 100, 'checks': []}})
+    patch_rated(monkeypatch, lambda d, u: {**d, 'rating': {'grade': '買', 'score': 70, 'coverage': 100, 'checks': []}})
     notify.run()
-    assert len(calls) == 1 and '觀望 → 買' in calls[0][1]
+    assert len(calls) == 1 and '觀望 → 買' in visible_text(calls[0][1])
 
 
 def test_catalog_compaction_isolates_bad_company_rows():
@@ -181,7 +188,7 @@ def test_legacy_gap_recovery_is_silent_for_every_grade(monkeypatch, grade):
     monkeypatch.setattr(notify, 'push', lambda *a: calls.append(a))
     key = 'signal:state:Ualice:2330.TW'
     put(key, {'grade': '資料不足', 'config_hash': config_hash(DEFAULT)})
-    monkeypatch.setattr(notify, 'rated', lambda d, u: {**d, 'rating': {'grade': grade, 'score': 90, 'coverage': 100, 'checks': []}})
+    patch_rated(monkeypatch, lambda d, u: {**d, 'rating': {'grade': grade, 'score': 90, 'coverage': 100, 'checks': []}})
     notify.run()
     assert not calls and get(key)['grade'] == grade
 
@@ -194,9 +201,9 @@ def test_gap_between_real_grades_sends_once(monkeypatch):
     key = 'signal:state:Ualice:2330.TW'
     put(key, {'grade': '觀望', 'config_hash': config_hash(DEFAULT)})
     for grade in ('資料不足', '買', '買'):
-        monkeypatch.setattr(notify, 'rated', lambda d, u, g=grade: {**d, 'rating': {'grade': g, 'score': 70, 'coverage': 100, 'checks': []}})
+        patch_rated(monkeypatch, lambda d, u, g=grade: {**d, 'rating': {'grade': g, 'score': 70, 'coverage': 100, 'checks': []}})
         notify.run()
-    assert len(calls) == 1 and '觀望 → 買' in calls[0][1]
+    assert len(calls) == 1 and '觀望 → 買' in visible_text(calls[0][1])
 
 
 def test_queued_gap_message_is_retired(monkeypatch):
@@ -210,7 +217,7 @@ def test_queued_gap_message_is_retired(monkeypatch):
     put(key, {'grade': '觀望', 'config_hash': config_hash(DEFAULT),
               'pending': {'day': day, 'created_at': time.time(), 'retry_key': 'k', 'grade': '資料不足',
                           'config_hash': config_hash(DEFAULT), 'text': 'x', 'last_attempt': 0}})
-    monkeypatch.setattr(notify, 'rated', lambda d, u: {**d, 'rating': {'grade': '觀望', 'score': 50, 'coverage': 100, 'checks': []}})
+    patch_rated(monkeypatch, lambda d, u: {**d, 'rating': {'grade': '觀望', 'score': 50, 'coverage': 100, 'checks': []}})
     notify.run()
     assert not calls and 'pending' not in get(key) and get(key)['grade'] == '觀望'
 

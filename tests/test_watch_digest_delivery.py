@@ -1,3 +1,4 @@
+from app.services.line_cards import visible_text
 from datetime import datetime
 from contextlib import nullcontext
 from unittest.mock import Mock
@@ -21,7 +22,7 @@ def test_evening_watch_report_sends_stale_data_with_label_and_deduplicates(monke
     monkeypatch.setattr(watch_digest,'deliver',sent)
     assert watch_digest.run(day.replace(minute=16))['status']=='outside_send_window'
     assert watch_digest.run(day)['messages_sent']==1
-    assert '舊行情／待更新' in sent.call_args.args[2][0]
+    assert '舊行情／待更新' in visible_text(sent.call_args.args[2][0])
     state[sent.call_args.args[1]]={'messages':[{'sent':True}]}
     assert watch_digest.run(day)['already_sent']==1
     assert sent.call_count==1
@@ -45,7 +46,7 @@ def test_api_watch_and_line_cancellation_reach_scheduled_digest(monkeypatch, tai
         assert client.post('/notifications', headers=A, json={'enabled': True}).status_code == 200
         now = local_now().replace(hour=18, minute=17)
         assert watch_digest.run(now)['messages_sent'] == 1
-        assert '6488.TWO｜行情不足' in delivery.call_args.args[2][0]
+        assert {'6488.TWO', '行情不足'} <= set(visible_text(delivery.call_args.args[2][0]).split('\n'))
         assert commands.handle('Ualice', '取消追蹤6488') == '已取消追蹤 6488／上櫃'
         assert watch_digest.run(now)['empty_watchlists'] == 1
         delivery.assert_called_once()
