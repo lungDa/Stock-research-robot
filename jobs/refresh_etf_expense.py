@@ -16,7 +16,7 @@ import requests
 
 from app.db import init_db, get, put
 from app.providers.bounded_http import fetch_json
-from app.providers.sitca_expense import BASIS, URL, ContractError, fetch_year
+from app.providers.sitca_expense import BASIS, URL, ContractError, NotPublished, fetch_year
 from app.providers.taiwan_official import trading_date
 from app.services.freshness import local_now
 
@@ -42,24 +42,26 @@ def map_funds(records, sitca, year):
         tax_id = str(row.get('基金統一編號', '')).strip()
         if not re.fullmatch(r'\d{4,6}[A-Z]?', code) or not re.fullmatch(r'\d{8}', tax_id):
             continue
-        try:
-            established = trading_date(row.get('成立日期', ''))
-        except (ValueError, TypeError):
-            continue
-        funds.append((code, tax_id, established, '加掛外幣' in str(row.get('基金類型', ''))))
+        funds.append((code, tax_id, row.get('成立日期', ''), '加掛外幣' in str(row.get('基金類型', ''))))
+    # 唯一性先於日期解析：日期無效的衝突列也要讓整組不採用。
     codes = Counter(code for code, _, _, _ in funds)
     # 加掛外幣級別與原幣級別是同一檔基金（同統編、同費用）；除此之外統編須唯一。
     primaries = Counter(tax for _, tax, _, foreign in funds if not foreign)
     taxes = Counter(tax for _, tax, _, _ in funds)
     rows, excluded = {}, {}
-    for code, tax_id, established, _ in funds:
-        shared_ok = taxes[tax_id] == 1 or primaries[tax_id] == 1
-        if codes[code] != 1 or not shared_ok:
+    for code, tax_id, raw_date, _ in funds:
+        if codes[code] != 1 or not (taxes[tax_id] == 1 or primaries[tax_id] == 1):
             excluded[code] = 'ambiguous'
+            continue
+        try:
+            established = trading_date(raw_date)
+        except (ValueError, TypeError):
+            excluded[code] = 'ambiguous'
+            continue
+        if established >= start:
+            excluded[code] = 'new_fund'
         elif tax_id not in sitca:
             excluded[code] = 'not_in_sitca'
-        elif established >= start:
-            excluded[code] = 'new_fund'
         else:
             item = sitca[tax_id]
             rows[code] = {'pct': item['pct'], 'tax_id': tax_id, 'sitca_name': item['name'],
@@ -79,7 +81,7 @@ def _summary(result):
     if result.get('skipped'):
         lines.append('- 未採用：' + '、'.join(f'{k} {v}' for k, v in sorted(result['skipped'].items())))
     for error in result.get('errors', []):
-        lines.append(f'- 失敗：{error}')
+        lines.append(('- 備註：' if result.get('status') == 'ok' else '- 失敗：') + error)
     with open(path, 'a', encoding='utf-8') as f:
         f.write('\n'.join(lines) + '\n')
 
@@ -119,8 +121,12 @@ def _run(now=None):
         try:
             sitca, year = fetch_year(candidate, seconds=left), candidate
             break
-        except ContractError as exc:
+        except NotPublished as exc:
             errors.append(f'{candidate}:{exc}')
+        except ContractError as exc:
+            # 格式變更不退回前一年度，避免以舊年度成功掩蓋來源異常。
+            errors.append(f'{candidate}:{exc}')
+            break
         except requests.RequestException as exc:
             errors.append(f'{candidate}:{type(exc).__name__}')
             break
@@ -147,7 +153,8 @@ def _run(now=None):
     put(KEY, {'year': year, 'fetched_at': now, 'source_url': URL, 'basis': BASIS,
               'count': len(rows), 'skipped': skipped, 'excluded': excluded, 'rows': rows})
     put(STATE, {**get(STATE, {}), 'next_attempt': now + REFRESH_SECONDS})
-    return {'status': 'ok', 'year': year, 'count': len(rows), 'skipped': skipped}
+    return {'status': 'ok', 'year': year, 'count': len(rows), 'skipped': skipped,
+            **({'errors': errors} if errors else {})}
 
 
 def main():

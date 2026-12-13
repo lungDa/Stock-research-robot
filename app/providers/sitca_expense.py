@@ -23,6 +23,10 @@ class ContractError(ValueError):
     """回應不是預期的全年費用比率表。"""
 
 
+class NotPublished(ContractError):
+    """公會尚未提供此年度或此年度尚未完整（12月未公布）。"""
+
+
 def _read(response, started, seconds):
     import time
     response.raise_for_status()
@@ -71,7 +75,7 @@ def _require_full_year(page):
         raise ContractError('公會此年度沒有全年選項')
     # 年度進行中時「全年」只是年初至今；12月出現才代表全年資料齊全。
     if '12' not in periods:
-        raise ContractError('公會此年度尚未公布12月，全年資料未齊')
+        raise NotPublished('公會此年度尚未公布12月，全年資料未齊')
 
 
 def fetch_page(year, *, seconds=90, session=None):
@@ -91,7 +95,7 @@ def fetch_page(year, *, seconds=90, session=None):
 
     page = call('GET')
     if str(year) not in _options(page, 'ddlQ_Y'):
-        raise ContractError('公會尚未提供此年度')
+        raise NotPublished('公會尚未提供此年度')
     # 第一次送出只為讓伺服器依年份重建期間選單。
     page = call('POST', _form(page, year, '1'))
     if _selected(page, 'ddlQ_Y') != str(year):

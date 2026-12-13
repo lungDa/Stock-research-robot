@@ -183,7 +183,8 @@ def value_for(data,rows,metric,years,today,*,market_check=None):
     expected='trailing_paid_365d' if metric=='etf_yield' else 'annual_total_expense'
     if metric!='volatility' and data.get(key+'_basis')!=expected:return None
     v=data.get(key)
-    return v*100 if metric=='expense_pct' and v is not None else v
+    # 公會費用比率為兩位小數百分比；還原時去掉 /100*100 的浮點誤差，門檻相等才不會誤判。
+    return round(v*100,4) if metric=='expense_pct' and v is not None else v
 
 def _positive_prefix(values):
     for v in values:

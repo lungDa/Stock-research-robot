@@ -171,11 +171,49 @@ def test_job_falls_back_to_previous_year_before_december_is_published(monkeypatc
     def fetch(y, **k):
         calls.append(y)
         if y == this - 1:
-            raise job.ContractError('公會此年度尚未公布12月，全年資料未齊')
+            raise job.NotPublished('公會此年度尚未公布12月，全年資料未齊')
         return _sitca(60)
     monkeypatch.setattr(job, 'fetch_year', fetch)
     monkeypatch.setattr(job, 'fetch_json', lambda *a, **k: _funds(60))
-    assert job.run(now=1000)['year'] == this - 2 and calls == [this - 1, this - 2]
+    result = job.run(now=1000)
+    assert result['year'] == this - 2 and calls == [this - 1, this - 2]
+    assert result['status'] == 'ok' and '12月' in result['errors'][0]
+
+
+def test_format_change_does_not_fall_back_to_older_year(monkeypatch):
+    from jobs import refresh_etf_expense as job
+    calls = []
+
+    def fetch(y, **k):
+        calls.append(y)
+        raise job.ContractError('公會費用比率表欄位已變更')
+    monkeypatch.setattr(job, 'fetch_year', fetch)
+    result = job.run(now=1000)
+    assert result['status'] == 'failed' and len(calls) == 1
+
+
+def test_conflicting_row_with_bad_date_still_blocks_mapping():
+    from jobs.refresh_etf_expense import map_funds
+    sitca = {'11111111': {'pct': 0.2, 'name': 'A'}, '22222222': {'pct': 0.9, 'name': 'B'}}
+    rows, excluded = map_funds([fund('0050', '11111111'), fund('0050', '22222222', '')], sitca, 2025)
+    assert rows == {} and excluded == {'0050': 'ambiguous'}
+    # A fund founded after the year started is new, even when the association has no row for it yet.
+    rows, excluded = map_funds([fund('00999', '33333333', '1140301')], sitca, 2025)
+    assert excluded == {'00999': 'new_fund'}
+
+
+def test_expense_threshold_equality_is_not_passed_by_float_noise():
+    from app.services.multifactor import DEFAULT, evaluate
+    import copy
+    c = copy.deepcopy(DEFAULT)
+    for r in c['etf_rules']:
+        if r['metric'] == 'expense_pct':
+            r['threshold'] = 0.41
+    data = {'symbol': '0050.TW', 'kind': 'ETF', 'expense_ratio': 0.41 / 100,
+            'expense_ratio_basis': 'annual_total_expense', 'data_status': 'ok'}
+    rating = evaluate(data, c, {}, local_now().date(), market_check=lambda d, t: True)
+    check = next(x for x in rating['checks'] if x['metric'] == 'expense_pct')
+    assert check['value'] == 0.41 and check['passed'] is False
 
 
 def test_uncovered_etf_reasons_distinguish_new_funds():
