@@ -108,6 +108,7 @@ def put_many(documents, timeout_seconds=None):
     the caller; all documents still commit or roll back together."""
     if not documents:
         return
+    _forget(documents)
     deadline = _deadline(timeout_seconds)
     if engine.dialect.name == 'postgresql':
         from sqlalchemy.dialects.postgresql import insert
@@ -129,12 +130,72 @@ def put_many(documents, timeout_seconds=None):
         # bounded on PostgreSQL 16 (statement_timeout is off by then).
         _limit_statements(session, deadline)
 
+from contextvars import ContextVar
+from contextlib import contextmanager
+_shared_reads = ContextVar('shared_document_reads', default=None)
+
+
+@contextmanager
+def shared_reads(keys):
+    """Within one job run, read whole-market documents from the database once.
+
+    Only the exact ``keys`` given are kept, as the stored JSON
+    text: every read still decodes a fresh object, so callers that change what
+    they read cannot affect each other. A missing key is remembered as missing.
+    Any write through this module drops the written keys. Yields counters for
+    the job log."""
+    if _shared_reads.get() is not None:
+        yield _shared_reads.get()['stats']
+        return
+    state = {'keys': frozenset(keys), 'payloads': {},
+             'stats': {'hits': 0, 'fetched': 0, 'fetched_bytes': 0}}
+    token = _shared_reads.set(state)
+    try:
+        yield state['stats']
+    finally:
+        _shared_reads.reset(token)
+
+
+def market_wide_keys():
+    """Whole-market documents that per-symbol quote and rating code re-reads."""
+    from app.providers.corporate_actions import CATALOG_FEEDS, catalog_key
+    markets = ('TW', 'TWO')
+    return ([prefix + market for prefix in ('fundamentals:index:', 'official:snapshot:', 'official:catalog:')
+             for market in markets] + [catalog_key(feed) for feed in CATALOG_FEEDS])
+
+
+def _shared_state(key):
+    state = _shared_reads.get()
+    return state if state is not None and key in state['keys'] else None
+
+
+def _remember(state, key, payload):
+    state['payloads'][key] = payload
+    state['stats']['fetched'] += 1
+    state['stats']['fetched_bytes'] += len(payload or '')
+
+
+def _forget(keys):
+    state = _shared_reads.get()
+    if state is not None:
+        for key in keys:
+            state['payloads'].pop(key, None)
+
+
 def get(key,default=None):
+    state=_shared_state(key)
+    if state is not None and key in state['payloads']:
+        state['stats']['hits']+=1
+        payload=state['payloads'][key]
+        return json.loads(payload) if payload is not None else default
     with Session() as s:
         row=s.get(Document,key)
-        return json.loads(row.payload) if row else default
+        payload=row.payload if row else None
+    if state is not None:_remember(state,key,payload)
+    return json.loads(payload) if payload is not None else default
 def claim(key,value):
     from sqlalchemy.exc import IntegrityError
+    _forget([key])
     try:
         with Session.begin() as s: s.add(Document(key=key,payload=json.dumps(value)))
         return True
@@ -148,9 +209,25 @@ def get_many(keys, timeout_seconds=None):
     if not keys:
         return {}
     deadline = _deadline(timeout_seconds)
+    states = {key: _shared_state(key) for key in keys}
+    out = {}
+    for key, state in states.items():
+        if state is not None and key in state['payloads']:
+            state['stats']['hits'] += 1
+            if state['payloads'][key] is not None:
+                out[key] = json.loads(state['payloads'][key])
+    wanted = [key for key, state in states.items() if state is None or key not in state['payloads']]
+    if not wanted:
+        return out
     with Session() as s:
         _limit_statements(s, deadline)
-        return {r.key:json.loads(r.payload) for r in s.scalars(select(Document).where(Document.key.in_(keys)))}
+        payloads = {r.key: r.payload for r in s.scalars(select(Document).where(Document.key.in_(wanted)))}
+    for key in wanted:
+        if states[key] is not None:
+            _remember(states[key], key, payloads.get(key))
+        if key in payloads:
+            out[key] = json.loads(payloads[key])
+    return out
 
 
 def documents_with_prefix(prefix, limit=100):
@@ -202,6 +279,7 @@ def put_many_leased(documents, key, owner, seconds=180):
         from sqlalchemy.dialects.postgresql import insert
     else:
         from sqlalchemy.dialects.sqlite import insert
+    _forget(documents)
     with Session.begin() as session:
         if engine.dialect.name=='postgresql':
             # Take the row lock first and only then read the clock: a writer
@@ -243,7 +321,6 @@ def reserve_budget(key, cap):
                     .values(used=ProviderBudget.used+1)).rowcount)
 
 
-from contextlib import contextmanager
 @contextmanager
 def owned_lease(key,seconds=180):
     """Like leased(), but yields the owner token (or None) for renew_lease()."""

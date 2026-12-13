@@ -3,7 +3,7 @@ import argparse
 import logging
 import time
 from datetime import datetime, timezone
-from app.db import init_db, get, put, put_many
+from app.db import init_db, get, put, put_many, shared_reads, market_wide_keys
 from app.providers.universe import load
 from app.services.research import research
 from app.services.watchlist import watches
@@ -19,6 +19,13 @@ log=logging.getLogger(__name__)
 def run(limit=30, seconds=120):
     started=time.monotonic()
     init_db()
+    # research() and rated() re-read the same whole-market documents for every
+    # symbol; fetch each once per run.
+    with shared_reads(market_wide_keys()) as reads:
+        return _run(limit, seconds, started, reads)
+
+
+def _run(limit, seconds, started, reads):
     # 即使手動給巨大參數，也限制為最多30檔/120秒（另保留收尾時間）。
     limit=max(1,min(int(limit),30)); seconds=max(1,min(int(seconds),120))
     universe=[s for s in load() if s.endswith(('.TW','.TWO'))]
@@ -107,7 +114,7 @@ def run(limit=30, seconds=120):
         put('scan:last_failure',report)
         raise RuntimeError('本次沒有成功取得行情，保留舊報告並停止本次通知')
     put('scan:latest',report)
-    print({k:v for k,v in report.items() if k not in ('income','swing','candidates')})
+    print({**{k:v for k,v in report.items() if k not in ('income','swing','candidates')},'shared_reads':dict(reads)})
 
 if __name__=='__main__':
     logging.basicConfig(level=logging.INFO)

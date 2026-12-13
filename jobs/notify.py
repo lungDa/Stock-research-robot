@@ -4,7 +4,8 @@ from datetime import datetime,timezone
 import requests
 from app.config import settings
 from app.services.accounts import can_use_personal
-from app.db import init_db,get,put,claim
+from app.db import init_db,get,put,claim,shared_reads,market_wide_keys
+from app.services.trading_calendar import calendar_snapshot
 from app.channels.line import quota,push
 from app.services.watchlist import subscribed,watches
 from app.services.research import cached_quote
@@ -27,8 +28,16 @@ def message(d,previous):
         f"規則分數 {r['score'] if r['score'] is not None else '無'}｜完整度 {r['coverage']}%\n"
         +('缺資料：'+'、'.join(missing[:3]) if missing else '')).rstrip('\n')
 
+@calendar_snapshot
 def run():
-    init_db();deadline=time.monotonic()+95; now=time.time();day=local_now().date().isoformat()
+    # Each symbol's quote and rating re-read the same whole-market documents;
+    # fetch them once per run instead of once (or twice) per symbol.
+    init_db()
+    with shared_reads(market_wide_keys()) as reads:
+        _run(reads)
+
+def _run(reads):
+    deadline=time.monotonic()+95; now=time.time();day=local_now().date().isoformat()
     remaining=None
     sent=failed=unchanged=gaps=0
     # Where the time budget goes, so a run that stops early can be diagnosed
@@ -37,7 +46,7 @@ def run():
     def report(status):
         print({'status':status,'subscribers':len(users),'sent':sent,'failed':failed,'unchanged':unchanged,
                'data_gaps':gaps,'checked':checked,'skipped':dict(skipped),
-               'seconds':{k:round(v,2) for k,v in timing.items()}})
+               'seconds':{k:round(v,2) for k,v in timing.items()},'shared_reads':dict(reads)})
     users=subscribed()
     for user in users:
         if not can_use_personal(user):continue
