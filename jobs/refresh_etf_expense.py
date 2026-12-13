@@ -81,7 +81,7 @@ def _summary(result):
     if result.get('skipped'):
         lines.append('- 未採用：' + '、'.join(f'{k} {v}' for k, v in sorted(result['skipped'].items())))
     for error in result.get('errors', []):
-        lines.append(('- 備註：' if result.get('status') == 'ok' else '- 失敗：') + error)
+        lines.append(('- 失敗：' if result.get('status') == 'failed' else '- 備註：') + error)
     with open(path, 'a', encoding='utf-8') as f:
         f.write('\n'.join(lines) + '\n')
 
@@ -113,7 +113,7 @@ def _run(now=None):
         if candidate < current.get('year', 0):
             break
         if candidate == current.get('year') and now - current.get('fetched_at', 0) < REFRESH_SECONDS:
-            return {'status': 'cached', 'year': candidate}
+            return {'status': 'cached', 'year': candidate, **({'errors': errors} if errors else {})}
         left = BUDGET_SECONDS - 20 - (time.monotonic() - started)
         if left < 10:
             errors.append(f'{candidate}:時間預算不足')

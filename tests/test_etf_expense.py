@@ -290,3 +290,22 @@ def test_rating_keys_include_expense_document():
     assert EXPENSE_KEY in _rating_keys([{'symbol': '0050.TW'}], 'public')
     assert EXPENSE_KEY not in _rating_keys([{'symbol': '6488.TWO'}], 'public')
     assert EXPENSE_KEY in market_wide_keys()
+
+
+@pytest.mark.parametrize('first', ['<html>maintenance</html>',
+                                   '<input type="hidden" name="__VIEWSTATE" id="__VIEWSTATE" value="v" />'
+                                   '<select name="ctl00$ContentPlaceHolder1$ddlQ_Y" id="x"></select>'])
+def test_broken_page_is_a_format_error_not_unpublished(first):
+    s = FakeSession([first])
+    with pytest.raises(sitca_expense.ContractError) as info:
+        sitca_expense.fetch_page(2025, session=s)
+    assert not isinstance(info.value, sitca_expense.NotPublished)
+
+
+def test_fallback_to_cached_year_keeps_note(monkeypatch):
+    from jobs import refresh_etf_expense as job
+    this = local_now().date().year
+    put(EXPENSE_KEY, {'year': this - 2, 'fetched_at': 1000, 'rows': {}})
+    monkeypatch.setattr(job, 'fetch_year', lambda y, **k: (_ for _ in ()).throw(job.NotPublished('公會此年度尚未公布12月，全年資料未齊')))
+    result = job.run(now=2000)
+    assert result['status'] == 'cached' and result['year'] == this - 2 and '12月' in result['errors'][0]
