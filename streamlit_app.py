@@ -639,7 +639,7 @@ if personal and st.session_state.get('is_admin'):
 # 模擬交易中心：獨立於研究評級，不執行真實券商委託。
 if personal:
     with st.expander('🧪 模擬交易中心（僅供測試）', expanded=False):
-        st.warning('自填價格立即模擬成交；已估算一般股票／ETF手續費與賣出交易稅，但尚未支援滑價、當沖優惠稅率、交易時段及特殊商品規則。')
+        st.warning('自填價格立即模擬成交；已估算手續費、賣出交易稅與同日配對的當沖減半稅，尚未支援滑價、自動停損出場及特殊商品規則。')
         if st.button('讀取模擬帳戶', key='paper_refresh'):
             st.session_state.paper_account=api('GET','/paper/account')
         paper=st.session_state.get('paper_account')
@@ -672,6 +672,72 @@ if personal:
             if paper.get('recent_orders'):
                 st.caption('最近30筆模擬成交；舊版委託未保存的費用不補算。')
                 st.dataframe(paper['recent_orders'],hide_index=True)
+            rules=api('GET','/paper/risk-rules') or {}
+            with st.form('paper_risk_rules'):
+                st.markdown('**當沖風控規則**（依 day-trader-skill 改寫）')
+                c1,c2,c3=st.columns(3)
+                r_loss=c1.number_input('每筆最大虧損（元）',min_value=1.0,value=float(rules.get('max_loss_per_trade','10000')),step=500.0)
+                r_daily=c2.number_input('當日虧損上限（元）',min_value=1.0,value=float(rules.get('max_daily_loss','30000')),step=500.0)
+                r_trades=c3.number_input('每日最多進場筆數',min_value=1,max_value=50,value=int(rules.get('max_trades_per_day',3)))
+                c4,c5=st.columns(2)
+                r_rr=c4.number_input('最低報酬風險比（扣費稅）',min_value=0.0,max_value=100.0,value=float(rules.get('min_reward_risk','1.2')),step=0.1)
+                r_buffer=c5.number_input('現金保留比例（%）',min_value=0.0,max_value=99.99,value=float(rules.get('cash_buffer_pct','10')),step=1.0)
+                c6,c7=st.columns(2)
+                r_before=c6.text_input('最早進場時間',rules.get('no_entries_before','09:05'))
+                r_after=c7.text_input('最晚進場時間（不含）',rules.get('no_entries_after','13:00'))
+                r_require=st.checkbox('買進一定要先試算並通過風控',value=rules.get('require_plan_for_buy',True))
+                save_rules=st.form_submit_button('儲存風控規則')
+            if save_rules:
+                if api('PUT','/paper/risk-rules',json={'max_loss_per_trade':f'{r_loss:.2f}','max_daily_loss':f'{r_daily:.2f}',
+                        'max_trades_per_day':int(r_trades),'min_reward_risk':f'{r_rr:.2f}','cash_buffer_pct':f'{r_buffer:.2f}',
+                        'no_entries_before':r_before.strip(),'no_entries_after':r_after.strip(),'require_plan_for_buy':r_require}):
+                    st.success('風控規則已儲存')
+            if not paper.get('halted'):
+                # Sizing and execution share one form, so the plan executed is always the one
+                # computed from the values on screen at that moment.
+                with st.form('paper_plan'):
+                    st.markdown('**依停損試算張數**（停損決定張數，先過風控才能買；停損只用於試算，不會自動出場）')
+                    p1,p2,p3=st.columns(3)
+                    plan_symbol=p1.text_input('台股代號','2330.TW',key='plan_symbol')
+                    plan_asset=p2.selectbox('商品類別',['STOCK','ETF'],key='plan_asset',format_func=lambda x:'普通股票' if x=='STOCK' else 'ETF')
+                    plan_mode=p3.selectbox('交易方式',['REGULAR','ODD_LOT','DAY_TRADE'],key='plan_mode',format_func=lambda x:{'REGULAR':'一般整股','ODD_LOT':'盤中零股','DAY_TRADE':'當沖（當日平倉）'}[x])
+                    q1,q2,q3=st.columns(3)
+                    plan_entry=q1.number_input('進場價',min_value=0.01,value=100.0,step=0.5,format='%.2f')
+                    plan_stop=q2.number_input('停損價',min_value=0.01,value=98.0,step=0.5,format='%.2f')
+                    plan_target=q3.number_input('停利價',min_value=0.01,value=104.0,step=0.5,format='%.2f')
+                    b1,b2=st.columns(2)
+                    run_plan=b1.form_submit_button('試算並檢查風控')
+                    run_execute=b2.form_submit_button('依目前試算結果模擬買進')
+                plan_inputs=(plan_symbol.strip(),plan_asset,plan_mode,f'{plan_entry:.2f}',f'{plan_stop:.2f}',f'{plan_target:.2f}')
+                if run_plan:
+                    st.session_state.paper_plan=api('POST','/paper/plans',json={'symbol':plan_inputs[0],'asset_type':plan_asset,
+                        'order_mode':plan_mode,'entry':plan_inputs[3],'stop':plan_inputs[4],'target':plan_inputs[5]})
+                    st.session_state.paper_plan_inputs=plan_inputs
+                plan_result=st.session_state.get('paper_plan')
+                same_inputs=st.session_state.get('paper_plan_inputs')==plan_inputs
+                if run_execute:
+                    if not plan_result or not plan_result.get('plan_id'):
+                        st.error('請先試算並取得 PASS。')
+                    elif not same_inputs:
+                        st.error('畫面上的數值和上次試算不同，請重新試算後再買進。')
+                    else:
+                        done=api('POST',f"/paper/plans/{plan_result['plan_id']}/execute")
+                        if done:
+                            st.success('模擬買進完成：'+done['status']+('（已執行過）' if done.get('duplicate') else ''))
+                            st.session_state.paper_plan=None
+                            st.session_state.paper_account=api('GET','/paper/account')
+                            plan_result=None
+                if plan_result and not same_inputs:
+                    st.info('輸入已變更，請重新試算。')
+                    plan_result=None
+                if plan_result:
+                    sized=plan_result.get('plan') or {}
+                    if plan_result.get('verdict')=='PASS':
+                        st.success(f"PASS｜{sized.get('symbol')}｜進場 {sized.get('entry')}／停損 {sized.get('stop')}／停利 {sized.get('target')}｜{sized.get('shares')} 股｜停損虧損約 {sized.get('estimated_stop_loss_twd')} 元｜停利淨賺約 {sized.get('net_profit_at_target_twd')} 元｜報酬風險比（扣費稅）{sized.get('net_reward_risk_display')}｜限制來源：{sized.get('binding_limit')}")
+                    else:
+                        st.error('BLOCK｜'+'；'.join(plan_result.get('reasons',[])))
+                    if plan_result.get('checks'):
+                        st.dataframe([{'檢查':c['check'],'結果':'通過' if c['ok'] else '阻擋','說明':c['detail']} for c in plan_result['checks']],hide_index=True)
             if paper.get('halted'):
                 st.error('此模擬帳戶已停止新增委託。')
             else:

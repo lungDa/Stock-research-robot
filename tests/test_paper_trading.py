@@ -1,6 +1,13 @@
 """Isolated simulation tests: never sends orders to a real broker."""
 import pytest
-from app.trading.paper import create_account, execute, snapshot, halt, PaperTradeRejected
+from app.trading.paper import create_account as _create_account, execute, snapshot, halt, PaperTradeRejected, update_risk_rules
+
+
+def create_account(user, *args):
+    """These tests cover the direct ledger; plan-gated buys are tested in test_paper_risk_plans."""
+    account = _create_account(user, *args)
+    update_risk_rules(user, require_plan_for_buy=False)
+    return account
 from app.db import Session
 from app.trading.models import PaperOrder, PaperExecution, PaperAllocation
 from sqlalchemy import select
@@ -23,11 +30,11 @@ def test_buy_sell_and_duplicate_idempotency():
 
 def test_tenant_isolation_and_limits():
     create_account("alice"); create_account("bob")
-    execute("alice", "buy1", "0050.TW", "BUY", 100, "100", order_mode="ODD_LOT")
+    execute("alice", "buy1", "0050.TW", "BUY", 100, "100", "ETF", order_mode="ODD_LOT")
     assert snapshot("bob")["positions"] == []
     for args in [("big", "0050.TW", "BUY", 2000, "100"),
                  ("short", "0050.TW", "SELL", 200, "100")]:
-        with pytest.raises(PaperTradeRejected): execute("alice", *args, order_mode="ODD_LOT")
+        with pytest.raises(PaperTradeRejected): execute("alice", *args, "ETF", order_mode="ODD_LOT")
     assert snapshot("alice")["cash"] == "989980.0000"
 
 def test_halt_and_validation():

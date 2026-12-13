@@ -26,7 +26,10 @@ def parse(text):
     if short in synonyms:return synonyms[short],''
     known={'排名通知開啟','排名通知關閉','排名通知狀態','功能選單','我的清單','我的分級','今日重點','綁定','個人設定','修改密碼','歷史資料','使用說明','通知設定','通知開啟','通知關閉','盤後摘要開啟','盤後摘要關閉','只看重要訊號','資料狀態','存股選股','波段選股','查詢','追蹤','取消追蹤'}
     if short in known:return short,''
-    patterns=[('取消追蹤',r'^(?:請|幫我|我想)?(?:取消追蹤|移除追蹤|移除)\s*(.+?)[。!！]?$'),
+    patterns=[('重大訊息',r'^(?:查)?重大訊息\s*(.+?)[。!！]?$'),
+              ('內部人',r'^(?:查)?內部人(?:轉讓|申報|持股)?\s*(.+?)[。!！]?$'),
+              ('財報',r'^(?:查)?財報(?:變化|摘要)?\s*(.+?)[。!！]?$'),
+              ('取消追蹤',r'^(?:請|幫我|我想)?(?:取消追蹤|移除追蹤|移除)\s*(.+?)[。!！]?$'),
               ('追蹤',r'^(?:請|幫我|我想)?(?:新增追蹤|加入追蹤|追蹤)\s*(.+?)[。!！]?$'),
               ('查詢',r'^(?:請|幫我|我想)?(?:查詢|分析|查一下|看看|查)\s*(.+?)[。!！]?$')]
     for command,pattern in patterns:
@@ -143,6 +146,15 @@ def handle(user,text):
         data=cached_quote(resolve(arg))
         if data:return format_quote(rated(data,user if personal else 'public'))
         return _web('暫無行情快取，可到網站查詢。' if app_url() else '暫無行情快取。')
+    if command in ('重大訊息','內部人'):
+        from app.services import disclosures
+        kind='material' if command=='重大訊息' else 'insider'
+        rows=disclosures.recent(kind,resolve(arg))
+        if not rows:return f'{assistant.display_symbol(resolve(arg))} 近期沒有{command}資料。'
+        return '\n\n'.join(disclosures.format_event(r) for r in rows)
+    if command=='財報':
+        from app.services import earnings_change
+        return earnings_change.line_text(resolve(arg))
     if command=='資料狀態':
         r=get('scan:latest',{})
         dates='、'.join(r.get('data_dates', [])) or '未記錄'

@@ -47,12 +47,14 @@ def roc_year(year):
     return str(year - 1911)
 
 
-def form_for(report, market, year):
-    """Return the exact POST form for one market-year of a report."""
+def form_for(report, market, year, season='04'):
+    """Return the exact POST form for one market-year (and, for t163sb04, season) of a report."""
     if market not in MARKET_LABEL:
         raise ValueError('Invalid market')
     if report == 't163sb04':
-        return {**FORM, 'TYPEK': market, 'year': roc_year(year), 'season': '04'}
+        if season not in ('01', '02', '03', '04'):
+            raise ValueError('Invalid season')
+        return {**FORM, 'TYPEK': market, 'year': roc_year(year), 'season': season}
     if report == 't51sb02':
         return {**FORM, 'TYPEK': market, 'year': roc_year(year)}
     if report == 't05st09sub':
@@ -76,11 +78,11 @@ def check_blocked(text):
         raise SourceBlocked('MOPS throttling notice')
 
 
-def download(report, market, year, *, session=None):
+def download(report, market, year, *, session=None, season='04'):
     """One bounded POST. Returns decoded text."""
     if report not in PATHS:
         raise ValueError('Unknown report')
-    form = form_for(report, market, year)
+    form = form_for(report, market, year, season) if report == 't163sb04' else form_for(report, market, year)
     http = session or requests
     started = time.monotonic()
     chunks = []
