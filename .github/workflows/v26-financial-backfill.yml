@@ -14,7 +14,7 @@ concurrency:
 jobs:
   backfill:
     runs-on: ubuntu-latest
-    timeout-minutes: 22
+    timeout-minutes: 25
     env:
       DATABASE_URL: ${{ secrets.DATABASE_URL }}
       USER_TOKENS_JSON: ${{ secrets.USER_TOKENS_JSON }}
@@ -47,7 +47,9 @@ jobs:
           exit "$status"
       - name: Refresh official TWSE and TPEx company registries
         if: steps.window.outputs.run != 'false'
-        timeout-minutes: 2
+        # Up to 3 attempts per market with backoff; a market that still fails
+        # keeps its last registry (<= 8 days) and only fails with no usable cache.
+        timeout-minutes: 4
         run: python -m jobs.v26_official_catalog
       - name: Audit listed and OTC ordinary-stock universe
         if: steps.window.outputs.run != 'false'
