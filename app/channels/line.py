@@ -22,7 +22,15 @@ def send(endpoint,payload,retry_key=None):
 def reply(token,text):
     message={'type':'text','text':text[:4900]} if isinstance(text,str) else text
     send('reply',{'replyToken':token,'messages':[message]})
-def push(user,text,key): return send('push',{'to':user,'messages':[{'type':'text','text':text[:4900]}]},key)
+def _clip(text,limit=4900):
+    # LINE counts UTF-16 units; a plain [:n] can exceed the limit with emoji.
+    out,used=[],0
+    for ch in text:
+        used+=2 if ord(ch)>0xFFFF else 1
+        if used>limit:break
+        out.append(ch)
+    return ''.join(out)
+def push(user,text,key): return send('push',{'to':user,'messages':[{'type':'text','text':_clip(text)}]},key)
 def push_message(user,message,key):
     """Push one immutable LINE message object using the existing retry-key path."""
     if not isinstance(message,dict) or message.get('type') not in ('text','flex'):

@@ -277,3 +277,91 @@ def test_card_failure_falls_back_to_complete_text_pages(notices, monkeypatch):
     sent = []
     assert d.send_pending(lambda u, p, k: sent.append(p), 100)['sent'] == 1
     assert isinstance(sent[0], str) and all(f'公告{i}' in sent[0] for i in range(3))
+
+
+# --- review round 1 regressions --------------------------------------------
+
+def test_unsubscribing_one_symbol_stops_the_whole_attempted_batch(notices):
+    from tests.test_disclosures import MATERIAL_TWO
+    d, make = notices
+    make(1)
+    d.ingest([d.parse_material(MATERIAL_TWO, 'TWO')], {'Ualice': {'3443.TW', '6488.TWO'}})
+    first = []
+
+    def fail(user, payload, key):
+        first.append(payload)
+        raise RuntimeError('lost')
+    d.send_pending(fail, 100)
+    assert len(bubbles(first[0])) == 2
+    again = []
+    r = d.send_pending(lambda *a: again.append(a), 100, allowed=lambda u, sym: sym == '3443.TW')
+    assert again == [] and r['dropped'] == 2
+
+
+def test_text_fallback_respects_utf16_limit(monkeypatch):
+    text = '😀' * 3000
+    out = lc.single_push(lambda: [], text, 'unit')
+    assert lc.text_units(out) <= lc.MAX_TEXT
+    sent = []
+    monkeypatch.setattr(line, 'send', lambda e, payload, k: sent.append(payload))
+    line.push('U', text, 'k')
+    assert lc.text_units(sent[0]['messages'][0]['text']) <= 4900
+    assert lc.clip_text('a\nb', 10) == 'a\nb'
+
+
+def test_malformed_https_url_gets_no_button():
+    for bad in ('https://bad host/app', 'https://exa mple.com', 'https://example.com/\x07', 'https://-x.com',
+                'https://example.com/<a>'):
+        assert lc.symbol_url(bad, '2330.TW') is None, bad
+        assert 'footer' not in lc.bubble('t', url=bad)
+    assert lc.symbol_url('https://stock-research-robot.onrender.com', '2330.TW').endswith('?symbol=2330.TW')
+
+
+def test_legacy_batch_text_is_byte_identical(notices):
+    from sqlalchemy import select
+    from app.db import Session
+    d, make = notices
+    make(2)
+    with Session.begin() as s:
+        rows = s.scalars(select(d.DisclosureDelivery).where(d.DisclosureDelivery.status == 'pending')
+                         .order_by(d.DisclosureDelivery.id)).all()
+        for row in rows:
+            row.batch = 'legacy-exact'
+        expected = '\n\n'.join(r.text for r in rows)
+    sent = []
+    d.send_pending(lambda u, p, k: sent.append(p), 100)
+    assert sent == [expected]
+
+
+def test_text_fallback_pages_split_without_losing_notices(notices, monkeypatch):
+    d, make = notices
+    events = make(12)
+    monkeypatch.setattr(d, '_cards_payload', lambda items: (_ for _ in ()).throw(lc.CardError('x')))
+    from sqlalchemy import select
+    from app.db import Session
+    with Session.begin() as s:
+        for row in s.scalars(select(d.DisclosureDelivery)).all():
+            row.text = row.text + '\n' + '長' * 900
+    sent = []
+    r = d.send_pending(lambda u, p, k: sent.append(p), 100)
+    assert r['sent'] == len(sent) > 1
+    joined = '\n'.join(sent)
+    assert all(f'公告{i}' in joined for i in range(12))
+    assert all(lc.text_units(p) <= 4900 for p in sent)
+
+
+def test_mixed_legacy_outbox_resends_only_the_unsent_entry(monkeypatch):
+    from uuid import uuid4
+    from app.db import put
+    from jobs import recommend
+    key = 'mixed:' + str(uuid4())
+    flex = {'type': 'flex', 'altText': 'a', 'contents': {}}
+    put(key, {'created_at': __import__('time').time(), 'messages': [
+        {'text': 'summary', 'retry_key': 'k1', 'sent': True},
+        {'text': flex, 'retry_key': 'k2', 'sent': False}]})
+    calls = []
+    monkeypatch.setattr(recommend, 'push', lambda *a: calls.append(('text',) + a))
+    monkeypatch.setattr(recommend, 'push_message', lambda *a: calls.append(('one',) + a))
+    monkeypatch.setattr(recommend, 'push_messages', lambda *a: calls.append(('multi',) + a))
+    recommend.deliver('U', key, [['new payload']], False, 100)
+    assert calls == [('one', 'U', flex, 'k2')]

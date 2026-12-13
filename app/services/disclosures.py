@@ -336,13 +336,14 @@ def _plan_pages(fresh):
             print({"event": "line_card_fallback", "source": "disclosures", "reason": type(exc).__name__}, flush=True)
         page, size = [], 0
         for item in group:
-            if page and size + len(item[1]) + 2 > 4800:
-                pages.append((page, "\n\n".join(r[1] for r in page)[:4900]))
+            length = line_cards.text_units(item[1])
+            if page and size + length + 2 > 4800:
+                pages.append((page, line_cards.clip_text("\n\n".join(r[1] for r in page))))
                 page, size = [], 0
             page.append(item)
-            size += len(item[1]) + 2
+            size += length + 2
         if page:
-            pages.append((page, "\n\n".join(r[1] for r in page)[:4900]))
+            pages.append((page, line_cards.clip_text("\n\n".join(r[1] for r in page))))
     return pages
 
 
@@ -392,12 +393,25 @@ def send_pending(push, remaining, *, allowed=None, max_attempts=5, max_age_hours
         pending = s.scalars(select(DisclosureDelivery).where(DisclosureDelivery.status == "pending")).all()
         symbols = dict(s.execute(select(DisclosureEvent.id, DisclosureEvent.symbol).where(
             DisclosureEvent.id.in_([r.event_id for r in pending]))).all()) if pending else {}
+        batches = {}
         for r in pending:
+            if r.batch:
+                # An attempted batch is retried whole or not at all: its retry key
+                # is bound to the exact content and recipient (23-hour window below).
+                batches.setdefault(r.batch, []).append(r)
+                continue
             created = r.created_at if r.created_at.tzinfo else r.created_at.replace(tzinfo=timezone.utc)
             if created < cutoff:
                 r.status, expired = "expired", expired + 1
             elif allowed is not None and not allowed(r.user, symbols.get(r.event_id)):
                 r.status, dropped = "dropped", dropped + 1
+        for members in batches.values():
+            if allowed is not None and not all(allowed(r.user, symbols.get(r.event_id)) for r in members):
+                # Sending the stored batch would include a notice the user no longer
+                # follows; sending less under the same key is not allowed. Stop it.
+                for r in members:
+                    r.status = "dropped"
+                dropped += len(members)
         users = sorted({r.user for r in pending if r.status == "pending"})
 
     def result(**extra):

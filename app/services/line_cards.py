@@ -6,6 +6,7 @@ to their plain text, inside the same single push, when a builder returns None.
 """
 import json
 import math
+import re
 from urllib.parse import urlencode, urlsplit
 
 # Conservative limits. LINE's current reference allows 12 bubbles per
@@ -28,9 +29,18 @@ class CardError(ValueError):
     """A card could not be built inside the limits; use the text fallback."""
 
 
+_HOST = re.compile(r'^(?=.{1,253}$)([A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$')
+_URI_SAFE = re.compile(r"^[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+$")
+
+
 def https_origin(url):
+    """Scheme, host and path of a plain https URL, or None if anything looks off."""
     try:
-        parsed = urlsplit(url or '')
+        if not isinstance(url, str) or not _URI_SAFE.match(url):
+            return None
+        parsed = urlsplit(url)
+        if not _HOST.match(parsed.hostname or ''):
+            return None
         if parsed.scheme != 'https' or not parsed.hostname or parsed.username or parsed.password:
             return None
         if parsed.port not in (None, 443):
@@ -50,6 +60,24 @@ def symbol_url(app_url, symbol):
 
 def _utf16_len(text):
     return len(text.encode('utf-16-le')) // 2
+
+
+text_units = _utf16_len
+
+
+def clip_text(text, limit=MAX_TEXT):
+    """Multi-line text cut to `limit` UTF-16 units, keeping line breaks."""
+    text = str(text or '')
+    if _utf16_len(text) <= limit:
+        return text
+    out, used = [], 0
+    for ch in text:
+        size = _utf16_len(ch)
+        if used + size > limit:
+            break
+        out.append(ch)
+        used += size
+    return ''.join(out)
 
 
 def clip(value, limit=60):
@@ -152,7 +180,7 @@ def text_message(text):
     text = str(text or '').strip()
     if not text:
         raise CardError('empty text')
-    return {'type': 'text', 'text': text[:MAX_TEXT]}
+    return {'type': 'text', 'text': clip_text(text)}
 
 
 def check(message):
@@ -208,7 +236,7 @@ def single_push(build, fallback_text, source):
         text = str(fallback_text or '').strip()
         if not text:
             raise CardError('empty fallback') from exc
-        return text[:MAX_TEXT]
+        return clip_text(text)
 
 
 # --- data → cards -------------------------------------------------------
