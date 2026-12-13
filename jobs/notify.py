@@ -110,10 +110,17 @@ def _run(reads):
                 quote=None
                 if not pending or pending.get('grade')=='資料不足':
                     if prepared and time.monotonic()>deadline-20:break
-                    started=time.monotonic();quote=cached_quote(symbol);timing['quote']+=time.monotonic()-started
-                    if not fresh(quote,now):quote=None
+                    started=time.monotonic()
+                    try:
+                        quote=cached_quote(symbol)
+                        if not fresh(quote,now):quote=None
+                    except Exception as exc:
+                        # Act on the symbols before it first, then fail here as
+                        # the one-by-one loop did.
+                        prepared.append((symbol,state,exc));break
+                    finally:timing['quote']+=time.monotonic()-started
                 prepared.append((symbol,state,quote))
-            ratings=rate([q for _,_,q in prepared if q],user,c,timing)
+            ratings=rate([q for _,_,q in prepared if isinstance(q,dict)],user,c,timing)
             batches.append(len(prepared))
             # Act phase: the same per-symbol steps and writes as before, in order.
             for symbol,state,d in prepared:
@@ -132,6 +139,7 @@ def _run(reads):
                         continue
                     if pending.get('blocked') or now-pending.get('last_attempt',0)<60:skipped['pending_wait']+=1;continue
                 else:
+                    if isinstance(d,Exception):raise d
                     if d is None:skipped['no_fresh_quote']+=1;continue
                     d=ratings(d)
                     grade=d['rating']['grade'];previous=state.get('grade')

@@ -146,3 +146,63 @@ def test_database_error_in_batch_is_not_retried_per_symbol(monkeypatch):
     monkeypatch.setattr(notify, 'rated', lambda *a: pytest.fail('must not retry per symbol'))
     with pytest.raises(OperationalError):
         notify.run()
+
+
+def test_quote_error_fails_after_the_earlier_symbols_are_acted_on(monkeypatch):
+    pushes = _scenario(monkeypatch, 3)
+    order = notify.watches('Ualice')  # 1301, 2002, 2317 (pending retry), 2330, ...
+    def quote(symbol):
+        if symbol == '2330.TW':
+            raise RuntimeError('quote source broke')
+        return _quote(symbol)
+    monkeypatch.setattr(notify, 'cached_quote', quote)
+    put('signal:state:Ualice:2330.TW', {})
+    with pytest.raises(RuntimeError, match='quote source broke'):
+        notify.run()
+    # 2317's retry (before 2330 in the list) still went out, as one by one did.
+    assert ('Ualice', 'retry 2317') in _texts(pushes)
+    assert order.index('2317.TW') < order.index('2330.TW')
+
+
+def test_second_fallback_rating_error_keeps_the_first_push_saved(monkeypatch):
+    pushes = _scenario(monkeypatch, 3)
+    monkeypatch.setattr(notify, 'rated_many', lambda *a, **k: (_ for _ in ()).throw(ValueError('batch')))
+    seen = []
+    def one(d, user, config):
+        seen.append(d['symbol'])
+        if len(seen) == 2:
+            raise ValueError('second symbol bad')
+        return {**d, 'rating': {'grade': '買', 'score': 70, 'coverage': 100, 'checks': []}}
+    monkeypatch.setattr(notify, 'rated', one)
+    with pytest.raises(ValueError, match='second symbol bad'):
+        notify.run()
+    first = seen[0][:4]
+    assert [t for _, t in _texts(pushes) if t.startswith('股海')][0].split('（')[1][:4] == first
+    assert get('signal:state:Ualice:' + seen[0])['grade'] == '買'
+    assert 'sent_at' in get('signal:state:Ualice:' + seen[0])
+    later = [s for s in notify.watches('Ualice') if s not in seen and s != '2317.TW']
+    assert all(not get('signal:state:Ualice:' + s) or 'sent_at' not in get('signal:state:Ualice:' + s) for s in later)
+
+
+def test_quota_running_low_inside_a_block_stops_before_the_next_push(monkeypatch):
+    pushes = _scenario(monkeypatch, 3)
+    monkeypatch.setattr(notify, 'quota', lambda: 7)  # two pushes allowed (stop at <=5)
+    before = {s: get('signal:state:Ualice:' + s) for s in notify.watches('Ualice')}
+    notify.run()
+    # 2317 retry (6 left), 2330 first buy (5 left); 2412's upgrade then stops
+    # the run before taking a slot or writing a pending message.
+    assert [t.split('（')[1][:4] if t.startswith('股海') else t for _, t in _texts(pushes)] == ['retry 2317', '2330']
+    day = notify.local_now().date().isoformat()
+    assert [k for k in range(5) if get(f'signal:slot:{day}:Ualice:{k}')] == [0]
+    assert get('signal:state:Ualice:2412.TW') == before['2412.TW']
+
+
+def test_rated_many_rates_with_the_strategy_it_is_given(monkeypatch):
+    from app.services import multifactor
+    put('strategy:Ualice', {**multifactor.DEFAULT, 'daily_cap': 1})
+    pinned = {**multifactor.DEFAULT, 'daily_cap': 9}
+    used = []
+    monkeypatch.setattr(multifactor, 'rated', lambda d, user, config, documents: used.append(config) or d)
+    multifactor.rated_many([{'symbol': '2330.TW'}], 'Ualice', pinned)
+    multifactor.rated_many([{'symbol': '2330.TW'}], 'Ualice')
+    assert used[0] is pinned and used[1]['daily_cap'] == 1
