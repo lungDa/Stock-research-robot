@@ -8,7 +8,7 @@ request here covers ~1,000 companies. Values are only *filled* into
 ``financial:official:<symbol>`` rows: an existing official value is never
 overwritten, and disagreements are counted for review instead.
 
-Usage: python -m jobs.refresh_mops_bulk [--seconds 600] [--max-requests 60]
+Usage: python -m jobs.refresh_mops_bulk [--seconds 1200] [--max-requests 60]
 """
 import argparse
 import copy
@@ -154,6 +154,10 @@ def accept(report, market, year, data, previous, ratios, allowed):
         day = str(data.get('date', ''))
         if not (day.startswith(f'{year}-12-') and day >= f'{year}-12-20'):
             return 'close date is not the year-end session'
+        # A short page would withdraw yields of every missing company.
+        if previous and isinstance(previous.get('closes'), dict):
+            if len(codes) < KEEP_SHARE * len(previous['closes']):
+                return 'close page shrank against the previous snapshot'
         if not isinstance(allowed, _AllCodes):
             inside = sum(1 for c in codes if f'{c}.{SUFFIX[market]}' in allowed)
             if inside < CLOSE_SHARE * len(codes):
@@ -462,7 +466,7 @@ class _Budget(Exception):
     """The request or time budget of this run is spent."""
 
 
-def run(seconds=600, max_requests=60, db=None, fetch=None, now=None, today=None, allowed=None, sleep=time.sleep,
+def run(seconds=1200, max_requests=60, db=None, fetch=None, now=None, today=None, allowed=None, sleep=time.sleep,
         fetch_xbrl=None, fetch_close=None, reports=None):
     """``fetch`` serves the MOPS summary pages. The XBRL archive and year-end
     closes use ``fetch_xbrl(year)`` and ``fetch_close(market, day)``; when a
@@ -508,6 +512,8 @@ def run(seconds=600, max_requests=60, db=None, fetch=None, now=None, today=None,
         jobs = [job for job in plan(today.year) if (extended or job[0] not in ('tifrs', 'close'))
                 and (reports is None or job[0] in reports)]
 
+        starved = set()
+
         def cool(name, reason, label):
             db['put'](COOLDOWNS[name], {'next_attempt': now + 86400, 'reason': reason, 'job': label})
             cooling.add(name)
@@ -532,7 +538,7 @@ def run(seconds=600, max_requests=60, db=None, fetch=None, now=None, today=None,
         for job in jobs:
             report, market, year = job
             source_name = source_of(report, market)
-            if source_name in cooling or not due(state, job, now, today.year):
+            if source_name in cooling or report in starved or not due(state, job, now, today.year):
                 continue
             label = '|'.join(map(str, job))
             try:
@@ -548,7 +554,11 @@ def run(seconds=600, max_requests=60, db=None, fetch=None, now=None, today=None,
                     data = snapshot_data(report, market, year, raw)
             except _Budget as spent:
                 result.update(state='limited', stop_reason=str(spent))
-                break
+                if str(spent) == 'request_budget':
+                    break
+                # Too little time left for this kind of request; smaller ones may still fit.
+                starved.add(report)
+                continue
             except (mb.SourceBlocked, yc.SourceBlocked) as exc:
                 result['failures'].append({'job': label, 'error': 'blocked'})
                 cool(source_name, str(exc)[:80], label)
@@ -677,7 +687,7 @@ def dry_run_summary(store, years, today=None):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--seconds', type=int, default=600)
+    parser.add_argument('--seconds', type=int, default=1200)
     parser.add_argument('--max-requests', type=int, default=60)
     parser.add_argument('--dry-run', action='store_true', help='fetch and parse only; never touch the database')
     parser.add_argument('--reports', default='', help='dry run only: comma-separated report kinds to run')

@@ -321,3 +321,52 @@ def test_fcf_needs_both_inputs_from_one_mops_filing():
     assert value_for({}, good, 'fcf_positive', 5, date(2026, 12, 13)) == 1
     bad = {**good, '2023': row('b')}
     assert value_for({}, bad, 'fcf_positive', 5, date(2026, 12, 13)) is None
+
+
+# ---- Codex closing review, round 1
+
+def test_shrunken_close_page_is_rejected_and_keeps_last_good_snapshot():
+    previous = {'date': '2024-12-31', 'closes': {f'{c}': 10.0 for c in range(1000, 2000)}}
+    short = {'date': '2024-12-31', 'closes': {f'{c}': 10.0 for c in range(1000, 1300)}}
+    allowed = {f'{c}.TW' for c in range(1000, 2000)}
+    assert job.accept('close', 'sii', 2024, short, previous, None, allowed) == \
+        'close page shrank against the previous snapshot'
+    assert job.accept('close', 'sii', 2024, previous, previous, None, allowed) is None
+
+
+def test_default_budget_can_start_the_xbrl_archive_and_time_starvation_skips_only_that_kind():
+    store = FakeDB()
+    fetched = []
+    result = job.run(db=store.db(), fetch=lambda *a: '',
+                     fetch_xbrl=lambda y: fetched.append(y) or {'pairs': {}, 'stats': {}},
+                     fetch_close=lambda m, d: None, today=date(2026, 12, 13), now=1e9,
+                     allowed=universe('2330.TW'), sleep=lambda s: None, reports={'tifrs'})
+    assert fetched   # 1200 s default leaves room for download, parse and the write phase
+    closes = []
+    result = job.run(db=FakeDB().db(), fetch=lambda *a: '', fetch_xbrl=lambda y: {'pairs': {}, 'stats': {}},
+                     fetch_close=lambda m, d: closes.append(d) or None, today=date(2026, 12, 13), now=1e9,
+                     allowed=universe('2330.TW'), sleep=lambda s: None, seconds=600,
+                     reports={'tifrs', 'close'}, max_requests=3)
+    assert closes and result['stop_reason'] == 'request_budget'   # closes still ran after tifrs was starved
+
+
+def test_private_unlabelled_yield_does_not_inherit_the_replaced_basis():
+    from app.services.multifactor import annual_rows
+    fiscal = {'cash_yield_pct': 5.0, 'field_sources': {'cash_yield_pct': {'yield_basis': job.YIELD_BASIS}}}
+    shared = {str(y): dict(fiscal) for y in range(2021, 2025)}
+    shared['2025'] = {'cash_yield_pct': 3.0, 'yield_basis': 'paid_calendar_year / unadjusted_year_end_close'}
+    docs = {'annual:shared:2330.TW': {'rows': shared},
+            'annual:u:2330.TW': {'2025': {'cash_yield_pct': 4.0, 'source_url': 'https://x', 'as_of': '2026-01-01'}}}
+    rows = annual_rows('u', '2330.TW', docs)
+    assert value_for({}, rows, 'yield_avg', 5, date(2026, 12, 13)) == pytest.approx(4.8)
+
+
+def test_mops_pair_without_filing_ids_is_not_accepted():
+    row = {'operating_cash_flow': 10, 'capital_expenditure': 4, 'field_sources': {
+        f: {'provenance': 'MOPS_bulk_tifrs'} for f in ('operating_cash_flow', 'capital_expenditure')}}
+    rows = {str(y): row for y in range(2021, 2026)}
+    assert value_for({}, rows, 'fcf_positive', 5, date(2026, 12, 13)) is None
+    for f in row['field_sources'].values():
+        f.update(url='https://x', unit='TWD', period_end='2025-12-31')
+    out = from_documents('2330.TW', {'financial:official:2330.TW': {'rows': {'2025': row}}}, current_year=2026)
+    assert 2025 in out['missing_years']['fcf']

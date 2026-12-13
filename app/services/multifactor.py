@@ -119,7 +119,7 @@ def annual_rows(user,symbol,documents=None):
         if (all(type(row.get(f)) in (int,float) for f in pair) and all(current.get(f) is None for f in pair)
                 and current.get('currency') in (None,'TWD')
                 and metas[0].get('provenance')==metas[1].get('provenance')=='MOPS_bulk_tifrs'
-                and metas[0].get('filing')==metas[1].get('filing')):
+                and metas[0].get('filing') and metas[0].get('filing')==metas[1].get('filing')):
             if not current:current.update(_row_meta(row))
             for f,meta in zip(pair,metas):
                 current[f]=row[f]
@@ -139,6 +139,9 @@ def annual_rows(user,symbol,documents=None):
         for key in row:
             if key in ('eps','roe_pct','cash_yield_pct','cash_dividend_per_share','operating_cash_flow','capital_expenditure','cash_dividends_paid','revenue') and key not in row.get('field_sources',{}):
                 sources[key]={'url':row.get('source_url',''),'as_of':row.get('as_of',''),'provenance':row.get('provenance','user_import')}
+        if 'cash_yield_pct' in row and 'yield_basis' not in row:
+            # A replaced yield must not keep the basis label of the value it replaced.
+            existing.pop('yield_basis',None)
         existing.update(row)
         existing['field_sources']=sources
     return rows
@@ -154,7 +157,7 @@ def _fcf_pair_consistent(row):
     metas=[sources.get(f) or {} for f in ('operating_cash_flow','capital_expenditure')]
     mops=[m.get('provenance')=='MOPS_bulk_tifrs' for m in metas]
     if not any(mops):return True
-    return all(mops) and metas[0].get('filing')==metas[1].get('filing')
+    return all(mops) and bool(metas[0].get('filing')) and metas[0].get('filing')==metas[1].get('filing')
 
 
 def value_for(data,rows,metric,years,today,*,market_check=None):
