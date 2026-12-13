@@ -57,6 +57,14 @@ def save_settings(user,c):
 
 def config_hash(c):return hashlib.sha256(json.dumps(c,sort_keys=True).encode()).hexdigest()[:16]
 
+ROW_META=('currency','period_start','period_end','source_url','provenance','as_of')
+
+
+def _row_meta(row):
+    """Year-level descriptors only; every value field is merged with its own source."""
+    return {k:copy.deepcopy(row[k]) for k in ROW_META if k in row}
+
+
 def annual_rows(user,symbol,documents=None):
     from app.db import get
     from app.providers.tpex_eps import PROVENANCE as TPEX_EPS_PROVENANCE
@@ -93,17 +101,29 @@ def annual_rows(user,symbol,documents=None):
             old=current.get('field_sources',{}).get(field,{})
             fallback = field == 'eps' and old.get('provenance') == TPEX_EPS_PROVENANCE
             if not fallback and current.get(field) is not None and source.get('as_of','')<old.get('as_of',''):continue
-            if not current:current.update({k:v for k,v in row.items() if k not in ('eps','roe_pct','field_sources')})
+            if not current:current.update(_row_meta(row))
             current[field]=row[field]
             current.setdefault('field_sources',{})[field]=copy.deepcopy(source)
             if field=='eps' and 'notes' in current:current['notes']=[n for n in current['notes'] if 'EPS未直接' not in n]
         # MOPS all-market summaries: fill absent revenue / resolved cash
         # dividends only; existing and personal values keep priority.
-        for field in ('revenue','cash_dividend_per_share'):
+        for field in ('revenue','cash_dividend_per_share','cash_yield_pct'):
             if field not in row or current.get(field) is not None or current.get('currency') not in (None,'TWD'):continue
-            if not current:current.update({k:v for k,v in row.items() if k not in ('eps','roe_pct','revenue','cash_dividend_per_share','field_sources')})
+            if not current:current.update(_row_meta(row))
             current[field]=row[field]
             current.setdefault('field_sources',{})[field]=copy.deepcopy(row.get('field_sources',{}).get(field,{}))
+        # Free-cash-flow inputs only as a pair from one MOPS filing, and only
+        # when neither is held already (never spliced with another source).
+        pair=('operating_cash_flow','capital_expenditure')
+        metas=[row.get('field_sources',{}).get(f,{}) for f in pair]
+        if (all(type(row.get(f)) in (int,float) for f in pair) and all(current.get(f) is None for f in pair)
+                and current.get('currency') in (None,'TWD')
+                and metas[0].get('provenance')==metas[1].get('provenance')=='MOPS_bulk_tifrs'
+                and metas[0].get('filing')==metas[1].get('filing')):
+            if not current:current.update(_row_meta(row))
+            for f,meta in zip(pair,metas):
+                current[f]=row[f]
+                current.setdefault('field_sources',{})[f]=copy.deepcopy(meta)
     # Automatic paid-dividend backup fills absent fields only; personal values
     # retain priority, and a confirmed zero is never treated as missing.
     for year,row in read('cashflow:official:'+symbol,{}).get('rows',{}).items():
@@ -122,6 +142,20 @@ def annual_rows(user,symbol,documents=None):
         existing.update(row)
         existing['field_sources']=sources
     return rows
+
+def _yield_basis(row):
+    meta=(row.get('field_sources') or {}).get('cash_yield_pct') or {}
+    return meta.get('yield_basis') or row.get('yield_basis') or 'unspecified'
+
+
+def _fcf_pair_consistent(row):
+    """OCF and capex of one year come from one MOPS filing, or neither does."""
+    sources=row.get('field_sources') or {}
+    metas=[sources.get(f) or {} for f in ('operating_cash_flow','capital_expenditure')]
+    mops=[m.get('provenance')=='MOPS_bulk_tifrs' for m in metas]
+    if not any(mops):return True
+    return all(mops) and metas[0].get('filing')==metas[1].get('filing')
+
 
 def value_for(data,rows,metric,years,today,*,market_check=None):
     end=today.year-1
@@ -150,12 +184,17 @@ def value_for(data,rows,metric,years,today,*,market_check=None):
         if key:
             vals=series(key)
             if vals is None:return None
+            if metric=='yield_avg' and len({_yield_basis(r) for r in selected}-{'unspecified'})>1:
+                # Paid-in-year and fiscal-year-resolved yields are different
+                # measures: a window mixing them is not averaged.
+                return None
             if metric=='eps_latest':return vals[0]
             if metric=='revenue_cagr':
                 return ((vals[0]/vals[-1])**(1/years)-1)*100 if vals[-1]>0 and vals[0]>=0 else None
             return sum(vals)/len(vals)
         ocf=series('operating_cash_flow');capex=series('capital_expenditure')
         if ocf is None or capex is None:return None
+        if not all(_fcf_pair_consistent(r) for r in selected):return None
         fcf=[a-b for a,b in zip(ocf,capex)]
         if metric=='fcf_positive':return int(all(v>0 for v in fcf))
         div=series('cash_dividends_paid')

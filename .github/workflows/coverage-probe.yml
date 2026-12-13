@@ -2,38 +2,39 @@ name: Coverage source probe (temporary, no database)
 on:
   push:
     branches: [claude/project-thread-iowccv]
-    paths: [.github/workflows/coverage-probe.yml]
+    paths: [.github/workflows/coverage-probe.yml, jobs/refresh_mops_bulk.py, app/providers/mops_xbrl.py, app/providers/year_end_close.py]
 permissions:
   contents: read
 jobs:
   probe:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 50
     steps:
-      - name: Probe XBRL tags
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+      - run: pip install --disable-pip-version-check -r requirements-worker.txt
+      - name: Dry run XBRL + year-end closes + dividends (no database)
+        env:
+          DATABASE_URL: sqlite:////tmp/unused.db
         run: |
-          set +e
-          UA='Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36'
-          curl -sS -A "$UA" --max-time 900 -o /tmp/x.zip "https://mopsov.twse.com.tw/server-java/FileDownLoad?step=9&functionName=show_file2&fileName=tifrs-2025Q4.zip&filePath=/ifrs/2025/"; echo "rc=$?"; ls -la /tmp/x.zip
-          mkdir -p /tmp/u && cd /tmp/u && unzip -q /tmp/x.zip; ls | wc -l
-          ls | sed -E 's/-[0-9A-Z]{4,6}-20[0-9]{2}Q4\.html$//' | sort | uniq -c
-          ls | grep -c -- '-cr-'; ls | grep -c -- '-ir-'
-          python3 - <<'PY'
-          import os,re,collections
-          names=collections.Counter(); signs=collections.Counter(); per=collections.Counter(); codes=collections.Counter(); prefixes=collections.Counter()
-          for n in os.listdir('.'):
-              code=re.search(r'-([0-9A-Z]{4,6})-20\d\dQ4',n).group(1); codes[code]+=1
-              t=open(n,encoding='utf-8',errors='replace').read()
-              found=set()
-              for m in re.finditer(r'<ix:nonFraction([^>]*)>',t):
-                  a=m.group(1); nm=re.search(r'name="([^"]*)"',a).group(1)
-                  if 'PropertyPlantAndEquipment' in nm and ('Purchase' in nm or 'Acquisition' in nm or 'Acquire' in nm):
-                      cr=re.search(r'contextRef="([^"]*)"',a).group(1)
-                      if cr=='From20250101To20251231':
-                          names[nm]+=1; signs[(nm,'neg' if 'sign="-"' in a else 'pos')]+=1; found.add(nm)
-              per[len(found)]+=1
-          print('names',names.most_common(15)); print('signs',signs.most_common(15)); print('per-file distinct',per)
-          print('codes with >1 file',[c for c,k in codes.items() if k>1][:20], sum(1 for k in codes.values() if k>1))
-          t=open([n for n in os.listdir('.') if '-2330-' in n][0],encoding='utf-8').read()
-          for m in re.finditer(r'<ix:nonFraction[^>]*PropertyPlantAndEquipment[^>]*>[^<]*',t): print(m.group(0)[:300])
+          /usr/bin/time -v python -m jobs.refresh_mops_bulk --dry-run --reports tifrs,close,t05st09sub --seconds 2400 --max-requests 90 > /tmp/dry.json 2> /tmp/time.txt; echo "rc=$?"
+          grep -E "Maximum resident|Elapsed" /tmp/time.txt; tail -5 /tmp/time.txt
+          python - <<'PY'
+          import json
+          d=json.load(open('/tmp/dry.json'))
+          print('state', d['state'], d['stop_reason'], 'requests', d['requests'], 'contract_errors', d['contract_errors'])
+          print('parsed', d['parsed'])
+          print('failures', d['failures'])
+          print('xbrl', json.dumps(d.get('xbrl'), ensure_ascii=False))
+          print('written', d.get('written'))
+          print('six', d['dry_run']['six_factor_accepted'])
+          print('symbols', d['dry_run']['symbols'])
+          print('counts', {f: d['dry_run']['field_year_counts'].get(f) for f in ('operating_cash_flow','capital_expenditure','cash_yield_pct','cash_dividend_per_share')})
+          print('samples', json.dumps(d['dry_run']['samples'], ensure_ascii=False)[:3000])
           PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dry-run
+          path: /tmp/dry.json

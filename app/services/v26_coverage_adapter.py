@@ -38,6 +38,10 @@ def _derived_fcf(row, year):
             return None
     if metas[0]['unit'] != metas[1]['unit'] or row['capital_expenditure'] < 0:
         return None
+    # A MOPS XBRL value is only paired with its own filing's counterpart.
+    mops = [m.get('provenance') == 'MOPS_bulk_tifrs' for m in metas]
+    if any(mops) and not (all(mops) and metas[0].get('filing') == metas[1].get('filing')):
+        return None
     return {'value': row['operating_cash_flow'] - row['capital_expenditure'],
             'year': year, 'source_url': metas[0]['url'],
             'unit': metas[0]['unit'], 'period_end': f'{year}-12-31',
