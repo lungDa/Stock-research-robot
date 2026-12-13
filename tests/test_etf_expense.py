@@ -309,3 +309,28 @@ def test_fallback_to_cached_year_keeps_note(monkeypatch):
     monkeypatch.setattr(job, 'fetch_year', lambda y, **k: (_ for _ in ()).throw(job.NotPublished('公會此年度尚未公布12月，全年資料未齊')))
     result = job.run(now=2000)
     assert result['status'] == 'cached' and result['year'] == this - 2 and '12月' in result['errors'][0]
+
+
+def test_option_without_value_is_a_format_error():
+    broken = page('2026', '10').replace('<option value="2025">2025</option>', '<option>2025</option>')
+    assert '<option>2025</option>' in broken
+    with pytest.raises(sitca_expense.ContractError) as info:
+        sitca_expense.fetch_page(2025, session=FakeSession([broken]))
+    assert not isinstance(info.value, sitca_expense.NotPublished)
+
+
+@pytest.mark.parametrize('months', [(), ('Year',)])
+def test_period_menu_missing_or_without_months_is_a_format_error(months):
+    s = FakeSession([page('2026', '10'), page('2025', '', months=months)])
+    with pytest.raises(sitca_expense.ContractError) as info:
+        sitca_expense.fetch_page(2025, session=s)
+    assert not isinstance(info.value, sitca_expense.NotPublished)
+
+
+@pytest.mark.parametrize('status,label', [('ok', '備註'), ('cached', '備註'), ('failed', '失敗')])
+def test_summary_labels(monkeypatch, tmp_path, status, label):
+    from jobs import refresh_etf_expense as job
+    path = tmp_path / 's.md'
+    monkeypatch.setenv('GITHUB_STEP_SUMMARY', str(path))
+    job._summary({'status': status, 'year': 2025, 'errors': ['2026:公會此年度尚未公布12月']})
+    assert f'- {label}：2026' in path.read_text(encoding='utf-8')

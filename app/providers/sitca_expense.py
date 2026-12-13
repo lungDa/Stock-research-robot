@@ -57,7 +57,13 @@ def _selected(page, name):
 
 def _options(page, name):
     m = re.search(r'<select[^>]*name="' + re.escape(PREFIX + name) + r'"[^>]*>(.*?)</select>', page, re.S)
-    return re.findall(r'<option[^>]*value="([^"]*)"', m.group(1)) if m else []
+    if not m:
+        return []
+    values = re.findall(r'<option[^>]*value="([^"]*)"', m.group(1))
+    # 任何選項缺 value 都是格式異常，不能當成「沒有這個年度／月份」。
+    if len(values) != len(re.findall(r'<option\b', m.group(1))):
+        raise ContractError('公會頁面選單格式已變更')
+    return values
 
 
 def _form(page, year, period):
