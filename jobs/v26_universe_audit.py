@@ -148,4 +148,8 @@ def _run_audit():
 
 
 if __name__ == '__main__':
-    print(run())
+    result = run()
+    if not result.get('verified'):
+        print('::warning::全市場母體未通過核對，續補只會處理追蹤或指定標的：'
+              + '；'.join(result.get('issue_samples', [])[:5]))
+    print(result)

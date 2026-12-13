@@ -8,6 +8,13 @@ class ResourceLimitError(RuntimeError):
     pass
 
 
+class NoRecordsError(ResourceLimitError):
+    """No complete record arrived; reason says why ('' means an empty array)."""
+    def __init__(self, message, reason=''):
+        super().__init__(message)
+        self.reason = reason
+
+
 def _extract(buffer, decoder, records, state):
     while True:
         buffer = buffer.lstrip()
@@ -84,7 +91,7 @@ def fetch_json(url, params=None, *, max_bytes=131072, seconds=6, array=False, he
     if array:
         complete = array_state == 'closed' and not reason
         if not records:
-            raise ResourceLimitError('沒有取得完整市場紀錄')
+            raise NoRecordsError('沒有取得完整市場紀錄', reason)
         return {'records': records, 'complete': complete, 'reason': reason or ('回應未完整結束' if not complete else '')}
     if reason:
         raise ResourceLimitError(f'回應超過{reason}，停止下載')

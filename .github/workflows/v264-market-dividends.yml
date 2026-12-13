@@ -13,7 +13,7 @@ concurrency:
 jobs:
   market-backfill:
     runs-on: ubuntu-latest
-    timeout-minutes: 14
+    timeout-minutes: 16
     env:
       DATABASE_URL: ${{ secrets.DATABASE_URL }}
       USER_TOKENS_JSON: ${{ secrets.USER_TOKENS_JSON }}

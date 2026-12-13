@@ -2,40 +2,60 @@
 
 Registry membership is evidence of a company, not proof that a downloaded
 universe covers every security. Unknown codes remain UNKNOWN.
+
+A slow or failing registry download must not stop the financial backfill:
+each market retries within a hard time limit, and if it still fails the last
+registry the universe audit accepts (<= 8 days old) stays in use.
 """
 import re
+import threading
 import time
 import requests
-from app.db import get, put
-from app.providers.bounded_http import ResourceLimitError, fetch_json
+from app.db import get_many, put_many
+from app.providers.bounded_http import NoRecordsError, ResourceLimitError, fetch_json
+from app.services.market_coverage import REGISTRY_MAX_AGE, REGISTRY_SOURCES, registry
 
 ENDPOINTS = {
     'TW': 'https://openapi.twse.com.tw/v1/opendata/t187ap03_L',
     'TWO': 'https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap03_O',
 }
+assert ENDPOINTS == REGISTRY_SOURCES
 CODE = re.compile(r'^\d{4}$')
 CODE_FIELDS = ('公司代號', '公司代碼', 'CompanyCode', 'SecuritiesCompanyCode')
 NAME_FIELDS = ('公司名稱', '公司簡稱', 'CompanyName', 'CompanyShortName')
 FRESH_SECONDS = 86400
-# Same window the universe audit accepts (CLASSIFICATION_TTL); an older
-# registry must not be presented as usable.
-STALE_OK_SECONDS = 8 * 86400
-# TPEx sometimes pauses >2 s before the first byte; 18 s total per attempt,
-# 3 attempts plus backoff stays inside the workflow step's 2-minute limit.
+# One market may not start an attempt or keep waiting past this (hard cap via
+# a daemon thread); two markets (~2 min) plus bounded DB reads/writes
+# stay inside the 4-minute workflow step.
+MARKET_BUDGET_SECONDS = 60
+ATTEMPT_SECONDS = 18
+# TPEx sometimes pauses longer than 2 s before the first byte.
 SOCKET_TIMEOUT = (4, 8)
 ATTEMPTS = 3
 BACKOFF_SECONDS = (2, 5)
-# No new attempt starts after this many seconds of one market's refresh, so
-# both markets together stay well inside the workflow step limit.
-MARKET_BUDGET_SECONDS = 75
+DB_SECONDS = 15
+
+
+def get(key, default=None):
+    return get_many([key], timeout_seconds=DB_SECONDS).get(key, default)
+
+
+def put(key, value):
+    put_many({key: value}, timeout_seconds=DB_SECONDS)
 
 
 class IncompleteRegistry(ValueError):
-    pass
+    """Some records arrived but the array did not finish (cut or over budget)."""
 
 
-TRANSIENT = (requests.Timeout, requests.ConnectionError, ResourceLimitError,
-             IncompleteRegistry, TimeoutError, ConnectionError)
+class DownloadTimeout(TimeoutError):
+    """The attempt did not return before its wall-clock limit."""
+
+
+# Errors meaning "this download failed"; only these may fall back to the
+# previous registry. Database and programming errors keep failing loudly.
+DOWNLOAD_ERRORS = (requests.RequestException, ResourceLimitError, ValueError,
+                   TimeoutError, ConnectionError)
 
 
 def parse_companies(payload):
@@ -66,84 +86,121 @@ def parse_companies(payload):
 def _transient(exc):
     if isinstance(exc, requests.HTTPError):
         status = getattr(getattr(exc, 'response', None), 'status_code', None)
-        return status is None or status == 429 or status >= 500
-    return isinstance(exc, TRANSIENT)
+        return status == 429 or (isinstance(status, int) and 500 <= status < 600)
+    if isinstance(exc, NoRecordsError):
+        # Time budget or a cut connection may recover; an empty array or the
+        # fixed size cap will not.
+        return exc.reason in ('時間預算', '連線中斷')
+    if isinstance(exc, ResourceLimitError):
+        return False  # e.g. redirect / non-200 answer
+    return isinstance(exc, (requests.Timeout, requests.ConnectionError,
+                            requests.exceptions.ChunkedEncodingError,
+                            IncompleteRegistry, TimeoutError, ConnectionError))
 
 
-def _download(market, fetcher, sleep, clock=time.monotonic):
-    started = clock()
-    for attempt in range(ATTEMPTS):
+def _bounded_call(fn, seconds):
+    """Run fn in a daemon thread and give up after seconds (wall clock).
+
+    The thread only downloads and parses and never touches the database, so an
+    abandoned attempt cannot write anything; the process exits without it.
+    """
+    box = {}
+
+    def target():
         try:
-            payload = fetcher(ENDPOINTS[market], max_bytes=8 * 1024 * 1024, seconds=18,
-                              array=True, socket_timeout=SOCKET_TIMEOUT)
-            if not isinstance(payload, dict) or payload.get('complete') is not True:
-                raise IncompleteRegistry('官方公司名錄下載不完整，不得覆寫有效快取')
-            return parse_companies(payload.get('records'))
+            box['value'] = fn()
+        except BaseException as exc:  # re-raised in the caller
+            box['error'] = exc
+    worker = threading.Thread(target=target, daemon=True)
+    worker.start()
+    worker.join(max(0.0, seconds))
+    if worker.is_alive():
+        raise DownloadTimeout('官方公司名錄下載超過時間上限')
+    if 'error' in box:
+        raise box['error']
+    return box['value']
+
+
+def _download(market, fetcher, sleep, clock=time.monotonic, budget=MARKET_BUDGET_SECONDS):
+    deadline = clock() + budget
+    for attempt in range(ATTEMPTS):
+        remaining = deadline - clock()
+        try:
+            if remaining < 1:
+                raise DownloadTimeout('官方公司名錄剩餘時間不足')
+            seconds = min(ATTEMPT_SECONDS, remaining)
+            socket_timeout = tuple(min(part, seconds) for part in SOCKET_TIMEOUT)
+
+            def attempt_once():
+                payload = fetcher(ENDPOINTS[market], max_bytes=8 * 1024 * 1024,
+                                  seconds=seconds, array=True,
+                                  socket_timeout=socket_timeout)
+                if not isinstance(payload, dict) or payload.get('complete') is not True:
+                    raise IncompleteRegistry('官方公司名錄下載不完整，不得覆寫有效快取')
+                return parse_companies(payload.get('records'))
+            # Small slack over the soft budget so fetch_json can stop itself.
+            return _bounded_call(attempt_once, min(seconds + 2, remaining))
         except Exception as exc:
             wait = BACKOFF_SECONDS[min(attempt, len(BACKOFF_SECONDS) - 1)]
             if (attempt + 1 >= ATTEMPTS or not _transient(exc)
-                    or clock() - started + wait >= MARKET_BUDGET_SECONDS):
+                    or deadline - clock() - wait < 1):
                 raise
             sleep(wait)
 
 
 def usable_cache(market, now, old=None):
-    """Return the age of a still-acceptable cached registry, else None."""
+    """Age in seconds of a cached registry the universe audit would accept."""
     old = get('official:catalog:' + market, {}) if old is None else old
-    if (isinstance(old, dict) and old.get('source') == ENDPOINTS[market]
-            and old.get('scope') == 'OFFICIAL_COMPANY_REGISTRY'
-            and type(old.get('at')) in (int, float)
-            and 0 <= now - old['at'] <= STALE_OK_SECONDS
-            and isinstance(old.get('data'), dict) and old['data']):
+    if registry(old, market, now):
         return now - old['at']
     return None
 
 
-def refresh(market, now=None, fetcher=fetch_json, sleep=time.sleep):
+def refresh(market, now=None, fetcher=fetch_json, sleep=time.sleep, clock=time.time):
     if market not in ENDPOINTS:
         raise ValueError('未知市場')
-    now = time.time() if now is None else now
+    now = clock() if now is None else now
     key = 'official:catalog:' + market
     old = get(key, {})
-    if isinstance(old, dict) and old.get('source') == ENDPOINTS[market] and type(old.get('at')) in (int, float) and 0 <= now - old['at'] < FRESH_SECONDS:
-        return {'market': market, 'status': 'cached', 'count': len(old.get('data', {}))}
+    if registry(old, market, now) and now - old['at'] < FRESH_SECONDS:
+        return {'market': market, 'status': 'cached', 'count': len(old['data'])}
     try:
         data = _download(market, fetcher, sleep)
-    except Exception as exc:
-        # Preserve last successful catalog even when the error-log DB write fails.
+        finished = max(now, clock())
+        record = {'at': finished, 'source': ENDPOINTS[market], 'data': data,
+                  'scope': 'OFFICIAL_COMPANY_REGISTRY', 'complete': False}
+        if not registry(record, market, finished):
+            raise ValueError('官方公司名錄未通過母體核對規則，保留舊快取')
+    except DOWNLOAD_ERRORS as exc:
+        failed_at = max(now, clock())
         try:
-            put('v26:catalog:error:' + market, {'at': now, 'error': type(exc).__name__})
+            put('v26:catalog:error:' + market, {'at': failed_at, 'error': type(exc).__name__})
         except Exception:
             pass
-        raise
-    put(key, {'at': now, 'source': ENDPOINTS[market], 'data': data,
-              'scope': 'OFFICIAL_COMPANY_REGISTRY', 'complete': False})
+        # Re-check the old registry at the time of failure, not at start.
+        age = usable_cache(market, failed_at, old)
+        if age is None:
+            raise
+        return {'market': market, 'status': 'stale_cache', 'error': type(exc).__name__,
+                'age_hours': round(age / 3600, 1), 'count': len(old['data'])}
+    put(key, record)
     return {'market': market, 'status': 'updated', 'count': len(data)}
 
 
-def run(now=None, refresher=refresh):
+def run(refresher=refresh):
     """Refresh each market independently.
 
-    A failed download only blocks the run when that market has no registry the
-    universe audit would still accept; otherwise the previous registry stays in
-    use and the result says so (status 'stale_cache').
+    A failed download only fails the step when that market has no registry the
+    universe audit would still accept; otherwise the previous registry stays
+    in use and the result says so (status 'stale_cache').
     """
-    now = time.time() if now is None else now
     results = []
     for market in ('TW', 'TWO'):
         try:
-            results.append(refresher(market, now=now))
-        except Exception as exc:
-            item = {'market': market, 'error': type(exc).__name__}
-            try:
-                age = usable_cache(market, now)
-            except Exception:
-                age = None
-            if age is None:
-                item['status'] = 'failed'
-            else:
-                item.update(status='stale_cache', age_hours=round(age / 3600, 1))
-            results.append(item)
+            results.append(refresher(market))
+        except DOWNLOAD_ERRORS as exc:
+            results.append({'market': market, 'status': 'failed',
+                            'error': type(exc).__name__})
     for item in results:
         if item['status'] == 'stale_cache':
             print('::warning::%s 公司名錄下載失敗（%s），沿用 %.1f 小時前的快取'
