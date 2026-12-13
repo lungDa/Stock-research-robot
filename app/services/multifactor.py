@@ -292,6 +292,9 @@ def _rating_keys(items,user):
     keys+=['annual:query_result:'+d['symbol'] for d in items]
     markets={d['symbol'].rsplit('.',1)[-1] for d in items if d['symbol'].endswith(('.TW','.TWO'))}
     keys+=['fundamentals:index:'+market for market in sorted(markets)]+['annual:source:finmind','annual:source:sec','annual:source:mopsfin']
+    if 'TW' in markets:
+        from app.providers.fundamentals import EXPENSE_KEY
+        keys.append(EXPENSE_KEY)
     keys+=[k for d in items if d['symbol'].endswith(('.TW','.TWO')) for k in state_keys(d['symbol'])]
     return list(dict.fromkeys(keys))
 

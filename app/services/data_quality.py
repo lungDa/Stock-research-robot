@@ -28,7 +28,19 @@ def report(data,rows,rating,read):
                 if absent:years.append(year)
         state='available';reason='資料可計算；請核對來源及期間'
         if missing:
-            if metric=='expense_pct':state='unsupported';reason='尚無自動核對年度總費用率的來源；管理費不可替代總費用率'
+            if metric=='expense_pct':
+                state='unsupported'
+                expense=read('etf:expense:TW',{}) or {}
+                if not symbol.endswith('.TW'):
+                    reason='上櫃與海外ETF尚無可自動核對的年度總費用率來源；管理費不可替代總費用率'
+                elif not expense.get('rows') or not today.year-2<=expense.get('year',0)<today.year:
+                    state='missing';reason='投信投顧公會年度費用比率尚未下載或已過期；每日排程每週更新一次'
+                elif expense.get('excluded',{}).get(symbol.split('.')[0])=='new_fund':
+                    state='missing';reason=f"此ETF在{expense['year']}年開始後才成立，尚無完整年度費用比率；下一個完整年度公布後自動補上"
+                elif expense.get('excluded',{}).get(symbol.split('.')[0])=='ambiguous':
+                    reason='基金代號與統一編號無法唯一對應，未採用公會費用比率；管理費不可替代總費用率'
+                else:
+                    reason=f"投信投顧公會{expense['year']}年費用比率未收錄此ETF（例如期貨信託ETF、已更名或下市）；管理費不可替代總費用率"
             elif metric in ('price_ma20','ma20_ma60','volatility'):
                 state='history_missing';reason='行情過舊、歷史不足或價格調整事件；暫停此項判定'
                 if tw and data.get('adjustment_status')!='verified':
