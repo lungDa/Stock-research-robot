@@ -1,13 +1,16 @@
 name: MOPS all-market annual backfill
 # One MOPS summary request covers a whole market-year (~1,000 companies), so
 # this fills EPS, ROE, revenue and resolved cash dividends far faster than the
-# per-stock MOPSFIN backfill (48 requests a day). Reports are re-downloaded
-# only when stale (latest two years: 3 days, older: 30 days).
+# per-stock MOPSFIN backfill (48 requests a day). It also reads operating cash
+# flow and PPE purchases (free cash flow) from the yearly MOPS XBRL archive
+# (~130 MB each, 5 years) and year-end closes from TWSE/TPEx for fiscal-year
+# cash yields. Reports are re-downloaded only when stale (latest two years:
+# 3 days, older: 30 days; closes never change and are refreshed monthly).
 on:
   workflow_dispatch:
     inputs:
       max_requests:
-        description: '本輪最多下載幾份彙總報表（冷啟動共 44 份）'
+        description: '本輪最多送出幾個請求（冷啟動約 59 份報表，年底收盤找日期可能多幾次）'
         required: false
         default: '16'
   schedule:
@@ -25,7 +28,7 @@ concurrency:
 jobs:
   mops-bulk:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     env:
       DATABASE_URL: ${{ secrets.DATABASE_URL }}
       USER_TOKENS_JSON: ${{ secrets.USER_TOKENS_JSON }}
@@ -44,7 +47,7 @@ jobs:
       # backfill workflows; this job only reads it, so it can run outside
       # the lighthouse-scan group. If it is stale the job exits without writing.
       - name: Download MOPS summary reports and fill missing annual fields
-        timeout-minutes: 14
+        timeout-minutes: 24
         run: |
           case "$MAX_REQUESTS" in ''|*[!0-9]*) echo "max_requests must be a number"; exit 2;; esac
-          python -m jobs.refresh_mops_bulk --seconds 720 --max-requests "$MAX_REQUESTS"
+          python -m jobs.refresh_mops_bulk --seconds 1200 --max-requests "$MAX_REQUESTS"

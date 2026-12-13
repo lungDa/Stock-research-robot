@@ -3,12 +3,17 @@ name: MOPS bulk dry run (no database)
 # network and prints field counts and samples. Never touches the database.
 on:
   workflow_dispatch:
+    inputs:
+      reports:
+        description: '只跑這些報表（逗號分隔，例如 tifrs,close,t05st09sub；空白 = 全部）'
+        required: false
+        default: ''
 permissions:
   contents: read
 jobs:
   probe:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -18,7 +23,10 @@ jobs:
       - name: Dry run (fetch + parse only, no database)
         env:
           DATABASE_URL: sqlite:////tmp/unused.db
-        run: python -m jobs.refresh_mops_bulk --dry-run --seconds 600 --max-requests 60 | tee /tmp/dry.json
+          REPORTS: ${{ inputs.reports }}
+        run: |
+          case "$REPORTS" in *[!a-z0-9,]*) echo "reports must be report names separated by commas"; exit 2;; esac
+          python -m jobs.refresh_mops_bulk --dry-run --seconds 2400 --max-requests 120 --reports "$REPORTS" | tee /tmp/dry.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dry-run

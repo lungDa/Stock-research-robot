@@ -19,7 +19,7 @@ from app.providers.mops_bulk import BASE, ContractError, SourceBlocked, check_bl
 
 PATH = '/server-java/FileDownLoad'
 MAX_BYTES = 300 * 1024 * 1024
-MAX_SECONDS = 180
+MAX_SECONDS = 300
 MAX_MEMBER_BYTES = 8 * 1024 * 1024
 OCF = 'ifrs-full:CashFlowsFromUsedInOperatingActivities'
 # Only PPE purchases. The broader concept (PPE + intangibles + investment
