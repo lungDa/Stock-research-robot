@@ -1,0 +1,28 @@
+name: Coverage source probe (temporary, no database)
+on:
+  push:
+    branches: [claude/project-thread-iowccv]
+    paths: [.github/workflows/coverage-probe.yml]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Probe
+        run: |
+          set +e
+          UA='Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36'
+          mkdir -p out
+          curl -sS -A "$UA" --max-time 60 https://mopsov.twse.com.tw/mops/web/t203sb02 -o out/t203sb02.html; echo "page rc=$?"
+          head -c 300 out/t203sb02.html; echo
+          grep -io '<form[^>]*>\|<input[^>]*>\|onclick="[^"]*"\|href="[^"]*"\|function [a-zA-Z_]*([^)]*)\|\.zip[^"]*\|server-java[^"'"'"' ]*' out/t203sb02.html | sort | uniq -c | head -120
+          grep -n -i 'zip\|download\|FileDown' out/t203sb02.html | head -60
+          curl -sS -A "$UA" --max-time 60 -o out/mi.json "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX?date=20241231&type=ALLBUT0999&response=json"; echo "mi rc=$?"
+          head -c 600 out/mi.json; echo
+          python3 -c "import json;d=json.load(open('out/mi.json'));print([ (t.get('title'),len(t.get('data',[])),t.get('fields')) for t in d.get('tables',[])])"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: probe
+          path: out
