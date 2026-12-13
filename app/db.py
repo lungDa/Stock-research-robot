@@ -143,7 +143,13 @@ def shared_reads(keys):
     text: every read still decodes a fresh object, so callers that change what
     they read cannot affect each other. A missing key is remembered as missing.
     Any write through this module drops the written keys. Yields counters for
-    the job log."""
+    the job log.
+
+    A reader sees each listed document as it was when first read in the run
+    (at most the job's own budget, about two minutes, old), so it may combine
+    it with fresher per-symbol documents. That is acceptable for these slowly
+    changing market-wide documents; code that would act on a missing or
+    expired copy must call forget_shared() and read again."""
     if _shared_reads.get() is not None:
         yield _shared_reads.get()['stats']
         return
@@ -173,6 +179,20 @@ def _remember(state, key, payload):
     state['payloads'][key] = payload
     state['stats']['fetched'] += 1
     state['stats']['fetched_bytes'] += len(payload or '')
+
+
+def forget_shared(keys):
+    """Drop shared copies so the next read sees the database's current value.
+
+    Call before deciding from a missing or expired shared document: another
+    job may have written a fresh one since this run first read it. Returns
+    True when a shared copy was dropped."""
+    state = _shared_reads.get()
+    if state is None:
+        return False
+    dropped = [key for key in keys if key in state['payloads']]
+    _forget(dropped)
+    return bool(dropped)
 
 
 def _forget(keys):

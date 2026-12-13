@@ -14,7 +14,7 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 import requests
-from app.db import get, put
+from app.db import get, put, forget_shared
 from app.services.freshness import needs_evening_refresh
 
 log = logging.getLogger(__name__)
@@ -73,13 +73,23 @@ def _request(url, params=None):
 
 def cached(key, ttl, loader):
     key = 'official:' + key
+    def usable(record):
+        if not record:
+            return False
+        if key.startswith('official:snapshot:'):
+            dates = [v.get('date','') for v in record['data'].values() if isinstance(v,dict) and 'date' in v]
+            if needs_evening_refresh(record['at'], max(dates,default='')):
+                return False
+        return time.time() - record['at'] < ttl
     record = get(key)
-    evening_refresh = False
-    if record and key.startswith('official:snapshot:'):
-        dates = [v.get('date','') for v in record['data'].values() if isinstance(v,dict) and 'date' in v]
-        evening_refresh = needs_evening_refresh(record['at'], max(dates,default=''))
-    if record and not evening_refresh and time.time() - record['at'] < ttl:
+    if usable(record):
         return record['data']
+    # A run-wide shared copy may predate another job's fresh write: check the
+    # database itself before downloading or applying the failure cooldown.
+    if forget_shared([key]):
+        record = get(key)
+        if usable(record):
+            return record['data']
     failure = get(key + ':failure', {})
     if time.time() < failure.get('until', 0):
         raise RuntimeError('官方來源冷卻中')

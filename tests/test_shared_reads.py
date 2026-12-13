@@ -100,3 +100,112 @@ def test_market_wide_keys_cover_documents_read_per_symbol():
     assert {'corporate:catalog:TaiwanStockSplitPrice', 'corporate:catalog:TaiwanStockParValueChange'} <= keys
     # Cooldown/failure markers stay live: another job may set them mid-run.
     assert not any(k.endswith(':failure') or k.startswith('annual:source:') for k in keys)
+
+
+def _write_elsewhere(key, value):
+    """Another job's write: straight to the database, not through this run."""
+    with db.Session.begin() as session:
+        row = session.get(db.Document, key)
+        if row is None:
+            session.add(db.Document(key=key, payload=db.json.dumps(value)))
+        else:
+            row.payload = db.json.dumps(value)
+
+
+def test_official_cache_sees_a_snapshot_another_job_wrote_after_a_failure():
+    import time
+    import pytest
+    from app.providers import taiwan_official
+    key = 'official:catalog:TW'
+    def failing():
+        raise ValueError('source down')
+    with shared_reads([key]):
+        with pytest.raises(ValueError):
+            taiwan_official.cached('catalog:TW', 3600, failing)
+        _write_elsewhere(key, {'at': time.time(), 'data': {'2330': 'x'}})
+        # Without a re-check this would hit the 300 s failure cooldown.
+        assert taiwan_official.cached('catalog:TW', 3600, failing) == {'2330': 'x'}
+
+
+def test_official_cache_re_reads_an_expired_shared_copy_before_downloading():
+    import time
+    from app.providers import taiwan_official
+    key = 'official:catalog:TWO'
+    put(key, {'at': time.time() - 7200, 'data': {'old': 1}})
+    calls = []
+    def loader():
+        calls.append(1)
+        return {'new': 1}
+    with shared_reads([key]):
+        assert get(key)['data'] == {'old': 1}
+        _write_elsewhere(key, {'at': time.time(), 'data': {'fresh': 1}})
+        assert taiwan_official.cached('catalog:TWO', 3600, loader) == {'fresh': 1}
+    assert not calls
+
+
+def test_scope_is_cleared_when_the_job_raises():
+    import pytest
+    put('official:catalog:TW', {'v': 1})
+    with pytest.raises(RuntimeError):
+        with shared_reads(['official:catalog:TW']):
+            get('official:catalog:TW')
+            raise RuntimeError('job failed')
+    assert db._shared_reads.get() is None
+    _write_elsewhere('official:catalog:TW', {'v': 2})
+    assert get('official:catalog:TW') == {'v': 2}
+
+
+def test_quote_and_rating_are_unchanged_and_need_far_fewer_reads(taiwan_market, verified_actions):
+    """Same synthetic market with and without sharing: identical results."""
+    import time
+    from datetime import timedelta
+    from app.providers.corporate_actions import CATALOG_FEEDS, catalog_key
+    from app.services.freshness import local_now
+    from app.services.research import cached_quote
+    from app.services.multifactor import rated
+    from app.services.trading_calendar import calendar_snapshot
+    today = local_now().date()
+    rows, d = [], today - timedelta(days=120)
+    while d <= today:
+        if d.weekday() < 5:
+            rows.append({'date': d.isoformat(), 'close': 100.0, 'open': 100, 'high': 101, 'low': 99, 'volume': 1000})
+        d += timedelta(days=1)
+    meta = {'source': 'https://openapi.twse.com.tw/', 'as_of': today.isoformat(), 'fetched_at': time.time()}
+    put('fundamentals:index:TW', {str(1000 + i): {'name': '測試', 'fields': {
+        'kind': {**meta, 'value': 'STOCK'}, 'pe': {**meta, 'value': 15},
+        'eps': {**meta, 'value': 1.2, 'period': '2026Q3'}}} for i in range(300)})
+    catalog = {'status': 'ok', 'catalog_contract': 'shared_catalog_v2', 'invalid': [], 'coverage_windows': [],
+               'events': {str(1000 + i): [] for i in range(0, 300, 7)}}
+    for feed in CATALOG_FEEDS:
+        put(catalog_key(feed), catalog)
+    symbols = [f'{1001 + i}.TW' for i in range(5)]
+    for symbol in symbols:
+        verified_actions(symbol, rows[0]['date'], rows[-1]['date'])
+    for symbol in symbols:
+        put('quote:' + symbol, {'symbol': symbol, 'name': 'x', 'price': 100.0, 'date': rows[-1]['date'],
+                                'currency': 'TWD', 'cached_at': time.time(), 'history': rows,
+                                'price_basis': '未還原收盤價', 'updated_at': 'x'})
+
+    def work():
+        return [rated(cached_quote(s), 'Ualice') for s in symbols]
+
+    def comparable(items):
+        return [{k: v for k, v in item.items() if k != 'cached_age_seconds'} for item in items]
+
+    seen, stop = _count_selects()
+    try:
+        plain = work()
+        plain_reads = len(seen)
+        seen.clear()
+
+        @calendar_snapshot
+        def shared():
+            with shared_reads(db.market_wide_keys()):
+                return work()
+        sharing = shared()
+        shared_reads_count = len(seen)
+    finally:
+        stop()
+    assert comparable(sharing) == comparable(plain)
+    assert all(item['adjustment_status'] == 'verified' for item in sharing)
+    assert shared_reads_count * 2 < plain_reads

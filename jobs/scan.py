@@ -112,6 +112,7 @@ def _run(limit, seconds, started, reads):
     if not report['fresh_count']:
         # 不能把失敗執行冒稱新報告，或讓通知推播空報告。
         put('scan:last_failure',report)
+        print({**{k:v for k,v in report.items() if k not in ('income','swing','candidates')},'shared_reads':dict(reads)})
         raise RuntimeError('本次沒有成功取得行情，保留舊報告並停止本次通知')
     put('scan:latest',report)
     print({**{k:v for k,v in report.items() if k not in ('income','swing','candidates')},'shared_reads':dict(reads)})
