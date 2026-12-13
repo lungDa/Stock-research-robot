@@ -184,13 +184,35 @@ def attach(data,documents=None):
         record = fields.get(name)
         if record and 0 <= (today-date.fromisoformat(record['as_of'])).days <= (180 if name=='eps' else 14):
             data[name] = record['value']
-    # ROE報表期間不明、年配息與總費用缺資料，仍維持None，不推估。
+    # ROE報表期間不明、年配息缺資料，仍維持None，不推估。
     missing = [label for key,label in [('eps','EPS'),('roe','可核對期間的ROE'),
                ('yield','近一年已發現金配息率')] if data.get(key) is None]
-    if data['kind']=='ETF': missing=['年度總費用率','近一年已發現金配息率']
+    if data['kind']=='ETF':
+        attach_expense(data,read,market,code,today)
+        missing=(['年度總費用率'] if data.get('expense_ratio_basis')!='annual_total_expense' else [])+['近一年已發現金配息率']
     data['warnings'] = [w for w in data.get('warnings',[]) if '此來源尚未整合' not in w]
     if data['kind']!='UNKNOWN':
         data['warnings']=[w for w in data['warnings'] if 'UNKNOWN' not in w]
     data['warnings'] = [w for w in data['warnings'] if not w.startswith('基本面尚缺：')]
     if missing: data['warnings'].append('基本面尚缺：'+'、'.join(missing)+'；缺項不判定符合。')
     return data
+
+
+EXPENSE_KEY='etf:expense:TW'
+
+
+def attach_expense(data,read,market,code,today):
+    """投信投顧公會全年費用比率；只用最近兩個完整年度，過舊或未涵蓋即留白。"""
+    for key in ('expense_ratio','expense_ratio_basis','expense_ratio_details'):data.pop(key,None)
+    if market!='TW':return
+    doc=read(EXPENSE_KEY,{}) or {}
+    row=doc.get('rows',{}).get(code)
+    year=doc.get('year')
+    if not row or type(year) is not int or not today.year-2<=year<today.year:return
+    pct=row.get('pct')
+    if type(pct) not in (int,float) or not 0<=pct<100:return
+    data['expense_ratio']=pct/100
+    data['expense_ratio_basis']='annual_total_expense'
+    data['expense_ratio_details']={'value_pct':pct,'year':year,'period_start':f'{year}-01-01',
+        'period_end':f'{year}-12-31','source':doc.get('source_url',''),'basis':doc.get('basis',''),
+        'fund_tax_id':row.get('tax_id'),'direct_pct':row.get('direct_pct'),'accounting_pct':row.get('accounting_pct')}

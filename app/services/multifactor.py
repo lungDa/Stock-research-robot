@@ -183,7 +183,8 @@ def value_for(data,rows,metric,years,today,*,market_check=None):
     expected='trailing_paid_365d' if metric=='etf_yield' else 'annual_total_expense'
     if metric!='volatility' and data.get(key+'_basis')!=expected:return None
     v=data.get(key)
-    return v*100 if metric=='expense_pct' and v is not None else v
+    # 公會費用比率為兩位小數百分比；還原時去掉 /100*100 的浮點誤差，門檻相等才不會誤判。
+    return round(v*100,4) if metric=='expense_pct' and v is not None else v
 
 def _positive_prefix(values):
     for v in values:
@@ -292,18 +293,23 @@ def _rating_keys(items,user):
     keys+=['annual:query_result:'+d['symbol'] for d in items]
     markets={d['symbol'].rsplit('.',1)[-1] for d in items if d['symbol'].endswith(('.TW','.TWO'))}
     keys+=['fundamentals:index:'+market for market in sorted(markets)]+['annual:source:finmind','annual:source:sec','annual:source:mopsfin']
+    if 'TW' in markets:
+        from app.providers.fundamentals import EXPENSE_KEY
+        keys.append(EXPENSE_KEY)
     keys+=[k for d in items if d['symbol'].endswith(('.TW','.TWO')) for k in state_keys(d['symbol'])]
     return list(dict.fromkeys(keys))
 
 
 @calendar_snapshot
-def rated_many(items,user):
+def rated_many(items,user,config=None):
+    """Rate items with one read per 80 keys; config pins the strategy used
+    (callers that also hash or store it must rate with the same copy)."""
     from app.db import get_many
     keys=_rating_keys(items,user)
     # 30 candidates + private/shared rows exceed the database's 80-key bound.
     documents={}
     for offset in range(0,len(keys),80):documents.update(get_many(keys[offset:offset+80]))
-    c=documents.get('strategy:'+user,copy.deepcopy(DEFAULT))
+    c=config if config is not None else documents.get('strategy:'+user,copy.deepcopy(DEFAULT))
     return [rated(d,user,c,documents) for d in items]
 
 
