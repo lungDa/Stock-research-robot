@@ -14,9 +14,9 @@ concurrency:
 jobs:
   scan:
     runs-on: ubuntu-latest
-    # Backfill steps are best-effort (continue-on-error) with 16 minutes of
+    # Backfill steps are best-effort (continue-on-error) with 19 minutes of
     # combined ceilings; keep room for install (4) and the scan step (3).
-    timeout-minutes: 26
+    timeout-minutes: 29
     env:
       DATABASE_URL: ${{ secrets.DATABASE_URL }}
       USER_TOKENS_JSON: ${{ secrets.USER_TOKENS_JSON }}
@@ -57,6 +57,13 @@ jobs:
         run: |
           python -m jobs.maintenance_guard
           python -m jobs.refresh_fundamentals
+      - name: Refresh ETF annual total expense ratios (weekly, SITCA)
+        timeout-minutes: 3
+        # Best-effort backfill: a source timeout must not skip the scan or LINE digest.
+        continue-on-error: true
+        run: |
+          python -m jobs.maintenance_guard
+          python -m jobs.refresh_etf_expense
       - name: Continue official historical prices (two months maximum)
         timeout-minutes: 1
         # Best-effort backfill: a source timeout must not skip the scan or LINE digest.

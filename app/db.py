@@ -167,7 +167,8 @@ def market_wide_keys():
     from app.providers.corporate_actions import CATALOG_FEEDS, catalog_key
     markets = ('TW', 'TWO')
     return ([prefix + market for prefix in ('fundamentals:index:', 'official:snapshot:', 'official:catalog:')
-             for market in markets] + [catalog_key(feed) for feed in CATALOG_FEEDS])
+             for market in markets] + [catalog_key(feed) for feed in CATALOG_FEEDS]
+            + ['etf:expense:TW'])
 
 
 def _shared_state(key):
