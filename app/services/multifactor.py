@@ -301,13 +301,15 @@ def _rating_keys(items,user):
 
 
 @calendar_snapshot
-def rated_many(items,user):
+def rated_many(items,user,config=None):
+    """Rate items with one read per 80 keys; config pins the strategy used
+    (callers that also hash or store it must rate with the same copy)."""
     from app.db import get_many
     keys=_rating_keys(items,user)
     # 30 candidates + private/shared rows exceed the database's 80-key bound.
     documents={}
     for offset in range(0,len(keys),80):documents.update(get_many(keys[offset:offset+80]))
-    c=documents.get('strategy:'+user,copy.deepcopy(DEFAULT))
+    c=config if config is not None else documents.get('strategy:'+user,copy.deepcopy(DEFAULT))
     return [rated(d,user,c,documents) for d in items]
 
 
