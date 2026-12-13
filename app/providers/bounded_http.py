@@ -8,6 +8,10 @@ class ResourceLimitError(RuntimeError):
     pass
 
 
+class MalformedJSONError(ValueError):
+    """The streamed answer is not a well-formed JSON array of objects."""
+
+
 class NoRecordsError(ResourceLimitError):
     """No complete record arrived. reason is the stop reason ('時間預算', '大小預算', '連線中斷'), or '' when the stream ended normally (empty array, empty body or unfinished first record)."""
     def __init__(self, message, reason=''):
@@ -21,21 +25,21 @@ def _extract(buffer, decoder, records, state):
         if not buffer:
             return buffer, state
         if state == 'closed':
-            raise ValueError('市場JSON陣列後有額外內容')
+            raise MalformedJSONError('市場JSON陣列後有額外內容')
         if buffer.startswith(']'):
             if state == 'item':
-                raise ValueError('市場JSON陣列末尾有多餘逗號')
+                raise MalformedJSONError('市場JSON陣列末尾有多餘逗號')
             state = 'closed'
             buffer = buffer[1:]
             continue
         if state == 'separator':
             if not buffer.startswith(','):
-                raise ValueError('市場JSON紀錄缺少分隔逗號')
+                raise MalformedJSONError('市場JSON紀錄缺少分隔逗號')
             state = 'item'
             buffer = buffer[1:]
             continue
         if not buffer.startswith('{'):
-            raise ValueError('市場資料必須為JSON物件陣列')
+            raise MalformedJSONError('市場資料必須為JSON物件陣列')
         try:
             item, end = decoder.raw_decode(buffer)
         except json.JSONDecodeError:
@@ -76,7 +80,7 @@ def fetch_json(url, params=None, *, max_bytes=131072, seconds=6, array=False, he
                         buffer = buffer.lstrip()
                         if buffer:
                             if not buffer.startswith('['):
-                                raise ValueError('市場來源未回傳JSON陣列')
+                                raise MalformedJSONError('市場來源未回傳JSON陣列')
                             opened = True; buffer = buffer[1:]
                     if opened:
                         buffer, array_state = _extract(buffer, json_decoder, records, array_state)

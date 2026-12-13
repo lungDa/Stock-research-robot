@@ -444,3 +444,28 @@ def test_audit_cli_warns_when_unverified(monkeypatch, capsys):
     monkeypatch.setattr(app.db, 'get_many', lambda keys, **kw: {})
     runpy.run_module('jobs.v26_universe_audit', run_name='__main__')
     assert '::warning::全市場母體未通過核對' in capsys.readouterr().out
+
+
+def test_bare_value_error_from_fetcher_is_not_masked(store):
+    store['official:catalog:TWO'] = cached(age=2 * 86400)
+
+    def buggy(*args, **kwargs):
+        raise ValueError('programming error')
+    with pytest.raises(ValueError, match='programming error') as info:
+        catalog.refresh('TWO', now=NOW, fetcher=buggy, sleep=NO_SLEEP, clock=lambda: NOW)
+    assert type(info.value) is ValueError
+
+
+def test_bare_value_error_from_parser_is_not_masked(store, monkeypatch):
+    store['official:catalog:TWO'] = cached(age=2 * 86400)
+
+    def buggy(payload):
+        raise ValueError('parser bug')
+    monkeypatch.setattr(catalog, 'parse_companies', buggy)
+    with pytest.raises(ValueError, match='parser bug'):
+        catalog.refresh('TWO', now=NOW, fetcher=ok, sleep=NO_SLEEP, clock=lambda: NOW)
+
+
+def test_parse_errors_are_registry_data_errors():
+    with pytest.raises(catalog.RegistryDataError):
+        catalog.parse_companies([{'stock_id': '2330'}])

@@ -12,7 +12,8 @@ import threading
 import time
 import requests
 from app.db import get_many, put_many
-from app.providers.bounded_http import NoRecordsError, ResourceLimitError, fetch_json
+from app.providers.bounded_http import (MalformedJSONError, NoRecordsError,
+                                         ResourceLimitError, fetch_json)
 from app.services.market_coverage import REGISTRY_MAX_AGE, REGISTRY_SOURCES, registry
 
 ENDPOINTS = {
@@ -71,12 +72,12 @@ _MISSING = object()
 
 def parse_companies(payload):
     if not isinstance(payload, list) or not payload:
-        raise ValueError('官方公司名錄格式異常')
+        raise RegistryDataError('官方公司名錄格式異常')
     found = {}
     recognized = False
     for row in payload:
         if not isinstance(row, dict):
-            raise ValueError('公司名錄包含無效資料列')
+            raise RegistryDataError('公司名錄包含無效資料列')
         keys = set(row)
         if any(field in keys for field in CODE_FIELDS):
             recognized = True
@@ -87,10 +88,10 @@ def parse_companies(payload):
         name = next((str(row[key]).strip() for key in NAME_FIELDS
                      if row.get(key) not in (None, '')), '')
         if code in found and found[code]['name'] != name:
-            raise ValueError('官方公司名錄代號衝突')
+            raise RegistryDataError('官方公司名錄代號衝突')
         found[code] = {'kind': 'STOCK', 'name': name}
     if not recognized or not found:
-        raise ValueError('官方公司名錄缺少可辨識的公司代號')
+        raise RegistryDataError('官方公司名錄缺少可辨識的公司代號')
     return found
 
 
@@ -139,19 +140,14 @@ def _fetch_registry(market, fetcher, seconds, socket_timeout):
     try:
         payload = fetcher(ENDPOINTS[market], max_bytes=8 * 1024 * 1024,
                           seconds=seconds, array=True, socket_timeout=socket_timeout)
-    except (requests.RequestException, ResourceLimitError):
-        raise
-    except ValueError as exc:  # malformed JSON array from fetch_json
+    except (MalformedJSONError, UnicodeDecodeError) as exc:  # bad bytes or JSON shape
         raise RegistryDataError(str(exc)) from exc
     if not isinstance(payload, dict) or not isinstance(payload.get('records'), list):
         raise RegistryDataError('官方公司名錄回應格式異常')
     if payload.get('complete') is not True:
         raise IncompleteRegistry('官方公司名錄下載不完整，不得覆寫有效快取',
                                  payload.get('reason') or '')
-    try:
-        return parse_companies(payload['records'])
-    except ValueError as exc:
-        raise RegistryDataError(str(exc)) from exc
+    return parse_companies(payload['records'])
 
 
 def _download(market, fetcher, sleep, clock=time.monotonic, budget=MARKET_BUDGET_SECONDS):
