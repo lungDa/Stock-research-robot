@@ -137,14 +137,18 @@ def test_failed_batch_falls_back_to_rating_each_symbol(monkeypatch):
     assert '2330.TW' in single and pushes
 
 
-def test_database_error_in_batch_is_not_retried_per_symbol(monkeypatch):
-    from sqlalchemy.exc import OperationalError
+@pytest.mark.parametrize('error', ['operational', 'pool_timeout', 'deadline'])
+def test_database_error_in_batch_is_not_retried_per_symbol(monkeypatch, error):
+    from sqlalchemy.exc import OperationalError, TimeoutError as PoolTimeout
+    from app.db import DeadlineExceeded
+    exc = {'operational': OperationalError('select', {}, Exception('db down')),
+           'pool_timeout': PoolTimeout('pool exhausted'), 'deadline': DeadlineExceeded('late')}[error]
     _scenario(monkeypatch, 3)
     def down(items, user, config=None):
-        raise OperationalError('select', {}, Exception('db down'))
+        raise exc
     monkeypatch.setattr(notify, 'rated_many', down)
     monkeypatch.setattr(notify, 'rated', lambda *a: pytest.fail('must not retry per symbol'))
-    with pytest.raises(OperationalError):
+    with pytest.raises(type(exc)):
         notify.run()
 
 

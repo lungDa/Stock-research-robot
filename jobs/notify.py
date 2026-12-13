@@ -2,10 +2,10 @@
 import logging,time,uuid
 from datetime import datetime,timezone
 import requests
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import DBAPIError,TimeoutError as PoolTimeout
 from app.config import settings
 from app.services.accounts import can_use_personal
-from app.db import init_db,get,get_many,put,claim,shared_reads,market_wide_keys
+from app.db import init_db,get,get_many,put,claim,shared_reads,market_wide_keys,DeadlineExceeded
 from app.services.trading_calendar import calendar_snapshot
 from app.channels.line import quota,push
 from app.services.watchlist import subscribed,watches
@@ -35,7 +35,7 @@ def rate(quotes,user,config,timing):
         started=time.monotonic()
         try:
             for d,r in zip(quotes,rated_many(quotes,user,config)):results[id(d)]=r
-        except DBAPIError:
+        except (DBAPIError,PoolTimeout,DeadlineExceeded):
             raise  # a database fault would only repeat per symbol; fail as before
         except Exception:
             log.warning('批次評等失敗，改逐檔評等',exc_info=True)
