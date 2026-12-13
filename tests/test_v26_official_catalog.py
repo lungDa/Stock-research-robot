@@ -48,3 +48,88 @@ def test_truncated_registry_rejected(monkeypatch):
         catalog.refresh('TW', now=1800000000,
                         fetcher=lambda *args, **kwargs: {'records': [{'公司代號': '2330'}], 'complete': False})
     assert 'official:catalog:TW' not in writes
+
+
+def _registry(now, market='TWO', age=3600):
+    return {'at': now - age, 'source': catalog.ENDPOINTS[market],
+            'scope': 'OFFICIAL_COMPANY_REGISTRY', 'data': {'6488': {'kind': 'STOCK', 'name': '環球晶'}}}
+
+
+def test_timeout_retries_then_succeeds(monkeypatch):
+    import requests
+    writes = {}
+    monkeypatch.setattr(catalog, 'get', lambda key, default=None: {})
+    monkeypatch.setattr(catalog, 'put', lambda key, value: writes.update({key: value}))
+    calls, sleeps = [], []
+    def flaky(*args, **kwargs):
+        calls.append(kwargs.get('socket_timeout'))
+        if len(calls) < 3:
+            raise requests.ReadTimeout('slow')
+        return {'records': [{'公司代號': '6488', '公司名稱': '環球晶'}], 'complete': True}
+    result = catalog.refresh('TWO', now=1800000000, fetcher=flaky, sleep=sleeps.append)
+    assert result['status'] == 'updated'
+    assert len(calls) == 3 and calls[0] == catalog.SOCKET_TIMEOUT
+    assert sleeps == list(catalog.BACKOFF_SECONDS)
+
+
+def test_contract_error_is_not_retried(monkeypatch):
+    monkeypatch.setattr(catalog, 'get', lambda key, default=None: {})
+    monkeypatch.setattr(catalog, 'put', lambda key, value: None)
+    calls = []
+    def bad(*args, **kwargs):
+        calls.append(1)
+        return {'records': [{'stock_id': '2330'}], 'complete': True}
+    with pytest.raises(ValueError):
+        catalog.refresh('TW', now=1800000000, fetcher=bad, sleep=lambda s: None)
+    assert calls == [1]
+
+
+def test_retry_stops_at_market_budget(monkeypatch):
+    import requests
+    monkeypatch.setattr(catalog, 'get', lambda key, default=None: {})
+    monkeypatch.setattr(catalog, 'put', lambda key, value: None)
+    ticks = iter([0, catalog.MARKET_BUDGET_SECONDS])
+    calls = []
+    def slow(*args, **kwargs):
+        calls.append(1)
+        raise requests.ConnectTimeout('down')
+    with pytest.raises(requests.ConnectTimeout):
+        catalog._download('TWO', slow, lambda s: None, clock=lambda: next(ticks))
+    assert calls == [1]
+
+
+def test_run_keeps_stale_cache_when_one_market_times_out(monkeypatch):
+    import requests
+    now = 1800000000
+    store = {'official:catalog:TWO': _registry(now, age=2 * 86400)}
+    monkeypatch.setattr(catalog, 'get', lambda key, default=None: store.get(key, default))
+    def refresher(market, now):
+        if market == 'TWO':
+            raise requests.ReadTimeout('slow')
+        return {'market': 'TW', 'status': 'updated', 'count': 1092}
+    results = catalog.run(now=now, refresher=refresher)
+    assert results[0]['status'] == 'updated'
+    assert results[1]['status'] == 'stale_cache' and results[1]['error'] == 'ReadTimeout'
+    assert results[1]['age_hours'] == 48.0
+
+
+def test_run_fails_without_acceptable_cache(monkeypatch):
+    import requests
+    now = 1800000000
+    store = {'official:catalog:TWO': _registry(now, age=catalog.STALE_OK_SECONDS + 1)}
+    monkeypatch.setattr(catalog, 'get', lambda key, default=None: store.get(key, default))
+    def refresher(market, now):
+        if market == 'TWO':
+            raise requests.ReadTimeout('slow')
+        return {'market': 'TW', 'status': 'updated', 'count': 1092}
+    with pytest.raises(RuntimeError, match='TWO'):
+        catalog.run(now=now, refresher=refresher)
+
+
+def test_cache_with_wrong_source_or_empty_data_not_usable():
+    now = 1800000000
+    wrong = dict(_registry(now), source='https://example.invalid')
+    empty = dict(_registry(now), data={})
+    assert catalog.usable_cache('TWO', now, wrong) is None
+    assert catalog.usable_cache('TWO', now, empty) is None
+    assert catalog.usable_cache('TWO', now, _registry(now)) == 3600
