@@ -8,21 +8,28 @@ permissions:
 jobs:
   probe:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
-      - name: Probe
+      - name: Probe XBRL bulk
         run: |
           set +e
           UA='Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36'
           mkdir -p out
-          curl -sS -A "$UA" --max-time 60 https://mopsov.twse.com.tw/mops/web/t203sb02 -o out/t203sb02.html; echo "page rc=$?"
-          head -c 300 out/t203sb02.html; echo
-          grep -io '<form[^>]*>\|<input[^>]*>\|onclick="[^"]*"\|href="[^"]*"\|function [a-zA-Z_]*([^)]*)\|\.zip[^"]*\|server-java[^"'"'"' ]*' out/t203sb02.html | sort | uniq -c | head -120
-          grep -n -i 'zip\|download\|FileDown' out/t203sb02.html | head -60
-          curl -sS -A "$UA" --max-time 60 -o out/mi.json "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX?date=20241231&type=ALLBUT0999&response=json"; echo "mi rc=$?"
-          head -c 600 out/mi.json; echo
-          python3 -c "import json;d=json.load(open('out/mi.json'));print([ (t.get('title'),len(t.get('data',[])),t.get('fields')) for t in d.get('tables',[])])"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: probe
-          path: out
+          for Y in 2024 2022; do
+            date
+            curl -sS -A "$UA" --max-time 900 -D out/h$Y.txt -o /tmp/x$Y.zip "https://mopsov.twse.com.tw/server-java/FileDownLoad?step=9&functionName=show_file2&fileName=tifrs-${Y}Q4.zip&filePath=/ifrs/${Y}/"; echo "rc=$?"
+            date; cat out/h$Y.txt; ls -la /tmp/x$Y.zip; file /tmp/x$Y.zip
+            unzip -l /tmp/x$Y.zip | head -15; unzip -l /tmp/x$Y.zip | tail -3
+            unzip -l /tmp/x$Y.zip | awk '{print $4}' | sed 's/.*\///' | cut -d- -f1-5 | head -3
+          done
+          mkdir -p /tmp/u && cd /tmp/u && unzip -q /tmp/x2024.zip
+          find . -type f | head -5; find . -type f | wc -l
+          F=$(find . -type f -name '*2330*' | head -3); echo "$F"
+          for f in $F; do
+            ls -la $f
+            grep -o '<[a-zA-Z-]*:\(CashFlowsFromUsedInOperatingActivities\|PurchaseOfPropertyPlantAndEquipment\|AcquisitionOfPropertyPlantAndEquipment\|NetCashFlowsFromUsedInOperatingActivities\)[^>]*>[^<]*' $f | head -20
+            grep -o '<xbrli:context id="[^"]*">.\{0,400\}' $f | head -8
+          done
+          cd /tmp/u; F1=$(find . -type f | head -400 | tail -1); echo "== $F1"; grep -o '<[a-zA-Z-]*:[A-Za-z]*\(PropertyPlant\|OperatingActivities\)[A-Za-z]*[^>]*>[^<]*' $F1 | head -20
+          cd /tmp/u; for p in CashFlowsFromUsedInOperatingActivities PurchaseOfPropertyPlantAndEquipment AcquisitionOfPropertyPlantAndEquipment; do echo "$p: $(grep -l ":$p" -r . | wc -l)"; done
+          cd /tmp/u; grep -ho '<[a-zA-Z-]*:[A-Za-z]*PropertyPlantAndEquipment[A-Za-z]*' -r . | sort | uniq -c | sort -rn | head -15
