@@ -28,7 +28,7 @@ def test_listed_key_is_fetched_once_and_each_read_is_a_fresh_object():
     assert second == third == {'2330': {'fields': {'eps': 1}}}
     assert second is not third
     assert len(seen) == 1
-    assert stats == {'hits': 2, 'fetched': 1, 'fetched_bytes': len(db.json.dumps({'2330': {'fields': {'eps': 1}}}, ensure_ascii=False))}
+    assert stats == {'hits': 2, 'fetched': 1, 'fetched_bytes': len(db.json.dumps({'2330': {'fields': {'eps': 1}}}, ensure_ascii=False).encode())}
 
 
 def test_unlisted_keys_are_always_read_from_the_database():
@@ -40,16 +40,14 @@ def test_unlisted_keys_are_always_read_from_the_database():
     assert stats['fetched'] == 0 and stats['hits'] == 0
 
 
-def test_missing_key_is_remembered_and_default_is_returned():
-    seen, stop = _count_selects()
-    try:
-        with shared_reads(['corporate:catalog:X']):
-            assert get('corporate:catalog:X', {}) == {}
-            assert get('corporate:catalog:X') is None
-            assert get_many(['corporate:catalog:X']) == {}
-    finally:
-        stop()
-    assert len(seen) == 1
+def test_missing_key_is_read_again_so_another_jobs_write_is_seen():
+    with shared_reads(['corporate:catalog:X']) as stats:
+        assert get('corporate:catalog:X', {}) == {}
+        assert get_many(['corporate:catalog:X']) == {}
+        _write_elsewhere('corporate:catalog:X', {'status': 'ok'})
+        assert get('corporate:catalog:X') == {'status': 'ok'}
+        assert get_many(['corporate:catalog:X']) == {'corporate:catalog:X': {'status': 'ok'}}
+    assert stats['fetched'] == 1 and stats['hits'] == 1
 
 
 def test_get_many_mixes_cached_and_uncached_keys():
@@ -65,7 +63,8 @@ def test_get_many_mixes_cached_and_uncached_keys():
 def test_every_write_path_drops_the_shared_copy():
     key = 'official:snapshot:TW'
     with shared_reads([key]):
-        assert get(key) is None
+        put(key, {'v': 0})
+        assert get(key) == {'v': 0}
         put(key, {'v': 1})
         assert get(key) == {'v': 1}
         put_many({key: {'v': 2}})
@@ -209,3 +208,33 @@ def test_quote_and_rating_are_unchanged_and_need_far_fewer_reads(taiwan_market, 
     assert comparable(sharing) == comparable(plain)
     assert all(item['adjustment_status'] == 'verified' for item in sharing)
     assert shared_reads_count * 2 < plain_reads
+
+
+def test_catalog_reader_sees_a_catalog_written_during_the_run():
+    import time
+    from app.providers import taiwan_official
+    with shared_reads(db.market_wide_keys()):
+        assert taiwan_official.catalog('TW') == {}
+        _write_elsewhere('official:catalog:TW', {'at': time.time(), 'data': {'2330': {'name': '台積電'}}})
+        assert taiwan_official.catalog('TW') == {'2330': {'name': '台積電'}}
+
+
+def test_snapshot_needing_evening_refresh_re_checks_the_database_first(monkeypatch):
+    import time
+    from app.providers import taiwan_official
+    stale_at = time.time() - 600
+    monkeypatch.setattr(taiwan_official, 'needs_evening_refresh', lambda at, day: at <= stale_at)
+    put('official:snapshot:TW', {'at': stale_at, 'data': {'2330': {'date': '2026-12-10', 'close': 1}}})
+    calls = []
+    def loader():
+        calls.append(1)
+        return {'2330': {'date': '2026-12-11', 'close': 9}}
+    with shared_reads(db.market_wide_keys()):
+        assert get('official:snapshot:TW')['at'] == stale_at
+        _write_elsewhere('official:snapshot:TW', {'at': time.time(), 'data': {'2330': {'date': '2026-12-11', 'close': 2}}})
+        assert taiwan_official.cached('snapshot:TW', 3600, loader)['2330']['close'] == 2
+        # Same refresh rule still downloads when nobody else has refreshed.
+        _write_elsewhere('official:snapshot:TW', {'at': stale_at, 'data': {'2330': {'date': '2026-12-10', 'close': 1}}})
+        db.forget_shared(['official:snapshot:TW'])
+        assert taiwan_official.cached('snapshot:TW', 3600, loader)['2330']['close'] == 9
+    assert calls == [1]

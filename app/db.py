@@ -141,7 +141,7 @@ def shared_reads(keys):
 
     Only the exact ``keys`` given are kept, as the stored JSON
     text: every read still decodes a fresh object, so callers that change what
-    they read cannot affect each other. A missing key is remembered as missing.
+    they read cannot affect each other. A missing key is read again every time.
     Any write through this module drops the written keys. Yields counters for
     the job log.
 
@@ -176,9 +176,13 @@ def _shared_state(key):
 
 
 def _remember(state, key, payload):
+    # A missing document is not remembered: another job may create it during
+    # this run, and readers treat "missing" as a reason to wait or download.
+    if payload is None:
+        return
     state['payloads'][key] = payload
     state['stats']['fetched'] += 1
-    state['stats']['fetched_bytes'] += len(payload or '')
+    state['stats']['fetched_bytes'] += len(payload.encode())
 
 
 def forget_shared(keys):
@@ -206,8 +210,7 @@ def get(key,default=None):
     state=_shared_state(key)
     if state is not None and key in state['payloads']:
         state['stats']['hits']+=1
-        payload=state['payloads'][key]
-        return json.loads(payload) if payload is not None else default
+        return json.loads(state['payloads'][key])
     with Session() as s:
         row=s.get(Document,key)
         payload=row.payload if row else None
@@ -234,8 +237,7 @@ def get_many(keys, timeout_seconds=None):
     for key, state in states.items():
         if state is not None and key in state['payloads']:
             state['stats']['hits'] += 1
-            if state['payloads'][key] is not None:
-                out[key] = json.loads(state['payloads'][key])
+            out[key] = json.loads(state['payloads'][key])
     wanted = [key for key, state in states.items() if state is None or key not in state['payloads']]
     if not wanted:
         return out
