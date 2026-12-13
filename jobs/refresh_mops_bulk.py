@@ -696,6 +696,9 @@ def main():
         from datetime import date
         store = MemoryDB()
         reports = set(filter(None, args.reports.split(','))) or None
+        unknown = (reports or set()) - {r for r, _, _ in plan(date.today().year)}
+        if unknown:
+            parser.error(f'unknown report(s): {",".join(sorted(unknown))}')
         result = run(seconds=args.seconds, max_requests=args.max_requests, db=store.as_db(),
                      today=date.today(), allowed=_AllCodes(), reports=reports)
         result['dry_run'] = dry_run_summary(store, HISTORY_YEARS, today=date.today())
