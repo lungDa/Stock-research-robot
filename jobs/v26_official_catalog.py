@@ -44,18 +44,29 @@ def put(key, value):
     put_many({key: value}, timeout_seconds=DB_SECONDS)
 
 
-class IncompleteRegistry(ValueError):
-    """Some records arrived but the array did not finish (cut or over budget)."""
+class RegistryDataError(ValueError):
+    """The official answer arrived but is not a usable registry."""
+
+
+class IncompleteRegistry(RegistryDataError):
+    """Some records arrived but the array did not finish; reason says why."""
+    def __init__(self, message, reason=''):
+        super().__init__(message)
+        self.reason = reason
 
 
 class DownloadTimeout(TimeoutError):
-    """The attempt did not return before its wall-clock limit."""
+    """The attempt did not finish before the market's absolute deadline."""
 
 
 # Errors meaning "this download failed"; only these may fall back to the
-# previous registry. Database and programming errors keep failing loudly.
-DOWNLOAD_ERRORS = (requests.RequestException, ResourceLimitError, ValueError,
-                   TimeoutError, ConnectionError)
+# previous registry. Database and programming errors (including a bare
+# ValueError) keep failing loudly.
+DOWNLOAD_ERRORS = (requests.RequestException, ResourceLimitError,
+                   RegistryDataError, TimeoutError, ConnectionError)
+# fetch_json reasons that a later attempt can plausibly fix.
+RETRY_REASONS = ('時間預算', '連線中斷')
+_MISSING = object()
 
 
 def parse_companies(payload):
@@ -87,22 +98,23 @@ def _transient(exc):
     if isinstance(exc, requests.HTTPError):
         status = getattr(getattr(exc, 'response', None), 'status_code', None)
         return status == 429 or (isinstance(status, int) and 500 <= status < 600)
-    if isinstance(exc, NoRecordsError):
-        # Time budget or a cut connection may recover; an empty array or the
-        # fixed size cap will not.
-        return exc.reason in ('時間預算', '連線中斷')
-    if isinstance(exc, ResourceLimitError):
-        return False  # e.g. redirect / non-200 answer
+    if isinstance(exc, (NoRecordsError, IncompleteRegistry)):
+        # Only the time budget or a cut stream may recover. Empty answers,
+        # an unfinished first record and the fixed size cap will not.
+        return exc.reason in RETRY_REASONS
+    if isinstance(exc, (ResourceLimitError, RegistryDataError, DownloadTimeout)):
+        return False  # redirect / non-200, bad data, or no time left
     return isinstance(exc, (requests.Timeout, requests.ConnectionError,
                             requests.exceptions.ChunkedEncodingError,
-                            IncompleteRegistry, TimeoutError, ConnectionError))
+                            TimeoutError, ConnectionError))
 
 
-def _bounded_call(fn, seconds):
-    """Run fn in a daemon thread and give up after seconds (wall clock).
+def _bounded_call(fn, deadline, clock):
+    """Run fn in a daemon thread and stop waiting at the absolute deadline.
 
     The thread only downloads and parses and never touches the database, so an
-    abandoned attempt cannot write anything; the process exits without it.
+    abandoned attempt cannot write anything. Returns (worker, value); the
+    caller must not start another attempt while an abandoned worker lives.
     """
     box = {}
 
@@ -113,12 +125,33 @@ def _bounded_call(fn, seconds):
             box['error'] = exc
     worker = threading.Thread(target=target, daemon=True)
     worker.start()
-    worker.join(max(0.0, seconds))
+    worker.join(max(0.0, deadline - clock()))
     if worker.is_alive():
         raise DownloadTimeout('官方公司名錄下載超過時間上限')
     if 'error' in box:
         raise box['error']
+    if clock() > deadline:
+        raise DownloadTimeout('官方公司名錄下載完成時已超過時間上限')
     return box['value']
+
+
+def _fetch_registry(market, fetcher, seconds, socket_timeout):
+    try:
+        payload = fetcher(ENDPOINTS[market], max_bytes=8 * 1024 * 1024,
+                          seconds=seconds, array=True, socket_timeout=socket_timeout)
+    except (requests.RequestException, ResourceLimitError):
+        raise
+    except ValueError as exc:  # malformed JSON array from fetch_json
+        raise RegistryDataError(str(exc)) from exc
+    if not isinstance(payload, dict) or not isinstance(payload.get('records'), list):
+        raise RegistryDataError('官方公司名錄回應格式異常')
+    if payload.get('complete') is not True:
+        raise IncompleteRegistry('官方公司名錄下載不完整，不得覆寫有效快取',
+                                 payload.get('reason') or '')
+    try:
+        return parse_companies(payload['records'])
+    except ValueError as exc:
+        raise RegistryDataError(str(exc)) from exc
 
 
 def _download(market, fetcher, sleep, clock=time.monotonic, budget=MARKET_BUDGET_SECONDS):
@@ -130,27 +163,21 @@ def _download(market, fetcher, sleep, clock=time.monotonic, budget=MARKET_BUDGET
                 raise DownloadTimeout('官方公司名錄剩餘時間不足')
             seconds = min(ATTEMPT_SECONDS, remaining)
             socket_timeout = tuple(min(part, seconds) for part in SOCKET_TIMEOUT)
-
-            def attempt_once():
-                payload = fetcher(ENDPOINTS[market], max_bytes=8 * 1024 * 1024,
-                                  seconds=seconds, array=True,
-                                  socket_timeout=socket_timeout)
-                if not isinstance(payload, dict) or payload.get('complete') is not True:
-                    raise IncompleteRegistry('官方公司名錄下載不完整，不得覆寫有效快取')
-                return parse_companies(payload.get('records'))
-            # Small slack over the soft budget so fetch_json can stop itself.
-            return _bounded_call(attempt_once, min(seconds + 2, remaining))
+            return _bounded_call(
+                lambda: _fetch_registry(market, fetcher, seconds, socket_timeout),
+                deadline, clock)
         except Exception as exc:
             wait = BACKOFF_SECONDS[min(attempt, len(BACKOFF_SECONDS) - 1)]
+            # A timed-out worker may still be downloading: never overlap it.
             if (attempt + 1 >= ATTEMPTS or not _transient(exc)
                     or deadline - clock() - wait < 1):
                 raise
             sleep(wait)
 
 
-def usable_cache(market, now, old=None):
+def usable_cache(market, now, old=_MISSING):
     """Age in seconds of a cached registry the universe audit would accept."""
-    old = get('official:catalog:' + market, {}) if old is None else old
+    old = get('official:catalog:' + market, {}) if old is _MISSING else old
     if registry(old, market, now):
         return now - old['at']
     return None
@@ -170,15 +197,15 @@ def refresh(market, now=None, fetcher=fetch_json, sleep=time.sleep, clock=time.t
         record = {'at': finished, 'source': ENDPOINTS[market], 'data': data,
                   'scope': 'OFFICIAL_COMPANY_REGISTRY', 'complete': False}
         if not registry(record, market, finished):
-            raise ValueError('官方公司名錄未通過母體核對規則，保留舊快取')
+            raise RegistryDataError('官方公司名錄未通過母體核對規則，保留舊快取')
     except DOWNLOAD_ERRORS as exc:
         failed_at = max(now, clock())
         try:
             put('v26:catalog:error:' + market, {'at': failed_at, 'error': type(exc).__name__})
         except Exception:
             pass
-        # Re-check the old registry at the time of failure, not at start.
-        age = usable_cache(market, failed_at, old)
+        # Re-check the old registry after the error write, not at start.
+        age = usable_cache(market, max(failed_at, clock()), old)
         if age is None:
             raise
         return {'market': market, 'status': 'stale_cache', 'error': type(exc).__name__,

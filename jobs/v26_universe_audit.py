@@ -150,6 +150,6 @@ def _run_audit():
 if __name__ == '__main__':
     result = run()
     if not result.get('verified'):
-        print('::warning::全市場母體未通過核對，續補只會處理追蹤或指定標的：'
+        print('::warning::全市場母體未通過核對，無法使用已驗證的普通股清單；各續補工作依自身規則降級或停止：'
               + '；'.join(result.get('issue_samples', [])[:5]))
     print(result)

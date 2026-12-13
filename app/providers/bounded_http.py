@@ -9,7 +9,7 @@ class ResourceLimitError(RuntimeError):
 
 
 class NoRecordsError(ResourceLimitError):
-    """No complete record arrived; reason says why ('' means an empty array)."""
+    """No complete record arrived. reason is the stop reason ('時間預算', '大小預算', '連線中斷'), or '' when the stream ended normally (empty array, empty body or unfinished first record)."""
     def __init__(self, message, reason=''):
         super().__init__(message)
         self.reason = reason

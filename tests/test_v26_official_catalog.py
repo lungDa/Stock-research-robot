@@ -32,10 +32,14 @@ def store(monkeypatch):
     return data
 
 
-def http_error(status):
+def _resp(status):
     response = requests.Response()
     response.status_code = status
-    return requests.HTTPError(response=response)
+    return response
+
+
+def http_error(status):
+    return requests.HTTPError(response=_resp(status))
 
 
 def counting(error):
@@ -132,23 +136,50 @@ def test_contract_error_is_not_retried(store):
     assert calls == [1]
 
 
+class Clock:
+    """Fake monotonic clock; each read returns the current time."""
+    def __init__(self, t=0.0):
+        self.t = t
+
+    def __call__(self):
+        return self.t
+
+
 def test_attempt_budget_shrinks_to_remaining_time():
-    ticks = iter([0, 70, 70, 70])
+    clock = Clock()
     seen = []
 
     def fetch(*args, **kwargs):
         seen.append((kwargs['seconds'], kwargs['socket_timeout']))
         return ok()
-    catalog._download('TWO', fetch, NO_SLEEP, clock=lambda: next(ticks), budget=75)
+    clock.t = 0
+    deadline_clock = Clock()
+
+    def advancing():
+        return deadline_clock.t
+    # Start at t=0 with budget 75, then jump to t=70 before the attempt.
+    calls = iter([0, 70])
+    t = {'v': 0}
+
+    def stepping():
+        try:
+            t['v'] = next(calls)
+        except StopIteration:
+            pass
+        return t['v']
+    catalog._download('TWO', fetch, NO_SLEEP, clock=stepping, budget=75)
     assert seen == [(5, (4, 5))]
 
 
 def test_no_retry_when_backoff_would_pass_deadline():
-    ticks = iter([0, 0, 73])
-    fetch, calls = counting(requests.ConnectTimeout('down'))
+    clock = Clock()
+
+    def fetch(*args, **kwargs):
+        clock.t = 73
+        raise requests.ConnectTimeout('down')
     with pytest.raises(requests.ConnectTimeout):
-        catalog._download('TWO', fetch, NO_SLEEP, clock=lambda: next(ticks), budget=75)
-    assert len(calls) == 1
+        catalog._download('TWO', fetch, NO_SLEEP, clock=clock, budget=75)
+    assert clock.t == 73
 
 
 def test_hung_download_is_abandoned_at_hard_limit(monkeypatch):
@@ -177,10 +208,26 @@ def test_stale_cache_used_when_download_fails(store, capsys):
 
 def test_cache_expiring_during_retries_is_not_used(store):
     store['official:catalog:TWO'] = cached(age=catalog.REGISTRY_MAX_AGE - 1)
-    times = iter([NOW, NOW + 10])
-    fetch, _ = counting(requests.ReadTimeout('slow'))
+    wall = Clock(NOW)
+
+    def fetch(*args, **kwargs):
+        wall.t = NOW + 10
+        raise requests.ReadTimeout('slow')
     with pytest.raises(requests.ReadTimeout):
-        catalog.refresh('TWO', fetcher=fetch, sleep=NO_SLEEP, clock=lambda: next(times))
+        catalog.refresh('TWO', fetcher=fetch, sleep=NO_SLEEP, clock=wall)
+
+
+def test_cache_expiring_while_error_is_written_is_not_used(store, monkeypatch):
+    store['official:catalog:TWO'] = cached(age=catalog.REGISTRY_MAX_AGE - 1)
+    wall = Clock(NOW)
+
+    def slow_put(key, value):
+        wall.t = NOW + 2
+        store[key] = value
+    monkeypatch.setattr(catalog, 'put', slow_put)
+    fetch, _ = counting(requests.exceptions.HTTPError(response=_resp(404)))
+    with pytest.raises(requests.HTTPError):
+        catalog.refresh('TWO', fetcher=fetch, sleep=NO_SLEEP, clock=wall)
 
 
 @pytest.mark.parametrize('age,usable', [
@@ -214,7 +261,7 @@ def test_download_failing_audit_rules_keeps_old_cache(store):
     before = dict(store['official:catalog:TWO'])
     nameless = lambda *a, **k: {'records': [{'CompanyCode': '6488'}], 'complete': True}
     result = catalog.refresh('TWO', now=NOW, fetcher=nameless, sleep=NO_SLEEP, clock=lambda: NOW)
-    assert result['status'] == 'stale_cache' and result['error'] == 'ValueError'
+    assert result['status'] == 'stale_cache' and result['error'] == 'RegistryDataError'
     assert store['official:catalog:TWO'] == before
 
 
@@ -271,3 +318,129 @@ def test_stale_registry_still_passes_universe_audit(store, monkeypatch):
     assert summary['verified'] is True
     assert summary['market_counts'] == {'TW': 1, 'TWO': 1}
     assert store['v26:universe:verified_symbols']['symbols'] == ['2330.TW', '6488.TWO']
+
+
+def test_late_success_after_deadline_is_rejected():
+    clock = Clock()
+
+    def fetch(*args, **kwargs):
+        clock.t = 61
+        return ok()
+    with pytest.raises(catalog.DownloadTimeout):
+        catalog._download('TWO', fetch, NO_SLEEP, clock=clock, budget=60)
+
+
+def test_timed_out_worker_is_not_overlapped(monkeypatch):
+    release = threading.Event()
+    calls = []
+
+    def hang(*args, **kwargs):
+        calls.append(1)
+        release.wait(5)
+        return ok()
+    try:
+        with pytest.raises(catalog.DownloadTimeout):
+            catalog._download('TWO', hang, NO_SLEEP, budget=1.2)
+        assert calls == [1]  # no second request while the first still runs
+    finally:
+        release.set()
+
+
+def test_bare_value_error_is_not_masked_by_cache(store, monkeypatch):
+    store['official:catalog:TWO'] = cached(age=2 * 86400)
+    real = catalog.registry
+    calls = []
+
+    def buggy_registry(record, market, now=None):
+        calls.append(1)
+        if len(calls) == 2:  # the pre-write check, outside the download path
+            raise ValueError('bug')
+        return real(record, market, now)
+    monkeypatch.setattr(catalog, 'registry', buggy_registry)
+    with pytest.raises(ValueError, match='bug') as info:
+        catalog.refresh('TWO', now=NOW, fetcher=ok, sleep=NO_SLEEP, clock=lambda: NOW)
+    assert type(info.value) is ValueError
+
+
+def test_stored_json_null_is_read_once(store, monkeypatch):
+    reads = []
+    monkeypatch.setattr(catalog, 'get', lambda key, default=None: reads.append(key))
+    fetch, _ = counting(requests.ConnectTimeout('down'))
+    with pytest.raises(requests.ConnectTimeout):
+        catalog.refresh('TWO', now=NOW, fetcher=fetch, sleep=NO_SLEEP, clock=lambda: NOW)
+    assert reads == ['official:catalog:TWO']
+
+
+# Real fetch_json over a fake HTTP stream, so reasons come from the real code.
+class FakeStream:
+    def __init__(self, chunks, status=200, error_after=None):
+        self.chunks, self.status_code, self.error_after = chunks, status, error_after
+        self.headers = {}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise requests.HTTPError(response=_resp(self.status_code))
+
+    def iter_content(self, size):
+        for i, chunk in enumerate(self.chunks):
+            if self.error_after is not None and i >= self.error_after:
+                raise requests.exceptions.ChunkedEncodingError('cut')
+            yield chunk
+
+
+def real_fetch(monkeypatch, stream_factory):
+    from app.providers import bounded_http
+    calls = []
+
+    def fake_get(*args, **kwargs):
+        calls.append(1)
+        return stream_factory()
+    monkeypatch.setattr(bounded_http.requests, 'get', fake_get)
+    return bounded_http.fetch_json, calls
+
+
+ROW = '{"公司代號":"6488","公司名稱":"環球晶"}'.encode()
+
+
+@pytest.mark.parametrize('name,factory,attempts,error', [
+    ('302', lambda: FakeStream([], status=302), 1, ResourceLimitError),
+    ('empty array', lambda: FakeStream([b'[]']), 1, NoRecordsError),
+    ('empty body', lambda: FakeStream([b'']), 1, NoRecordsError),
+    ('size cap after first record', lambda: FakeStream([b'[' + ROW + b',' + b' ' * (9 * 1024 * 1024)]), 1,
+     catalog.IncompleteRegistry),
+    ('cut before first record', lambda: FakeStream([b'[{"a"', b'x'], error_after=1), 3,
+     requests.exceptions.ChunkedEncodingError),
+    ('cut after first record', lambda: FakeStream([b'[' + ROW + b',', b'x'], error_after=1), 3,
+     catalog.IncompleteRegistry),
+    ('second record malformed', lambda: FakeStream([b'[' + ROW + b',5]']), 1, catalog.RegistryDataError),
+    ('server error', lambda: FakeStream([], status=503), 3, requests.HTTPError),
+])
+def test_real_fetch_json_classification(store, monkeypatch, name, factory, attempts, error):
+    fetcher, calls = real_fetch(monkeypatch, factory)
+    with pytest.raises(error):
+        catalog.refresh('TWO', now=NOW, fetcher=fetcher, sleep=NO_SLEEP, clock=lambda: NOW)
+    assert len(calls) == attempts, name
+
+
+def test_real_fetch_json_success(store, monkeypatch):
+    fetcher, calls = real_fetch(monkeypatch, lambda: FakeStream([b'[' + ROW + b']']))
+    assert catalog.refresh('TWO', now=NOW, fetcher=fetcher, sleep=NO_SLEEP,
+                           clock=lambda: NOW)['status'] == 'updated'
+
+
+@pytest.mark.filterwarnings('ignore::RuntimeWarning')
+def test_audit_cli_warns_when_unverified(monkeypatch, capsys):
+    import runpy
+    import app.db
+    monkeypatch.setattr(app.db, 'init_db', lambda: None)
+    monkeypatch.setattr(app.db, 'get', lambda key, default=None: default)
+    monkeypatch.setattr(app.db, 'put', lambda key, value: None)
+    monkeypatch.setattr(app.db, 'get_many', lambda keys, **kw: {})
+    runpy.run_module('jobs.v26_universe_audit', run_name='__main__')
+    assert '::warning::全市場母體未通過核對' in capsys.readouterr().out

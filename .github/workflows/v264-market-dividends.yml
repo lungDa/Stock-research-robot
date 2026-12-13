@@ -31,6 +31,7 @@ jobs:
         timeout-minutes: 4
         run: python -m jobs.v26_official_catalog
       - name: Verify official ordinary-stock universe
+        timeout-minutes: 2
         run: python -m jobs.v26_universe_audit
       # Repeat cursor batches until the source cools down or 7 minutes pass.
       - name: Scan verified ordinary-stock batches (looped)
