@@ -1,22 +1,27 @@
 """Fill annual EPS, ROE, revenue and cash dividends for the whole market from
-MOPS summary reports (one request per report, market and year).
+MOPS summary reports (one request per report, market and year), free cash
+flow inputs from the MOPS XBRL bulk archive (one ~130 MB zip per year), and
+fiscal-year cash yields from resolved dividends and year-end exchange closes.
 
 Per-stock MOPSFIN backfills are capped at 48 requests a Taipei day; one summary
 request here covers ~1,000 companies. Values are only *filled* into
 ``financial:official:<symbol>`` rows: an existing official value is never
 overwritten, and disagreements are counted for review instead.
 
-Usage: python -m jobs.refresh_mops_bulk [--seconds 600] [--max-requests 60]
+Usage: python -m jobs.refresh_mops_bulk [--seconds 1200] [--max-requests 60]
 """
 import argparse
 import copy
 import json
 import time
+import zipfile
 from datetime import datetime, timezone
 
 import requests
 
 from app.providers import mops_bulk as mb
+from app.providers import mops_xbrl as mx
+from app.providers import year_end_close as yc
 
 STATE_KEY = 'mops_bulk:state'
 COOLDOWN_KEY = 'mops_bulk:cooldown'
@@ -33,10 +38,31 @@ MIN_CODES = 200            # a market page lists ~800-1,100 companies
 MARKET_SHARE = 0.9         # share of listed codes that must belong to the market
 KEEP_SHARE = 0.8           # a new dividend page must list >=80% of the previous one's codes
 FRESH = {'recent': 3 * 86400, 'old': 30 * 86400}
-FIELDS = ('eps', 'roe_pct', 'revenue', 'cash_dividend_per_share')
+FIELDS = ('eps', 'roe_pct', 'revenue', 'cash_dividend_per_share', 'operating_cash_flow',
+          'capital_expenditure', 'cash_yield_pct')
 PROVENANCE = {'t163sb04': 'MOPS_bulk_t163sb04', 't51sb02': 'MOPS_bulk_t51sb02',
-              't05st09sub': 'MOPS_bulk_t05st09'}
+              't05st09sub': 'MOPS_bulk_t05st09', 'tifrs': 'MOPS_bulk_tifrs', 'yield': 'MOPS_bulk_yield'}
 SUFFIX = {'sii': 'TW', 'otc': 'TWO'}
+FCF_YEARS = 5
+YIELD_YEARS = 5
+PAIR = ('operating_cash_flow', 'capital_expenditure')
+# The field this job owns under each provenance; only those are ever revised or retracted.
+OWN = {'cash_dividend_per_share': PROVENANCE['t05st09sub'], 'cash_yield_pct': PROVENANCE['yield'],
+       'operating_cash_flow': PROVENANCE['tifrs'], 'capital_expenditure': PROVENANCE['tifrs']}
+YIELD_BASIS = 'resolved_fiscal_year_dividend / unadjusted_year_end_close'
+# Each source host cools down on its own, so a blocked exchange never stops MOPS.
+COOLDOWNS = {'mops': COOLDOWN_KEY, 'twse': COOLDOWN_KEY + ':twse', 'tpex': COOLDOWN_KEY + ':tpex'}
+# Time kept free before a request starts: the request itself plus the write phase.
+RESERVE = {'tifrs': mx.MAX_SECONDS + mx.PARSE_SECONDS, 'close': yc.MAX_SECONDS * 2}
+XBRL_MATCH_SHARE = 0.5     # a yearly archive must cover at least half of the verified universe
+CLOSE_SHARE = 0.8          # share of a close page's codes that must belong to the market
+CLOSE_SCHEMA = 1
+
+
+def source_of(report, market):
+    if report == 'close':
+        return 'twse' if market == 'sii' else 'tpex'
+    return 'mops'
 # Snapshots written before the store-time checks (year binding, market and
 # size checks) carry no schema and are never replayed or used as a baseline.
 SCHEMA = 2
@@ -52,6 +78,11 @@ def plan(today_year):
                 # Ratios first: their caption names the year that binds the income page.
                 jobs += [('t51sb02', market, year), ('t163sb04', market, year)]
             jobs.append(('t05st09sub', market, year))
+    for year in range(end, end - max(FCF_YEARS, YIELD_YEARS), -1):
+        if year > end - FCF_YEARS:
+            jobs.append(('tifrs', 'all', year))
+        if year > end - YIELD_YEARS:
+            jobs += [('close', 'sii', year), ('close', 'otc', year)]
     return jobs
 
 
@@ -61,12 +92,15 @@ def due(state, job, now, today_year):
         return now >= entry.get('next_attempt', 0)
     # The latest fiscal year keeps changing (annual reports in March, AGM
     # dividends until mid-year); older years only for restatements.
-    age = FRESH['recent'] if job[2] >= today_year - 2 else FRESH['old']
+    recent = job[2] >= today_year - 2 and job[0] != 'close'
+    if job[0] == 'tifrs':
+        recent = job[2] == today_year - 1
+    age = FRESH['recent'] if recent else FRESH['old']
     return now - entry.get('at', 0) >= age
 
 
-def source(report, year, unit, basis, as_of, **extra):
-    meta = {'url': mb.BASE + mb.PATHS[report], 'provenance': PROVENANCE[report], 'as_of': as_of,
+def source(report, year, unit, basis, as_of, url=None, **extra):
+    meta = {'url': url or mb.BASE + mb.PATHS[report], 'provenance': PROVENANCE[report], 'as_of': as_of,
             'period_start': f'{year}-01-01', 'period_end': f'{year}-12-31', 'unit': unit, 'basis': basis,
             'report': report}
     meta.update(extra)
@@ -75,6 +109,8 @@ def source(report, year, unit, basis, as_of, **extra):
 
 def snapshot_data(report, market, year, html):
     """Parse one page into the compact snapshot that is stored and replayed."""
+    if report in ('tifrs', 'close'):
+        return html   # already parsed by its provider
     if report == 't163sb04':
         return mb.parse_income(html, market, year)
     if report == 't51sb02':
@@ -85,7 +121,13 @@ def snapshot_data(report, market, year, html):
 
 
 def snapshot_codes(report, data):
-    return set(data['codes']) if report == 't05st09sub' else set(data)
+    if report == 't05st09sub':
+        return set(data['codes'])
+    if report == 'tifrs':
+        return set(data['pairs'])
+    if report == 'close':
+        return set(data['closes'])
+    return set(data)
 
 
 def accept(report, market, year, data, previous, ratios, allowed):
@@ -97,6 +139,30 @@ def accept(report, market, year, data, previous, ratios, allowed):
     codes = snapshot_codes(report, data)
     if len(codes) < MIN_CODES:
         return 'too few companies'
+    if report == 'tifrs':
+        # The archive also holds emerging-market and other filers, so the
+        # check is how much of the verified universe it covers, not the reverse.
+        if not isinstance(allowed, _AllCodes):
+            matched = sum(1 for c in codes if f'{c}.TW' in allowed or f'{c}.TWO' in allowed)
+            if matched < XBRL_MATCH_SHARE * len(allowed):
+                return f'archive covers too little of the universe ({matched}/{len(allowed)})'
+        if previous and isinstance(previous.get('pairs'), dict):
+            if len(codes) < KEEP_SHARE * len(previous['pairs']):
+                return 'archive shrank against the previous snapshot'
+        return None
+    if report == 'close':
+        day = str(data.get('date', ''))
+        if not (day.startswith(f'{year}-12-') and day >= f'{year}-12-20'):
+            return 'close date is not the year-end session'
+        # A short page would withdraw yields of every missing company.
+        if previous and isinstance(previous.get('closes'), dict):
+            if len(codes) < KEEP_SHARE * len(previous['closes']):
+                return 'close page shrank against the previous snapshot'
+        if not isinstance(allowed, _AllCodes):
+            inside = sum(1 for c in codes if f'{c}.{SUFFIX[market]}' in allowed)
+            if inside < CLOSE_SHARE * len(codes):
+                return f'companies do not match the market registry ({inside}/{len(codes)})'
+        return None
     if not isinstance(allowed, _AllCodes):
         suffix = SUFFIX[market]
         inside = sum(1 for c in codes if f'{c}.{suffix}' in allowed)
@@ -134,7 +200,19 @@ def observations(report, market, year, data, as_of):
             if row.get('roe_pct') is not None:
                 out[code] = {'roe_pct': (row['roe_pct'], source(report, year, 'PERCENT_POINTS',
                              'reported_annual_financial_analysis_ROE', as_of, market=market))}
-    else:
+    elif report == 'tifrs':
+        for code, row in data.get('pairs', {}).items():
+            common = dict(url=mx.url(year), filing=row['filing'], context=row['context'],
+                          statement_scope=row['scope'], industry=row['industry'])
+            out[code] = {
+                'operating_cash_flow': (row['ocf'], source(
+                    report, year, 'TWD', 'reported_full_year_cash_flow_statement', as_of,
+                    concept=mx.OCF.split(':', 1)[1], **common)),
+                'capital_expenditure': (row['capex'], source(
+                    report, year, 'TWD', 'reported_full_year_purchase_of_ppe', as_of,
+                    concept=mx.CAPEX[0].split(':', 1)[1], **common)),
+            }
+    elif report == 't05st09sub':
         for code, value in data.get('final', {}).items():
             out[code] = {'cash_dividend_per_share': (value['cash_per_share'], source(
                 report, year, 'TWD_PER_SHARE', 'resolved_cash_dividend_for_fiscal_year', as_of,
@@ -142,9 +220,132 @@ def observations(report, market, year, data, as_of):
     return out
 
 
+def yields(market, year, dividend, close):
+    """{code: {'cash_yield_pct': (value, source)}} from one fiscal year's resolved
+    dividends and that calendar year's last-session closes (same market)."""
+    out = {}
+    closes = close['data']['closes']
+    day = close['data']['date']
+    for code, value in dividend['data'].get('final', {}).items():
+        price = closes.get(code)
+        cps = value.get('cash_per_share')
+        if type(price) not in (int, float) or price <= 0 or type(cps) not in (int, float) or cps < 0:
+            continue
+        meta = source('yield', year, 'PERCENT_POINTS', 'resolved_fiscal_year_dividend_over_year_end_close',
+                      dividend.get('as_of', ''), url=mb.BASE + mb.PATHS['t05st09sub'], market=market,
+                      dividend_basis='resolved_cash_dividend_for_fiscal_year', yield_basis=YIELD_BASIS,
+                      price_date=day, price_source=yc.SOURCE[market],
+                      price_url=yc.TWSE_URL if market == 'sii' else yc.TPEX_URL,
+                      cash_dividend_per_share=cps, unadjusted_close=price,
+                      dividend_as_of=dividend.get('as_of', ''), price_as_of=close.get('as_of', ''))
+        out[code] = {'cash_yield_pct': (round(cps / price * 100, 6), meta)}
+    return out
+
+
+def market_map(snapshots, allowed):
+    """code -> suffix for filings that name no market (the XBRL archive)."""
+    if not isinstance(allowed, _AllCodes):
+        out = {}
+        for symbol in allowed:
+            code, suffix = symbol.rsplit('.', 1)
+            out[code] = None if code in out else suffix   # listed in both: ambiguous
+        return out
+    # Dry run: exchanges' own year-end close lists say which market a code trades on.
+    out = {}
+    for (report, market, year), snap in sorted(snapshots.items(), key=lambda kv: kv[0][2]):
+        if report == 'close':
+            for code in snap.get('data', {}).get('closes', {}):
+                out[code] = SUFFIX[market] if out.get(code, SUFFIX[market]) == SUFFIX[market] else None
+    return out
+
+
+def collect(snapshots, allowed=None):
+    """Replay stored snapshots into per-symbol updates and per-field retractions.
+
+    ``retract[(suffix, year, field)]`` is the set of codes a verified snapshot
+    still supports; this job's own value of that field is withdrawn for every
+    other code. A field without a verified snapshot has no entry: absence of a
+    download never withdraws anything."""
+    updates = {}
+    retract = {}
+    markets = market_map(snapshots, allowed if allowed is not None else _AllCodes())
+    for (report, market, year), snap in snapshots.items():
+        as_of = snap.get('as_of', '')
+        data = snap.get('data', {})
+        if report == 'close':
+            continue
+        seen = set()
+        for code, fields in observations(report, market, year, data, as_of).items():
+            suffix = SUFFIX[market] if market in SUFFIX else markets.get(code)
+            if not suffix:
+                continue
+            updates.setdefault(code + '.' + suffix, {}).setdefault(year, {}).update(fields)
+            seen.add((suffix, code))
+        if report == 't05st09sub':
+            # A fresh fiscal-year snapshot without a final full-year value for a
+            # company withdraws any value this job wrote earlier for that year.
+            suffix = SUFFIX[market]
+            retract.setdefault((suffix, year, 'cash_dividend_per_share'), set()).update(c for _, c in seen)
+            close = snapshots.get(('close', market, year))
+            if close:
+                # Only with both inputs verified may a missing yield withdraw ours.
+                retract.setdefault((suffix, year, 'cash_yield_pct'), set())
+                for code, fields in yields(market, year, snap, close).items():
+                    updates.setdefault(code + '.' + suffix, {}).setdefault(year, {}).update(fields)
+                    retract[(suffix, year, 'cash_yield_pct')].add(code)
+        elif report == 'tifrs':
+            for suffix in SUFFIX.values():
+                codes = {c for s_, c in seen if s_ == suffix}
+                for field in PAIR:
+                    retract.setdefault((suffix, year, field), set()).update(codes)
+    return updates, retract
+
+
+def merge_pair(row, fields, counters):
+    """Write the free-cash-flow inputs only as a pair from one filing.
+
+    Returns (changed, remaining_fields)."""
+    if not any(f in fields for f in PAIR):
+        return False, fields
+    rest = {k: v for k, v in fields.items() if k not in PAIR}
+    if not all(f in fields for f in PAIR):
+        return False, rest
+    sources = row.setdefault('field_sources', {})
+    present = [f for f in PAIR if type(row.get(f)) in (int, float)]
+    own = [f for f in present if sources.get(f, {}).get('provenance') == OWN[f]]
+    if present and len(own) != len(present):
+        # Another source holds one or both: never splice. A half-pair of ours
+        # next to a foreign value is withdrawn so no mixed FCF can be derived.
+        if own:
+            counters['pair_conflicts'] += 1
+            for f in own:
+                del row[f]
+                del sources[f]
+            return True, rest
+        return False, rest
+    new = {f: fields[f] for f in PAIR}
+    if len(own) == len(PAIR) and all(
+            row[f] == new[f][0] and sources[f].get('filing') == new[f][1].get('filing') for f in PAIR):
+        return False, rest
+    if present:
+        counters['revised'] += 1
+    else:
+        counters['filled'] += 2
+    if not any(k for k in row if k != 'field_sources'):
+        meta = new[PAIR[0]][1]
+        row.update({'currency': 'TWD', 'period_start': meta['period_start'], 'period_end': meta['period_end'],
+                    'source_url': meta['url'], 'provenance': meta['provenance'], 'as_of': meta['as_of']})
+    for f in PAIR:
+        row[f] = new[f][0]
+        sources[f] = new[f][1]
+    return True, rest
+
+
 def merge(document, year, fields, retract, counters):
     """Fill absent fields; follow revisions of our own report; never overwrite
     another source. ``retract`` lists our own fields the source no longer supports."""
+    for key in ('pair_conflicts',):
+        counters.setdefault(key, 0)
     rows = document.setdefault('rows', {})
     row = rows.setdefault(str(year), {})
     if row.get('currency') not in (None, 'TWD') or row.get('period_end') not in (None, f'{year}-12-31'):
@@ -153,17 +354,25 @@ def merge(document, year, fields, retract, counters):
     changed = False
     sources = row.setdefault('field_sources', {})
     for field in retract:
-        if sources.get(field, {}).get('provenance', '').startswith('MOPS_bulk_') and field in row:
+        if sources.get(field, {}).get('provenance') == OWN.get(field) and field in row:
             del row[field]
             del sources[field]
             counters['retracted'] += 1
             changed = True
+    pair_changed, fields = merge_pair(row, fields, counters)
+    changed = changed or pair_changed
+    sources = row.setdefault('field_sources', {})
     for field, (value, meta) in fields.items():
         old = row.get(field)
         if type(old) in (int, float):
             old_meta = sources.get(field, {})
             if old_meta.get('provenance') == meta['provenance']:
-                if abs(old - value) > 1e-9 or old_meta.get('as_of') != meta['as_of']:
+                stale = old_meta.get('as_of') != meta['as_of']
+                if field == 'cash_yield_pct':
+                    # Derived: rewrite only when an input changed, not on every re-check.
+                    stale = any(old_meta.get(k) != meta.get(k) for k in
+                                ('price_date', 'unadjusted_close', 'cash_dividend_per_share'))
+                if abs(old - value) > 1e-9 or stale:
                     if abs(old - value) > 1e-9:
                         counters['revised'] += 1
                     row[field] = value
@@ -188,24 +397,6 @@ def merge(document, year, fields, retract, counters):
     return changed
 
 
-def collect(snapshots):
-    """Replay stored snapshots into per-symbol updates and dividend retractions."""
-    updates = {}
-    retract = {}
-    for (report, market, year), snap in snapshots.items():
-        as_of = snap.get('as_of', '')
-        suffix = SUFFIX[market]
-        seen = set()
-        for code, fields in observations(report, market, year, snap.get('data', {}), as_of).items():
-            updates.setdefault(code + '.' + suffix, {}).setdefault(year, {}).update(fields)
-            seen.add(code)
-        if report == 't05st09sub':
-            # A fresh fiscal-year snapshot without a final full-year value for a
-            # company withdraws any value this job wrote earlier for that year.
-            retract.setdefault((suffix, year), set()).update(seen)
-    return updates, retract
-
-
 def write(updates, retract, allowed, db, seconds=WRITE_SECONDS, clock=time.monotonic, renew=lambda: True,
           commit=None):
     """Field-level merge into financial:official:*. Returns counters.
@@ -213,9 +404,8 @@ def write(updates, retract, allowed, db, seconds=WRITE_SECONDS, clock=time.monot
     Stops before the 180 s shared lease can lapse; replay makes the rest of
     the work idempotent for the next run."""
     counters = {'documents_written': 0, 'filled': 0, 'revised': 0, 'retracted': 0,
-                'incomparable': 0, 'mismatches': {}, 'complete': True}
+                'incomparable': 0, 'pair_conflicts': 0, 'mismatches': {}, 'complete': True}
     deadline = clock() + seconds
-    dividend_years = {key for key in retract}
     symbols = allowed_symbols(updates, allowed)
     # Resume where an interrupted write stopped, so late symbols are not starved.
     cursor = (db['get'](CURSOR_KEY, {}) or {}).get('value', 0)
@@ -237,13 +427,14 @@ def write(updates, retract, allowed, db, seconds=WRITE_SECONDS, clock=time.monot
             doc = copy.deepcopy(current.get(key) or {'rows': {}})
             suffix = symbol.rsplit('.', 1)[1]
             code = symbol.split('.')[0]
-            years = set(updates.get(symbol, {})) | {y for (m, y) in dividend_years if m == suffix
-                                                     and str(y) in doc.get('rows', {})}
+            rows = doc.get('rows', {})
+            years = set(updates.get(symbol, {})) | {y for (m, y, f) in retract
+                                                     if m == suffix and str(y) in rows}
             changed = False
             for year in sorted(years):
                 fields = updates.get(symbol, {}).get(year, {})
-                gone = ['cash_dividend_per_share'] if (
-                    (suffix, year) in retract and code not in retract[(suffix, year)]) else []
+                gone = [f for (m, y, f), codes in retract.items()
+                        if m == suffix and y == year and code not in codes]
                 if merge(doc, year, fields, gone, counters):
                     changed = True
             if changed:
@@ -271,7 +462,15 @@ def allowed_symbols(updates, allowed):
     return sorted(s for s in names if s in allowed)
 
 
-def run(seconds=600, max_requests=60, db=None, fetch=None, now=None, today=None, allowed=None, sleep=time.sleep):
+class _Budget(Exception):
+    """The request or time budget of this run is spent."""
+
+
+def run(seconds=1200, max_requests=60, db=None, fetch=None, now=None, today=None, allowed=None, sleep=time.sleep,
+        fetch_xbrl=None, fetch_close=None, reports=None):
+    """``fetch`` serves the MOPS summary pages. The XBRL archive and year-end
+    closes use ``fetch_xbrl(year)`` and ``fetch_close(market, day)``; when a
+    caller injects ``fetch`` alone (tests), those two job kinds are not run."""
     if db is None:
         from app.db import get, get_many, put, put_many, init_db, leased, owned_lease, renew_lease, put_many_leased
         init_db()
@@ -280,12 +479,22 @@ def run(seconds=600, max_requests=60, db=None, fetch=None, now=None, today=None,
     if today is None:
         from app.services.freshness import local_now
         today = local_now().date()
+    extended = fetch is None or fetch_xbrl is not None or fetch_close is not None
     fetch = fetch or mb.download
+    if extended:
+        fetch_xbrl = fetch_xbrl or mx.fetch
+        fetch_close = fetch_close or yc.fetch_day
     now = time.time() if now is None else now
     started = time.monotonic()
     result = {'requests': 0, 'parsed': {}, 'failures': [], 'contract_errors': 0,
               'state': 'finished', 'stop_reason': None}
-    if now < (db['get'](COOLDOWN_KEY, {}) or {}).get('next_attempt', 0):
+    enabled = ('mops', 'twse', 'tpex') if extended else ('mops',)
+
+    def cooled():
+        return {name for name in enabled
+                if now < (db['get'](COOLDOWNS[name], {}) or {}).get('next_attempt', 0)}
+
+    if len(cooled()) == len(enabled):
         return {**result, 'state': 'cooldown', 'stop_reason': 'source_cooldown'}
     if allowed is None:
         from app.services.market_coverage import verified_market_symbols
@@ -295,47 +504,79 @@ def run(seconds=600, max_requests=60, db=None, fetch=None, now=None, today=None,
     with db['leased'](LEASE_KEY, seconds + 180) as ok:
         if not ok:
             return {**result, 'state': 'busy', 'stop_reason': 'worker_busy'}
-        # Another runner may have cooled the source between the check and the lease.
-        if now < (db['get'](COOLDOWN_KEY, {}) or {}).get('next_attempt', 0):
+        # Another runner may have cooled a source between the check and the lease.
+        cooling = cooled()
+        if len(cooling) == len(enabled):
             return {**result, 'state': 'cooldown', 'stop_reason': 'source_cooldown'}
         state = db['get'](STATE_KEY, {}) or {}
-        jobs = plan(today.year)
-        for job in jobs:
-            if not due(state, job, now, today.year):
-                continue
+        jobs = [job for job in plan(today.year) if (extended or job[0] not in ('tifrs', 'close'))
+                and (reports is None or job[0] in reports)]
+
+        starved = set()
+
+        def cool(name, reason, label):
+            db['put'](COOLDOWNS[name], {'next_attempt': now + 86400, 'reason': reason, 'job': label})
+            cooling.add(name)
+            result.update(state='cooldown', stop_reason='source_cooldown')
+
+        def check_budget(report):
             if result['requests'] >= max_requests:
-                result.update(state='limited', stop_reason='request_budget')
-                break
-            # Leave time for the request itself and the write phase.
+                raise _Budget('request_budget')
+            # Reserve one full request and the write phase inside the budget.
+            reserve = RESERVE.get(report, mb.MAX_SECONDS)
+            if time.monotonic() - started > max(0, seconds - reserve - WRITE_SECONDS):
+                raise _Budget('time_budget')
+
+        def probe(market, day):
+            # Every HTTP request of the year-end search counts and is paced.
+            check_budget('close')
             if result['requests']:
                 sleep(PAUSE_SECONDS)
-            # Reserve one full download and the write phase inside the budget
-            # (checked after the pause, right before the request starts).
-            if time.monotonic() - started > max(0, seconds - mb.MAX_SECONDS - WRITE_SECONDS):
-                result.update(state='limited', stop_reason='time_budget')
-                break
-            report, market, year = job
-            label = '|'.join(map(str, job))
             result['requests'] += 1
+            return fetch_close(market, day)
+
+        for job in jobs:
+            report, market, year = job
+            source_name = source_of(report, market)
+            if source_name in cooling or report in starved or not due(state, job, now, today.year):
+                continue
+            label = '|'.join(map(str, job))
             try:
-                data = snapshot_data(report, market, year, fetch(report, market, year))
-            except mb.SourceBlocked as exc:
-                db['put'](COOLDOWN_KEY, {'next_attempt': now + 86400, 'reason': str(exc)[:80], 'job': label})
+                if report == 'close':
+                    data = yc.year_end(market, year, fetch=probe, sleep=lambda s: None)
+                else:
+                    check_budget(report)
+                    if result['requests']:
+                        sleep(PAUSE_SECONDS)
+                        check_budget(report)   # checked again after the pause
+                    result['requests'] += 1
+                    raw = fetch_xbrl(year) if report == 'tifrs' else fetch(report, market, year)
+                    data = snapshot_data(report, market, year, raw)
+            except _Budget as spent:
+                result.update(state='limited', stop_reason=str(spent))
+                if str(spent) == 'request_budget':
+                    break
+                # Too little time left for this kind of request; smaller ones may still fit.
+                starved.add(report)
+                continue
+            except (mb.SourceBlocked, yc.SourceBlocked) as exc:
                 result['failures'].append({'job': label, 'error': 'blocked'})
-                result.update(state='cooldown', stop_reason='source_cooldown')
-                break
+                cool(source_name, str(exc)[:80], label)
+                continue
             except requests.HTTPError as exc:
                 code = getattr(exc.response, 'status_code', None)
                 result['failures'].append({'job': label, 'error': f'http_{code}'})
                 if code in (401, 403, 429):
-                    db['put'](COOLDOWN_KEY, {'next_attempt': now + 86400, 'reason': f'http_{code}', 'job': label})
-                    result.update(state='cooldown', stop_reason='source_cooldown')
-                    break
+                    cool(source_name, f'http_{code}', label)
+                    continue
                 state[label] = {**state.get(label, {}), 'status': 'failed', 'last_attempt': now,
                                 'next_attempt': now + 6 * 3600}
                 continue
-            except (requests.RequestException, mb.ContractError, UnicodeDecodeError) as exc:
-                if isinstance(exc, mb.ContractError):
+            except (requests.RequestException, mb.ContractError, UnicodeDecodeError, ValueError,
+                    TimeoutError, zipfile.BadZipFile, OSError) as exc:
+                # A changed layout (contract) is real breakage; the rest is retried.
+                if isinstance(exc, (mb.ContractError, ValueError)) and not isinstance(
+                        exc, (requests.RequestException, UnicodeDecodeError, json.JSONDecodeError)):
                     result['contract_errors'] += 1
                 result['failures'].append({'job': label, 'error': type(exc).__name__, 'detail': str(exc)[:80]})
                 # Keep the last good snapshot; only this attempt failed.
@@ -361,8 +602,11 @@ def run(seconds=600, max_requests=60, db=None, fetch=None, now=None, today=None,
                                 'next_attempt': now + 6 * 3600, 'error': 'rejected_page'}
                 continue
             db['put'](key, {'schema': SCHEMA, 'at': now, 'as_of': str(today), 'data': data})
-            count = len(data['final']) if report == 't05st09sub' else len(data)
+            count = len(snapshot_codes(report, data)) if report in ('tifrs', 'close') else (
+                len(data['final']) if report == 't05st09sub' else len(data))
             result['parsed'][label] = count
+            if report == 'tifrs':
+                result.setdefault('xbrl', {})[str(year)] = data.get('stats', {})
             state[label] = {'status': 'ok', 'at': now, 'count': count}
         db['put'](STATE_KEY, state)
         keys = [SNAPSHOT_KEY.format(report=r, market=m, year=y) for r, m, y in jobs]
@@ -372,7 +616,7 @@ def run(seconds=600, max_requests=60, db=None, fetch=None, now=None, today=None,
         snapshots = {job: stored[key] for job, key in zip(jobs, keys)
                      if isinstance(stored.get(key), dict) and stored[key].get('schema') == SCHEMA}
         result['snapshots'] = len(snapshots)
-        updates, retract = collect(snapshots)
+        updates, retract = collect(snapshots, allowed)
         result['outside_universe'] = sum(1 for s in updates if s not in allowed)
         with db['owned_lease'](WRITE_LEASE_KEY, 180) as owner:
             if not owner:
@@ -409,7 +653,8 @@ class MemoryDB(dict):
                 'put_many_leased': lambda docs, key, owner: self.update(docs) or True}
 
 
-def dry_run_summary(store, years):
+def dry_run_summary(store, years, today=None):
+    from app.services.v26_coverage_adapter import from_documents
     counts = {}
     for key, doc in store.items():
         if not key.startswith('financial:official:'):
@@ -419,24 +664,44 @@ def dry_run_summary(store, years):
                 if type(row.get(field)) in (int, float):
                     counts.setdefault(field, {}).setdefault(year, 0)
                     counts[field][year] += 1
+    # What the six-factor coverage audit would actually accept from these rows.
+    current_year = (today or datetime.now(timezone.utc).date()).year
+    six = {}
+    symbols = sorted(k.split(':', 2)[2] for k in store if k.startswith('financial:official:'))
+    for symbol in symbols:
+        try:
+            result = from_documents(symbol, {'financial:official:' + symbol: store['financial:official:' + symbol]},
+                                    current_year=current_year)
+        except ValueError:
+            continue
+        for field, gaps in result['missing_years'].items():
+            entry = six.setdefault(field, {'known': 0, 'expected': 0})
+            expected = {'revenue_cagr': 1, 'cash_dividend_years': 10}.get(field, 5)
+            entry['expected'] += expected
+            entry['known'] += expected - len(gaps)
     samples = {s: store.get('financial:official:' + s, {}).get('rows', {}) for s in ('2330.TW', '6488.TWO', '2884.TW')}
     samples = {s: {y: {f: r.get(f) for f in FIELDS if f in r} for y, r in rows.items()} for s, rows in samples.items()}
-    return {'symbols': sum(k.startswith('financial:official:') for k in store), 'field_year_counts': counts,
+    return {'symbols': len(symbols), 'field_year_counts': counts, 'six_factor_accepted': six,
             'samples': samples}
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--seconds', type=int, default=600)
+    parser.add_argument('--seconds', type=int, default=1200)
     parser.add_argument('--max-requests', type=int, default=60)
     parser.add_argument('--dry-run', action='store_true', help='fetch and parse only; never touch the database')
+    parser.add_argument('--reports', default='', help='dry run only: comma-separated report kinds to run')
     args = parser.parse_args()
     if args.dry_run:
         from datetime import date
         store = MemoryDB()
+        reports = set(filter(None, args.reports.split(','))) or None
+        unknown = (reports or set()) - {r for r, _, _ in plan(date.today().year)}
+        if unknown:
+            parser.error(f'unknown report(s): {",".join(sorted(unknown))}')
         result = run(seconds=args.seconds, max_requests=args.max_requests, db=store.as_db(),
-                     today=date.today(), allowed=_AllCodes())
-        result['dry_run'] = dry_run_summary(store, HISTORY_YEARS)
+                     today=date.today(), allowed=_AllCodes(), reports=reports)
+        result['dry_run'] = dry_run_summary(store, HISTORY_YEARS, today=date.today())
     else:
         result = run(seconds=args.seconds, max_requests=args.max_requests)
     print(json.dumps(result, ensure_ascii=False, default=str), flush=True)

@@ -339,7 +339,9 @@ def test_plan_covers_six_income_years_and_ten_dividend_years():
     jobs = job.plan(2026)
     assert {y for r, m, y in jobs if r == 't163sb04'} == set(range(2020, 2026))
     assert {y for r, m, y in jobs if r == 't05st09sub'} == set(range(2016, 2026))
-    assert len(jobs) == 2 * (6 * 2 + 10)
+    assert {y for r, m, y in jobs if r == 'tifrs'} == set(range(2021, 2026))
+    assert {(m, y) for r, m, y in jobs if r == 'close'} == {(m, y) for m in ('sii', 'otc') for y in range(2021, 2026)}
+    assert len(jobs) == 2 * (6 * 2 + 10) + 5 + 10
 
 
 def test_unverified_universe_writes_nothing():
