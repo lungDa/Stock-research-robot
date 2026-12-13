@@ -58,7 +58,8 @@ class _Selects(HTMLParser):
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
         if tag == 'select':
-            self.current = self.selects.setdefault(attrs.get('name'), [])
+            self.current = []
+            self.selects.setdefault(attrs.get('name'), []).append(self.current)
         elif tag == 'option' and self.current is not None:
             self.current.append(attrs)
 
@@ -70,9 +71,12 @@ class _Selects(HTMLParser):
 def _menu(page, name):
     parser = _Selects()
     parser.feed(page)
-    options = parser.selects.get(PREFIX + name)
-    if options is None:
+    menus = parser.selects.get(PREFIX + name)
+    if menus is None:
         return None
+    if len(menus) != 1:
+        raise ContractError('公會頁面出現重複的同名選單')
+    options = menus[0]
     # 任何選項缺 value 都是格式異常，不能當成「沒有這個年度／月份」。
     if any(o.get('value') is None for o in options):
         raise ContractError('公會頁面選單格式已變更')

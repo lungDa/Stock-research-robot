@@ -327,6 +327,13 @@ def test_data_value_attribute_is_not_a_value():
     assert not isinstance(info.value, sitca_expense.NotPublished)
 
 
+def test_duplicate_named_menu_is_a_format_error():
+    final = page('2025', 'Year', months=('Year', '1')) + _select('ddlQ_M', ['12'], '')
+    s = FakeSession([page('2026', '10'), page('2025', '1'), final])
+    with pytest.raises(sitca_expense.ContractError, match='重複'):
+        sitca_expense.fetch_page(2025, session=s)
+
+
 @pytest.mark.parametrize('months', [(), ('Year',)])
 def test_period_menu_missing_or_without_months_is_a_format_error(months):
     s = FakeSession([page('2026', '10'), page('2025', '', months=months)])
