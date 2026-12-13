@@ -8,6 +8,7 @@
 import html
 import math
 import re
+from html.parser import HTMLParser
 
 import requests
 
@@ -47,23 +48,44 @@ def _hidden(page):
         r'<input type="hidden" name="([^"]+)" id="[^"]*" value="([^"]*)"', page)}
 
 
-def _selected(page, name):
-    m = re.search(r'<select[^>]*name="' + re.escape(PREFIX + name) + r'"[^>]*>(.*?)</select>', page, re.S)
-    if not m:
+class _Selects(HTMLParser):
+    """以 HTML 屬性解析器讀取下拉選單，避免 data-value 等相似屬性被誤認。"""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.selects, self.current = {}, None
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == 'select':
+            self.current = self.selects.setdefault(attrs.get('name'), [])
+        elif tag == 'option' and self.current is not None:
+            self.current.append(attrs)
+
+    def handle_endtag(self, tag):
+        if tag == 'select':
+            self.current = None
+
+
+def _menu(page, name):
+    parser = _Selects()
+    parser.feed(page)
+    options = parser.selects.get(PREFIX + name)
+    if options is None:
         return None
-    values = re.findall(r'<option[^>]*selected="selected"[^>]*value="([^"]*)"', m.group(1))
+    # 任何選項缺 value 都是格式異常，不能當成「沒有這個年度／月份」。
+    if any(o.get('value') is None for o in options):
+        raise ContractError('公會頁面選單格式已變更')
+    return options
+
+
+def _selected(page, name):
+    values = [o['value'] for o in _menu(page, name) or [] if 'selected' in o]
     return values[0] if len(values) == 1 else None
 
 
 def _options(page, name):
-    m = re.search(r'<select[^>]*name="' + re.escape(PREFIX + name) + r'"[^>]*>(.*?)</select>', page, re.S)
-    if not m:
-        return []
-    values = re.findall(r'<option[^>]*value="([^"]*)"', m.group(1))
-    # 任何選項缺 value 都是格式異常，不能當成「沒有這個年度／月份」。
-    if len(values) != len(re.findall(r'<option\b', m.group(1))):
-        raise ContractError('公會頁面選單格式已變更')
-    return values
+    return [o['value'] for o in _menu(page, name) or []]
 
 
 def _form(page, year, period):

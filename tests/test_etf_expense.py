@@ -319,6 +319,14 @@ def test_option_without_value_is_a_format_error():
     assert not isinstance(info.value, sitca_expense.NotPublished)
 
 
+def test_data_value_attribute_is_not_a_value():
+    broken = page('2025', 'Year').replace('<option value="12">', '<option data-value="12">')
+    s = FakeSession([page('2026', '10'), page('2025', '1'), broken])
+    with pytest.raises(sitca_expense.ContractError) as info:
+        sitca_expense.fetch_page(2025, session=s)
+    assert not isinstance(info.value, sitca_expense.NotPublished)
+
+
 @pytest.mark.parametrize('months', [(), ('Year',)])
 def test_period_menu_missing_or_without_months_is_a_format_error(months):
     s = FakeSession([page('2026', '10'), page('2025', '', months=months)])
