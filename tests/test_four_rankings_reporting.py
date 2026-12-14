@@ -81,3 +81,22 @@ def test_four_mode_cards_label_awaiting_minute_feed():
     dumped = [str(c) for c in cards]
     assert '待接分鐘行情' in dumped[3] and '資料不足' not in dumped[3]
     assert '資料不足' in dumped[1] and '資料不足' in dumped[2]
+
+
+def test_swing_skips_symbol_with_unevaluated_daily_condition(monkeypatch):
+    from app.day_trader.reporting import refresh_cached
+    from app.services import watchlist,research,multifactor
+    from app.services.freshness import local_now
+    day=str(local_now().date())
+    monkeypatch.setattr(watchlist,'watches',lambda user:['2330.TW','2317.TW'])
+    def quotes(symbols):
+        return [{'symbol':s,'date':day,'price':100,'rating':{'checks':[
+            {'metric':'eps_latest','weight':10,'passed':True},
+            {'metric':'price_ma20','weight':10,'passed':True},
+            {'metric':'ma20_ma60','weight':10,'passed':False if s=='2330.TW' else None}]}} for s in symbols]
+    monkeypatch.setattr(research,'quotes_for',quotes)
+    monkeypatch.setattr(multifactor,'rated_many',lambda rows,user:rows)
+    report=refresh_cached('carol')
+    assert [r['symbol'] for r in report['rankings']['swing']]==['2330.TW']
+    assert report['rankings']['swing'][0]['technical_score']==50
+    assert report['skipped']['missing_daily_conditions']==1

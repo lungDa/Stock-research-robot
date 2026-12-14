@@ -64,4 +64,4 @@ def rank_four_modes(rows, *, top_n=10):
         result[mode]=result[mode][:top_n]
     return {"rankings":result,"labels":LABELS,"top_n":top_n,
             "research_only":True,"execution_enabled":False,
-            "note":"綜合、長期、波段使用已驗證基本面及日線條件；當沖僅接受已核驗分鐘資料。研究排名並非投資建議。"}
+            "note":"綜合需完整基本面與日線條件；長期以基本面為主；波段以已驗證日線條件為主；當沖須已核驗分鐘資料。研究排名並非投資建議。"}

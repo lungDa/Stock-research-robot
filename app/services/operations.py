@@ -33,7 +33,7 @@ def overview():
                 'login':{'configured':all((settings.login_channel_id,settings.login_channel_secret,settings.login_callback,settings.public_app_url)),
                          'verified':False,'message':'需在使用者瀏覽器完成 LINE 登入與個人密碼驗證。'},
                 'rankings':{'scope':'個人追蹤清單快取','minute_feed_configured':False,
-                            'message':'綜合／長期須滿足資料條件；波段／當沖待分鐘行情接入與驗證。'},
+                            'message':'綜合／長期／波段須滿足基本面或日線條件；當沖待分鐘行情接入與驗證。'},
                 'paper':{'live_orders':False,'message':'自填價格模擬；非真實券商成交。'}},
             'oldest_request_age_hours':round(max([now-r['requested_at'] for r in queues.values()] or [0])/3600,1),
             'feed_states_sampled':len(states),'feed_sample_limit':1000,

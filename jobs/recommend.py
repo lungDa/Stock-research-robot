@@ -157,7 +157,7 @@ def ranking_payload(report,app_url):
         '\n\n'.join(texts),'top10')
 
 def four_payload(report,summary):
-    """One push: one card per research mode; empty modes say 資料不足."""
+    """One push: one card per research mode; empty modes say 資料不足 or 待接分鐘行情."""
     from app.day_trader.ranking import LABELS
     text=summary(report)
     if not text:return None

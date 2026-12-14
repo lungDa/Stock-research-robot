@@ -783,7 +783,7 @@ if personal:
         st.caption(report.get('scope_label','個人追蹤清單（最多30檔台股）；非全市場排名'))
         if report.get('score_basis'):st.caption(report['score_basis'])
         if not report.get('as_of'):
-            st.info('尚無可用行情，請先加入追蹤清單並查詢股票資料，再更新研究報告。當沖／波段尚待分鐘行情接入與驗證。')
+            st.info('尚無可用行情，請先加入追蹤清單並查詢股票資料，再更新研究報告。波段使用已驗證日線條件；當沖待接分鐘行情。')
         else:
             st.caption('資料時間：'+str(report['as_of'])+'｜僅供研究，不會觸發委託')
             tabs=st.tabs(['綜合前10','長期前10','波段前10','當沖前10'])

@@ -15,7 +15,7 @@ def latest(user):
     return get("four_rankings:latest:"+user,{})
 
 def build_report(user, rows, as_of):
-    """Call only after verified fundamental and intraday technical feeds are available."""
+    """Call only with verified scores; intraday rows also need verified minute data."""
     result=rank_four_modes(rows)
     result["as_of"]=as_of
     put("four_rankings:latest:"+user,result)
