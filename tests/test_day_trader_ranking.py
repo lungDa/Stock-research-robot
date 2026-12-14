@@ -33,9 +33,16 @@ def test_invalid_inputs_fail_closed():
                             "technical_complete":True}])["rankings"]["intraday"]==[]
 
 
-def test_daily_scores_cannot_masquerade_as_minute_rankings():
+def test_daily_scores_rank_swing_but_never_intraday():
     report=rank_four_modes([{'symbol':'2330.TW','fundamental_score':80,'technical_score':90,
                             'fundamental_complete':True,'technical_complete':True}])
     assert report['rankings']['combined']
     assert not report['rankings']['intraday']
-    assert not report['rankings']['swing']
+    assert report['rankings']['swing'][0]['score']==0.4*80+0.6*90
+
+
+def test_swing_needs_complete_daily_conditions():
+    report=rank_four_modes([{'symbol':'A','fundamental_score':80,'fundamental_complete':True,
+                             'technical_score':90,'technical_complete':False}])
+    assert report['rankings']['swing']==[]
+    assert report['rankings']['long_term']

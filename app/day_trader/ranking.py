@@ -13,6 +13,13 @@ WEIGHTS={
 }
 LABELS={"combined":"綜合","long_term":"長期","swing":"波段","intraday":"當沖"}
 
+AWAITING_MINUTE_FEED = '待接分鐘行情'
+
+def empty_reason(report, mode):
+    """Label for a mode with no rows: missing data, or no minute feed connected yet."""
+    status = (report.get('mode_status') or {}).get(mode)
+    return AWAITING_MINUTE_FEED if status == 'awaiting_minute_feed' else '資料不足'
+
 def _score(value):
     if isinstance(value,bool) or not isinstance(value,(int,float)) or not isfinite(value) or not 0<=value<=100:
         return None
@@ -33,10 +40,12 @@ def rank_four_modes(rows, *, top_n=10):
         technical_ok=row.get("technical_complete") is True and t is not None
         if row.get("data_stale") is True:continue
         for mode,(wf,wt) in WEIGHTS.items():
-            # Intraday and swing require fresh, complete intraday technical data.
+            # Swing holds for days to weeks, so verified daily technical
+            # conditions are enough. Intraday requires verified minute data.
             # Long-term requires complete fundamentals; combined requires both.
             eligible=(fundamental_ok and technical_ok) if mode=="combined" else (
                 fundamental_ok if mode=="long_term" else
+                technical_ok if mode=="swing" else
                 technical_ok and row.get('intraday_verified') is True)
             if not eligible:continue
             if mode=="long_term":
@@ -55,4 +64,4 @@ def rank_four_modes(rows, *, top_n=10):
         result[mode]=result[mode][:top_n]
     return {"rankings":result,"labels":LABELS,"top_n":top_n,
             "research_only":True,"execution_enabled":False,
-            "note":"綜合與長期使用已驗證基本面及日線條件；當沖／波段僅接受已核驗分鐘資料。研究排名並非投資建議。"}
+            "note":"綜合、長期、波段使用已驗證基本面及日線條件；當沖僅接受已核驗分鐘資料。研究排名並非投資建議。"}

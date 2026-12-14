@@ -30,6 +30,8 @@ def test_cache_refresh_partial_data_and_tenant_scope(monkeypatch):
     assert report['skipped']['missing_quote']==1
     assert report['skipped']['missing_fundamentals']==1
     assert report['rankings']['intraday']==[]
+    assert [r['symbol'] for r in report['rankings']['swing']]==['2317.TW','2330.TW']  # tie -> symbol order
+    assert report['mode_status']=={'intraday':'awaiting_minute_feed'}
     assert latest('bob')=={}
     assert latest('alice')==report
     assert not any(refresh_cached('alice','2000-01-01')['rankings'].values())
@@ -59,3 +61,23 @@ def test_compact_four_mode_summary_retains_ranked_order_and_scope():
                                  'long_term': [{'symbol': '2002.TW'}]}})
     assert text == ('股海燈塔｜四模式研究排名\n行情日 2026-11-11\n僅個人追蹤清單，非全市場。\n'
                     '綜合：2330.TW、2412.TW\n長期：2002.TW\n波段、當沖：資料不足，暫不排名。')
+
+
+def test_intraday_without_minute_feed_says_awaiting_not_data_gap():
+    text = summary({'as_of': '2026-12-11', 'scope': 'personal_watchlist',
+                    'mode_status': {'intraday': 'awaiting_minute_feed'},
+                    'rankings': {'combined': [{'symbol': '2330.TW'}],
+                                 'long_term': [{'symbol': '2330.TW'}],
+                                 'swing': [{'symbol': '2330.TW'}]}})
+    assert text.endswith('波段：2330.TW\n當沖：待接分鐘行情。')
+    assert '資料不足' not in text
+
+
+def test_four_mode_cards_label_awaiting_minute_feed():
+    from app.day_trader.ranking import LABELS
+    from app.services.line_cards import four_mode_cards
+    cards = four_mode_cards({'as_of': '2026-12-11', 'mode_status': {'intraday': 'awaiting_minute_feed'},
+                             'rankings': {'combined': [{'symbol': '2330.TW', 'name': '台積電'}]}}, LABELS)
+    dumped = [str(c) for c in cards]
+    assert '待接分鐘行情' in dumped[3] and '資料不足' not in dumped[3]
+    assert '資料不足' in dumped[1] and '資料不足' in dumped[2]
