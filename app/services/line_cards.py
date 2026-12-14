@@ -9,6 +9,8 @@ import math
 import re
 from urllib.parse import urlencode, urlsplit
 
+from app.day_trader.ranking import empty_reason
+
 # Conservative limits. LINE's current reference allows 12 bubbles per
 # carousel, 30 KB per bubble, 50 KB per carousel and 1,500 characters of
 # altText; older material lists 10 / 10 KB / 50 KB / 400.
@@ -287,7 +289,7 @@ def four_mode_cards(report, labels):
                     for i, row in enumerate(rows[:10], 1)]
             cards.append(bubble(label, '行情日 ' + str(report['as_of']), body))
         else:
-            cards.append(bubble(label, '行情日 ' + str(report['as_of']), badge='資料不足',
+            cards.append(bubble(label, '行情日 ' + str(report['as_of']), badge=empty_reason(report, mode),
                                 badge_color=GRADE_COLORS['資料不足']))
     return cards
 

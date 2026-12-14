@@ -1,6 +1,6 @@
 """Opt-in four-mode research reports; no invented ranking scores."""
 from app.db import get, put
-from app.day_trader.ranking import rank_four_modes, LABELS
+from app.day_trader.ranking import rank_four_modes, LABELS, AWAITING_MINUTE_FEED, empty_reason
 
 def preferences(user):
     return get("four_rankings:preferences:"+user, {"enabled":False})
@@ -15,7 +15,7 @@ def latest(user):
     return get("four_rankings:latest:"+user,{})
 
 def build_report(user, rows, as_of):
-    """Call only after verified fundamental and intraday technical feeds are available."""
+    """Call only with verified scores; intraday rows also need verified minute data."""
     result=rank_four_modes(rows)
     result["as_of"]=as_of
     put("four_rankings:latest:"+user,result)
@@ -67,8 +67,10 @@ def refresh_cached(user, target_date=None):
                   score_basis='依個人已啟用條件的權重計算通過率；未通過條件仍可列入研究排序，並非買入建議。',
                   mode_messages={'combined':'需要完整基本面與日線條件。',
                                  'long_term':'需要完整基本面條件。',
-                                 'swing':'尚未接入並驗證分鐘行情，暫不產生波段排名。',
-                                 'intraday':'尚未接入並驗證分鐘行情，暫不產生當沖排名。'})
+                                 'swing':'需要完整日線條件。',
+                                 'intraday':'尚未接入並驗證分鐘行情，暫不產生當沖排名。'},
+                  mode_status={'intraday':'awaiting_minute_feed'} if not any(
+                      r['intraday_verified'] for r in rows) else {})
     put('four_rankings:latest:'+user,report)
     return report
 
@@ -80,14 +82,19 @@ def summary(report):
     elif report.get("scope_label"):
         lines.append(report["scope_label"])
     missing = []
+    awaiting = []
     for mode, label in LABELS.items():
         rows = report.get("rankings", {}).get(mode, [])
         if rows:
             lines.append(label + "：" + "、".join(row['symbol'] for row in rows[:10]))
+        elif empty_reason(report, mode) == AWAITING_MINUTE_FEED:
+            awaiting.append(label)
         else:
             missing.append(label)
     if missing:
         lines.append('、'.join(missing) + '：資料不足，暫不排名。')
+    if awaiting:
+        lines.append('、'.join(awaiting) + '：' + AWAITING_MINUTE_FEED + '。')
     text="\n".join(lines)
     if len(text)>4900:raise ValueError("LINE message too long")
     return text

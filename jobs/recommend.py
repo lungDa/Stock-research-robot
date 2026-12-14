@@ -51,8 +51,9 @@ def _line_request(reason, call, *args):
 
 
 def _delivery_result(dry_run, reports, four_reports, initial_remaining, after_four, remaining,
-                     *, four_build_failed=0):
+                     *, four_build_failed=0, four_mode_rows=None):
     return {
+        'four_mode_rows': four_mode_rows or {},
         'status': 'preview' if dry_run else ('partial' if four_build_failed else 'sent'),
         'reports': reports,
         'four_reports': four_reports,
@@ -157,7 +158,7 @@ def ranking_payload(report,app_url):
         '\n\n'.join(texts),'top10')
 
 def four_payload(report,summary):
-    """One push: one card per research mode; empty modes say 資料不足."""
+    """One push: one card per research mode; empty modes say 資料不足 or 待接分鐘行情."""
     from app.day_trader.ranking import LABELS
     text=summary(report)
     if not text:return None
@@ -240,6 +241,7 @@ def run(slot,dry_run=True,now=None,catch_up=False,*,observe_top10_acceptance=Non
         remaining=0 if dry_run else _line_request('line_quota_unavailable',quota)
         initial_remaining=remaining
         four_reports=four_build_failed=0
+        four_mode_rows={}  # rows per mode across users; counts only, no symbols
         for user in four_users:
             if time.monotonic()>deadline:raise TimeoutError('排名工作超過時間預算')
             four_key=f'four_rankings:outbox:{today}:{slot}:{user}'
@@ -248,6 +250,10 @@ def run(slot,dry_run=True,now=None,catch_up=False,*,observe_top10_acceptance=Non
                 continue
             try:
                 four_report=refresh_cached(user,str(target))
+                from app.day_trader.ranking import LABELS as FOUR_LABELS
+                for mode in FOUR_LABELS:
+                    rows=(four_report.get('rankings') or {}).get(mode)
+                    four_mode_rows[mode]=four_mode_rows.get(mode,0)+(len(rows) if isinstance(rows,list) else 0)
                 four_text=four_payload(four_report,four_summary) if any(four_report['rankings'].values()) else None
             except Exception:
                 # This report is independent. Keep processing Top 10, but do
@@ -260,7 +266,7 @@ def run(slot,dry_run=True,now=None,catch_up=False,*,observe_top10_acceptance=Non
         after_four=remaining
         if not users:
             return _delivery_result(dry_run,[],four_reports,initial_remaining,after_four,remaining,
-                                    four_build_failed=four_build_failed)
+                                    four_build_failed=four_build_failed,four_mode_rows=four_mode_rows)
         if not dry_run:
             pending_users = []
             for user in users:
@@ -272,7 +278,7 @@ def run(slot,dry_run=True,now=None,catch_up=False,*,observe_top10_acceptance=Non
             users = pending_users
             if not users:
                 return _delivery_result(False,[],four_reports,initial_remaining,after_four,remaining,
-                                        four_build_failed=four_build_failed)
+                                        four_build_failed=four_build_failed,four_mode_rows=four_mode_rows)
         from jobs.refresh_universe import build
         from app.providers.universe import load
         build();snapshots=ranking_snapshots(target)
@@ -307,7 +313,7 @@ def run(slot,dry_run=True,now=None,catch_up=False,*,observe_top10_acceptance=Non
             remaining=deliver_ranking(user,key,texts,dry_run,remaining,top10=True)
             reports.append({'matched':report['matched'],'round':report['round'],'coverage':coverage,'messages':len(texts)})
         return _delivery_result(dry_run,reports,four_reports,initial_remaining,after_four,remaining,
-                                four_build_failed=four_build_failed)
+                                four_build_failed=four_build_failed,four_mode_rows=four_mode_rows)
 
 
 def main(argv=None):
