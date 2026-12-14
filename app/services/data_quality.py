@@ -52,6 +52,8 @@ def report(data,rows,rating,read):
                 state='missing';reason='須每年度營業現金流、資本支出與現金股利支出總額；後者由官方合併現金流量表分批補齊，請查看年度現金股利下載狀態'
             elif metric=='etf_yield' and not tw:
                 state='unsupported';reason='此ETF尚無可核對的完整發放日期來源'
+            elif metric=='yield_avg' and check.get('basis')=='mixed_basis':
+                state='missing';reason='各年殖利率口徑不一致（公開資訊觀測站股利所屬年度與當年實發），且單一口徑無法涵蓋全部年度；不混合平均'
             elif cooling:state='cooldown';reason='資料來源冷卻中，等待下次允許更新'
             elif not configured and not(metric.startswith('eps') and symbol.endswith('.TW')):
                 state='not_configured';reason='伺服器尚未設定適用來源；本欄無法自動下載'

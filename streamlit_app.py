@@ -3,6 +3,7 @@ import os,requests,pandas as pd
 import streamlit as st
 from app.ui.browser_session import browser_session
 from app.services.freshness import format_updated_at,quote_note
+from app.services.multifactor import YIELD_BASIS_LABELS,yield_basis_of
 st.set_page_config(page_title='股海燈塔',page_icon='🌊',layout='wide')
 st.title('🌊 股海燈塔')
 st.caption('台美股・ETF｜存股與波段規則篩選')
@@ -323,15 +324,17 @@ with query:
                             'cash_dividend_per_share':'年度已到發放日現金股利／股',
                             'operating_cash_flow':'營業現金流','capital_expenditure':'資本支出',
                             'cash_dividends_paid':'現金股利支出','revenue':'年度營收','currency':'幣別'}
-                        st.dataframe([{'年度':y,**{label:r.get(key) for key,label in labels.items()}}
+                        st.dataframe([{'年度':y,**{label:r.get(key) for key,label in labels.items()},
+                            '殖利率口徑':YIELD_BASIS_LABELS.get(yield_basis_of(r),''),
+                            '當年實發殖利率（%，備用）':(r.get('cash_yield_pct_paid_year') or {}).get('value')}
                             for y,r in sorted(annual.items(),reverse=True)],hide_index=True)
                     state=d.get('annual_refresh',{})
                     if state.get('updated_at'):st.caption('共用年度資料更新：'+format_updated_at(state['updated_at']))
                     for note in state.get('notes',[]):st.caption(note)
-                    st.caption('五年殖利率口徑：各年已到發放日的現金股利／該年未還原年底收盤價，再取平均；美股EPS門檻以USD／股計，台股以TWD／股計。缺少欄位留白，不視為零。')
+                    st.caption('五年殖利率口徑：優先用公開資訊觀測站股利所屬年度現金股利／該年未還原年底收盤價；未涵蓋全部年度時改用各年已實發現金股利／年底收盤價，兩種口徑不混合平均；美股EPS門檻以USD／股計，台股以TWD／股計。缺少欄位留白，不視為零。')
             st.caption('分數僅計已知資料；必要條件缺漏或行情過舊時，一律不取得買入級別。')
             st.caption(rating.get('reason',''))
-            st.dataframe([{'因子':x['label'],'期間（年）':x['years'],'實際值':x['value'],'門檻':str(x['op'])+' '+str(x['threshold']),'結果':'缺資料' if x['passed'] is None else ('符合' if x['passed'] else '未符合'),'必要':x['required'],'權重':x['weight']} for x in rating['checks']],hide_index=True)
+            st.dataframe([{'因子':x['label'],'期間（年）':x['years'],'實際值':x['value'],'門檻':str(x['op'])+' '+str(x['threshold']),'結果':'缺資料' if x['passed'] is None else ('符合' if x['passed'] else '未符合'),'口徑':YIELD_BASIS_LABELS.get(x.get('basis'),''),'必要':x['required'],'權重':x['weight']} for x in rating['checks']],hide_index=True)
         quality=d.get('data_quality',{})
         with st.expander('各欄資料狀態與缺漏原因',expanded=bool(quality.get('required_missing'))):
             labels={'available':'可計算','unsupported':'尚未支援','verification_required':'需核對補登',

@@ -98,6 +98,16 @@ def test_rolling_observations_dedupe_expire_and_never_verify():
     third=accumulate(second,syms,{'2330.TW':{**row,'six_known':7}},2026,now+2,True)
     assert third['summary']['known_items']==12
     assert third['entries']['2330.TW']['waiting_since']==now
+    assert third['summary']['unproven_split_symbols']==0
+    split=accumulate(third,syms,{'6488.TWO':{**row,'unproven_by_factor':{'eps':2}}},2026,now+3,True)
+    tw=split['summary']['markets']
+    assert split['summary']['unproven_split_symbols']==1
+    assert sum(m['unproven_by_factor_audited'].get('eps',0) for m in tw.values())==2
+    same=['2330.TW','2317.TW']
+    mixed=accumulate({},same,{'2330.TW':row,'2317.TW':{**row,'unproven_by_factor':{'eps':0}}},2026,now,True)
+    tw=mixed['summary']['markets']['TW']
+    assert tw['audited_symbols']==2 and tw['unproven_split_symbols']==1
+    assert tw['unproven_by_factor_audited']=={'eps':0} and tw['missing_by_factor_audited']=={'eps':6}
     expired=accumulate(third,syms,{},2026,now+7*86400+3,True)
     assert expired['summary']['audited_symbols']==0 and expired['summary']['coverage_ratio_market'] is None
 
