@@ -98,3 +98,120 @@ def test_batch_uses_personal_data_and_stale_momentum_blocked(monkeypatch):
     q=quote();q['data_status']='stale'
     assert evaluate(q,DEFAULT,annual(),TODAY)['grade']=='資料不足'
 
+
+
+def _mops_yield(value, year):
+    return {'cash_yield_pct': value, 'field_sources': {'cash_yield_pct': {
+        'provenance': 'MOPS_bulk_yield', 'unit': 'PERCENT_POINTS',
+        'url': 'https://mopsov.twse.com.tw/server-java/t05st09sub', 'price_date': f'{year}-12-31',
+        'price_source': 'TWSE_MI_INDEX', 'dividend_basis': 'resolved_cash_dividend_for_fiscal_year',
+        'yield_basis': 'resolved_fiscal_year_dividend / unadjusted_year_end_close'}}}
+
+
+def _finmind_yield(value):
+    return {'cash_yield_pct': value, 'yield_basis': 'paid_calendar_year / unadjusted_year_end_close'}
+
+
+def test_proven_mops_yield_replaces_finmind_paid_year_yield():
+    from app.services.multifactor import annual_rows, value_for
+    years = range(2021, 2026)
+    docs = {'annual:shared:2330.TW': {'rows': {str(y): _finmind_yield(4.0) for y in years}},
+            'financial:official:2330.TW': {'rows': {str(y): _mops_yield(6.0, y) for y in years}}}
+    rows = annual_rows('u1', '2330.TW', documents=docs)
+    row = rows['2025']
+    assert row['cash_yield_pct'] == 6.0 and 'yield_basis' not in row
+    assert row['field_sources']['cash_yield_pct']['provenance'] == 'MOPS_bulk_yield'
+    assert value_for({}, rows, 'yield_avg', 5, date(2026, 12, 14)) == 6.0
+
+
+def test_partial_mops_window_falls_back_to_whole_paid_year_window():
+    from app.services.multifactor import annual_rows, value_for
+    years = range(2021, 2026)
+    docs = {'annual:shared:2330.TW': {'rows': {str(y): _finmind_yield(4.0) for y in years}},
+            'financial:official:2330.TW': {'rows': {'2025': _mops_yield(6.0, 2025)}}}
+    rows = annual_rows('u1', '2330.TW', documents=docs)
+    assert rows['2025']['cash_yield_pct'] == 6.0
+    assert value_for({}, rows, 'yield_avg', 5, date(2026, 12, 14)) == 4.0
+    # Neither measure covers the window on its own: no average.
+    del docs['annual:shared:2330.TW']['rows']['2021']
+    docs['financial:official:2330.TW']['rows']['2021'] = _mops_yield(6.0, 2021)
+    rows = annual_rows('u1', '2330.TW', documents=docs)
+    assert value_for({}, rows, 'yield_avg', 5, date(2026, 12, 14)) is None
+
+
+def test_personal_yield_keeps_priority_over_mops_and_drops_fallback():
+    from app.services.multifactor import annual_rows
+    docs = {'annual:shared:2330.TW': {'rows': {'2025': _finmind_yield(4.0)}},
+            'financial:official:2330.TW': {'rows': {'2025': _mops_yield(6.0, 2025)}},
+            'annual:u1:2330.TW': {'2025': {'cash_yield_pct': 7.0, 'source_url': 'https://example.test'}}}
+    row = annual_rows('u1', '2330.TW', documents=docs)['2025']
+    assert row['cash_yield_pct'] == 7.0 and 'cash_yield_pct_paid_year' not in row
+
+
+def test_incomplete_mops_yield_proof_does_not_replace():
+    from app.services.multifactor import annual_rows
+    bad = _mops_yield(6.0, 2025)
+    del bad['field_sources']['cash_yield_pct']['price_date']
+    docs = {'annual:shared:2330.TW': {'rows': {'2025': _finmind_yield(4.0)}},
+            'financial:official:2330.TW': {'rows': {'2025': bad}}}
+    row = annual_rows('u1', '2330.TW', documents=docs)['2025']
+    assert row['cash_yield_pct'] == 4.0 and row['yield_basis'].startswith('paid_calendar_year')
+
+
+@pytest.mark.parametrize('key,value', [('dividend_basis', None), ('dividend_basis', 'paid'),
+                                       ('yield_basis', 'paid_calendar_year / unadjusted_year_end_close')])
+def test_mops_yield_without_fiscal_year_proof_does_not_replace(key, value):
+    from app.services.multifactor import annual_rows
+    bad = _mops_yield(6.0, 2025)
+    meta = bad['field_sources']['cash_yield_pct']
+    if value is None:
+        del meta[key]
+    else:
+        meta[key] = value
+    docs = {'annual:shared:2330.TW': {'rows': {'2025': _finmind_yield(4.0)}},
+            'financial:official:2330.TW': {'rows': {'2025': bad}}}
+    assert annual_rows('u1', '2330.TW', documents=docs)['2025']['cash_yield_pct'] == 4.0
+
+
+def test_rating_check_names_yield_basis_and_mixed_windows():
+    from app.services.multifactor import annual_rows, yield_window
+    from app.services import data_quality
+    today = date(2026, 12, 14)
+    years = range(2021, 2026)
+    docs = {'annual:shared:2330.TW': {'rows': {str(y): _finmind_yield(4.0) for y in years}},
+            'financial:official:2330.TW': {'rows': {str(y): _mops_yield(6.0, y) for y in years}}}
+    rows = annual_rows('u1', '2330.TW', documents=docs)
+    assert yield_window(rows, 5, today) == (6.0, 'resolved_fiscal_year_dividend / unadjusted_year_end_close')
+    docs['financial:official:2330.TW']['rows'] = {'2025': _mops_yield(6.0, 2025)}
+    rows = annual_rows('u1', '2330.TW', documents=docs)
+    assert yield_window(rows, 5, today) == (4.0, 'paid_calendar_year / unadjusted_year_end_close')
+    # Every cell filled, but neither basis covers the whole window.
+    del docs['annual:shared:2330.TW']['rows']['2021']
+    docs['financial:official:2330.TW']['rows']['2021'] = _mops_yield(6.0, 2021)
+    rows = annual_rows('u1', '2330.TW', documents=docs)
+    assert yield_window(rows, 5, today) == (None, 'mixed_basis')
+    rating = {'checks': [{'metric': 'yield_avg', 'label': '殖利率', 'passed': None, 'years': 5,
+                          'required': True, 'basis': 'mixed_basis'}]}
+    labels = data_quality.report({'symbol': '2330.TW'}, rows, rating, lambda k, d=None: d)
+    label = labels['rule_fields'][0]
+    assert '口徑不一致' in label['reason'] and label['missing_years'] == []
+
+
+def test_paid_year_fallback_keeps_unlabelled_personal_values_compatible():
+    from app.services.multifactor import annual_rows, yield_window
+    years = range(2021, 2026)
+    docs = {'annual:shared:2330.TW': {'rows': {str(y): _finmind_yield(4.0) for y in years}},
+            'financial:official:2330.TW': {'rows': {'2025': _mops_yield(6.0, 2025)}},
+            'annual:u1:2330.TW': {'2023': {'cash_yield_pct': 7.0, 'source_url': 'https://example.test'}}}
+    rows = annual_rows('u1', '2330.TW', documents=docs)
+    value, basis = yield_window(rows, 5, date(2026, 12, 14))
+    assert basis == 'paid_calendar_year / unadjusted_year_end_close'
+    assert value == pytest.approx((4.0 * 4 + 7.0) / 5)
+
+
+def test_yield_basis_labels_for_display():
+    from app.services.multifactor import YIELD_BASIS_LABELS, yield_basis_of, MOPS_YIELD_BASIS
+    assert yield_basis_of(_finmind_yield(4.0)) == 'paid_calendar_year / unadjusted_year_end_close'
+    assert yield_basis_of(_mops_yield(6.0, 2025)) == MOPS_YIELD_BASIS
+    assert yield_basis_of({}) is None
+    assert {'mixed_basis', 'missing', 'unspecified', MOPS_YIELD_BASIS} <= set(YIELD_BASIS_LABELS)

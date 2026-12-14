@@ -41,10 +41,13 @@ def annual_evidence(symbol,rows,documents,now,audit=None):
                 stamp=doc.get("at")
                 if not num(stamp) or stamp<published.timestamp() or not 0<=now.timestamp()-stamp<=(30 if prefix=="annual:shared:" else 90)*86400:continue
                 if r["value"]!=v:conflict=True
-                else:matches.append((prefix,r,published,stamp))
+                else:matches.append((prefix,r,published,stamp,meta.get("yield_basis") or source.get("yield_basis")))
             if conflict or not matches:continue
-            prefix,r,published,stamp=matches[0]
+            prefix,r,published,stamp,basis=matches[0]
             clean.setdefault(year,{})[field]=v
+            if field=="cash_yield_pct" and basis:
+                # Keep the accepted record's yield definition so a window never averages two bases.
+                clean[year]["yield_basis"]=basis
             evidence.append({"field":field,"year":year,"source":prefix,"origin":origin(r["source_url"]),"unit":r["unit"],"period_end":r["period_end"],"value":v,"published_at":published.isoformat(),"observed_at":stamp})
     # Require compatible units for cash-flow arithmetic and cross-year series.
     for field in FIELDS:

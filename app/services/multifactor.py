@@ -107,6 +107,14 @@ def annual_rows(user,symbol,documents=None):
             if field=='eps' and 'notes' in current:current['notes']=[n for n in current['notes'] if 'EPS未直接' not in n]
         # MOPS all-market summaries: fill absent revenue / resolved cash
         # dividends only; existing and personal values keep priority.
+        if _mops_yield_replaces(current,row):
+            # Owner's choice (2026-12-14): a proven MOPS fiscal-year yield
+            # replaces the unproven paid-in-year yield. Value, source and basis
+            # move together; the old value is kept only as a whole-window
+            # fallback (see value_for).
+            current[PAID_YIELD]={'value':current['cash_yield_pct'],'yield_basis':current.pop('yield_basis')}
+            current['cash_yield_pct']=row['cash_yield_pct']
+            current.setdefault('field_sources',{})['cash_yield_pct']=copy.deepcopy(row['field_sources']['cash_yield_pct'])
         for field in ('revenue','cash_dividend_per_share','cash_yield_pct'):
             if field not in row or current.get(field) is not None or current.get('currency') not in (None,'TWD'):continue
             if not current:current.update(_row_meta(row))
@@ -139,12 +147,68 @@ def annual_rows(user,symbol,documents=None):
         for key in row:
             if key in ('eps','roe_pct','cash_yield_pct','cash_dividend_per_share','operating_cash_flow','capital_expenditure','cash_dividends_paid','revenue') and key not in row.get('field_sources',{}):
                 sources[key]={'url':row.get('source_url',''),'as_of':row.get('as_of',''),'provenance':row.get('provenance','user_import')}
-        if 'cash_yield_pct' in row and 'yield_basis' not in row:
-            # A replaced yield must not keep the basis label of the value it replaced.
-            existing.pop('yield_basis',None)
+        if 'cash_yield_pct' in row:
+            # A personal yield wins outright: no automatic fallback remains.
+            existing.pop(PAID_YIELD,None)
+            if 'yield_basis' not in row:
+                # A replaced yield must not keep the basis label of the value it replaced.
+                existing.pop('yield_basis',None)
         existing.update(row)
         existing['field_sources']=sources
     return rows
+
+PAID_YIELD='cash_yield_pct_paid_year'
+PAID_YIELD_BASIS='paid_calendar_year / unadjusted_year_end_close'
+MOPS_YIELD_BASIS='resolved_fiscal_year_dividend / unadjusted_year_end_close'
+
+
+def _yield_avg(selected):
+    """(average, basis) of one yield window, or (None, reason).
+
+    Paid-in-year and fiscal-year-resolved yields are different measures: a
+    window mixing them is not averaged. Unlabelled values (personal imports)
+    carry no basis and stay compatible with either, as before. When MOPS
+    cannot cover the whole window, the replaced paid-year values are used
+    only if they cover every year on their own."""
+    vals=[r.get('cash_yield_pct') for r in selected]
+    bases={_yield_basis(r) for r in selected}-{'unspecified'}
+    if all(type(v) in (int,float) and math.isfinite(v) for v in vals) and len(bases)<=1:
+        return sum(vals)/len(vals),(next(iter(bases)) if bases else 'unspecified')
+    paid=[(r.get(PAID_YIELD) or {}).get('value') if PAID_YIELD in r
+          else r.get('cash_yield_pct') if _yield_basis(r) in (PAID_YIELD_BASIS,'unspecified') else None for r in selected]
+    if all(type(v) in (int,float) and math.isfinite(v) for v in paid):
+        return sum(paid)/len(paid),PAID_YIELD_BASIS
+    complete=all(type(v) in (int,float) and math.isfinite(v) for v in vals)
+    return None,('mixed_basis' if complete else 'missing')
+
+
+def yield_window(rows,years,today):
+    end=today.year-1
+    return _yield_avg([rows.get(str(end-i),{}) for i in range(years)])
+
+
+def _mops_yield_replaces(current,row):
+    """A complete MOPS yield proof replaces an unproven FinMind paid-year yield."""
+    meta=(row.get('field_sources') or {}).get('cash_yield_pct') or {}
+    value=row.get('cash_yield_pct')
+    old=current.get('cash_yield_pct')
+    return (type(value) in (int,float) and math.isfinite(value) and value>=0
+            and meta.get('provenance')=='MOPS_bulk_yield' and meta.get('unit')=='PERCENT_POINTS'
+            and str(meta.get('url','')).startswith('https://') and meta.get('price_date')
+            and meta.get('price_source') and meta.get('yield_basis')==MOPS_YIELD_BASIS
+            and meta.get('dividend_basis')=='resolved_cash_dividend_for_fiscal_year'
+            and type(old) in (int,float) and current.get('yield_basis')==PAID_YIELD_BASIS
+            and 'cash_yield_pct' not in (current.get('field_sources') or {})
+            and current.get('currency') in (None,'TWD'))
+
+
+YIELD_BASIS_LABELS={MOPS_YIELD_BASIS:'股利所屬年度（公開資訊觀測站）',PAID_YIELD_BASIS:'當年實發',
+    'unspecified':'未標示（人工匯入）','mixed_basis':'口徑不一致','missing':'缺年度'}
+
+
+def yield_basis_of(row):
+    return _yield_basis(row) if type(row.get('cash_yield_pct')) in (int,float) else None
+
 
 def _yield_basis(row):
     meta=(row.get('field_sources') or {}).get('cash_yield_pct') or {}
@@ -184,13 +248,11 @@ def value_for(data,rows,metric,years,today,*,market_check=None):
             if not all(type(v) in (int,float) and math.isfinite(v) for v in vals):vals=None
             return None if vals is None else sum(1 for _ in _positive_prefix(vals))
         key={'eps_latest':'eps','eps_avg':'eps','yield_avg':'cash_yield_pct','roe_avg':'roe_pct','revenue_cagr':'revenue'}.get(metric)
+        if metric=='yield_avg':
+            return _yield_avg(selected)[0]
         if key:
             vals=series(key)
             if vals is None:return None
-            if metric=='yield_avg' and len({_yield_basis(r) for r in selected}-{'unspecified'})>1:
-                # Paid-in-year and fiscal-year-resolved yields are different
-                # measures: a window mixing them is not averaged.
-                return None
             if metric=='eps_latest':return vals[0]
             if metric=='revenue_cagr':
                 return ((vals[0]/vals[-1])**(1/years)-1)*100 if vals[-1]>0 and vals[0]>=0 else None
@@ -243,7 +305,11 @@ def evaluate(data,c,rows=None,today=None,*,market_check=None):
         if not r['enabled']:continue
         v=value_for(data,rows,r['metric'],r['years'],today,market_check=market_check)
         if v is not None and (not isinstance(v,(int,float)) or not math.isfinite(v)):v=None
-        checks.append({**r,'label':METRICS[r['metric']],'value':v,'passed':None if v is None else ops[r['op']](v,r['threshold'])})
+        check={**r,'label':METRICS[r['metric']],'value':v,'passed':None if v is None else ops[r['op']](v,r['threshold'])}
+        if r['metric']=='yield_avg' and kind=='STOCK':
+            # Which yield definition the rating used, or why none was usable.
+            check['basis']=yield_window(rows,r['years'],today)[1]
+        checks.append(check)
     known=[r for r in checks if r['passed'] is not None]
     weight=sum(r['weight'] for r in checks);available=sum(r['weight'] for r in known)
     score=round(100*sum(r['weight'] for r in known if r['passed'])/available,2) if available else None
