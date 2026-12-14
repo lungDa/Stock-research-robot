@@ -52,6 +52,7 @@ def test_four_only_subscriber_generates_report_without_market_fetch(monkeypatch)
     result=recommend.run('morning',dry_run=True)
     assert result['four_reports']==1
     assert result['reports']==[]
+    assert result['four_mode_rows']=={'long_term':1}
 
 
 
