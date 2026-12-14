@@ -250,8 +250,10 @@ def run(slot,dry_run=True,now=None,catch_up=False,*,observe_top10_acceptance=Non
                 continue
             try:
                 four_report=refresh_cached(user,str(target))
-                for mode,rows in (four_report.get('rankings') or {}).items():
-                    four_mode_rows[mode]=four_mode_rows.get(mode,0)+len(rows)
+                from app.day_trader.ranking import LABELS as FOUR_LABELS
+                for mode in FOUR_LABELS:
+                    rows=(four_report.get('rankings') or {}).get(mode)
+                    four_mode_rows[mode]=four_mode_rows.get(mode,0)+(len(rows) if isinstance(rows,list) else 0)
                 four_text=four_payload(four_report,four_summary) if any(four_report['rankings'].values()) else None
             except Exception:
                 # This report is independent. Keep processing Top 10, but do
