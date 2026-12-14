@@ -93,12 +93,33 @@ def _record(row, field, year):
     return record
 
 
+def _finite(value):
+    return type(value) in (int, float) and math.isfinite(value)
+
+
+def _numeric_present(row, field):
+    """A stored number exists for this factor, whether or not it is proven.
+
+    Zero counts as a value. For revenue CAGR only a directly stored figure
+    counts; the six-year derivation is not classified here."""
+    if not isinstance(row, dict):
+        return False
+    if field == 'fcf':
+        return _finite(row.get('fcf')) or (_finite(row.get('operating_cash_flow'))
+                                           and _finite(row.get('capital_expenditure')))
+    if field == 'cash_dividend_years':
+        return _finite(row.get('cash_dividend_years')) or _finite(row.get('cash_dividends_paid')) \
+            or _finite(row.get('cash_dividend_per_share'))
+    return _finite(row.get(field))
+
+
 def from_documents(symbol, documents, current_year=None):
     if not CODE.fullmatch(symbol):
         raise ValueError('限四碼台灣上市上櫃股票')
     current_year = date.today().year if current_year is None else current_year
     factors = {field: {} for field in FIELDS}
     revenues={}
+    present = {field: set() for field in FIELDS}
     for prefix in PREFIXES:
         rows = (documents.get(prefix + symbol) or {}).get('rows') or {}
         if not isinstance(rows, dict):
@@ -116,6 +137,8 @@ def from_documents(symbol, documents, current_year=None):
                         and meta.get('period_end')==f'{year}-12-31'):
                     revenues.setdefault(year,(value,meta['url'],meta.get('provenance')))
             for field in FIELDS:
+                if _numeric_present(row, field):
+                    present[field].add(year)
                 if str(year) in factors[field]:
                     continue
                 record = _record(row, field, year)
@@ -133,6 +156,10 @@ def from_documents(symbol, documents, current_year=None):
                 factors['revenue_cagr'][str(end)]={'value':value,'year':end,'source_url':series[0][1],
                     'unit':'PERCENT_POINTS','period_end':f'{end}-12-31'}
     result = inspect(symbol, factors, current_year=current_year)
+    # Split each gap: a stored number without complete provenance, versus no
+    # number at all. Always a subset of missing_years; coverage is unchanged.
+    result['unproven_years'] = {field: [y for y in gaps if y in present[field]]
+                                for field, gaps in result['missing_years'].items()}
     result['verified'] = False  # No full cross-source audit or company-period proof yet.
     result['status'] = 'provisional'
     result['source'] = 'NEON_EXISTING_DOCUMENTS'

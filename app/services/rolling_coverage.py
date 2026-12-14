@@ -31,8 +31,15 @@ def accumulate(previous, symbols, observations, year, now, universe_verified):
         population = [s for s in symbols if s.endswith('.'+market)]
         audited = [entries[s] for s in population if s in entries]
         gaps = Counter()
+        unproven = Counter()
+        split = 0
         for row in audited:
             gaps.update(row['missing_by_factor'])
+            # Observations from before this split was recorded carry no
+            # breakdown: they count as unknown, not as zero.
+            if isinstance(row.get('unproven_by_factor'), dict):
+                unproven.update(row['unproven_by_factor'])
+                split += 1
         known = sum(row['six_known'] for row in audited)
         expected = sum(row['six_expected'] for row in audited)
         counts[market] = {
@@ -41,6 +48,9 @@ def accumulate(previous, symbols, observations, year, now, universe_verified):
             'known_items': known, 'expected_items_audited': expected,
             'coverage_ratio_audited': round(known/expected, 4) if expected else None,
             'missing_by_factor_audited': dict(gaps),
+            # Subset of the missing counts: a stored number lacks provenance.
+            'unproven_by_factor_audited': dict(unproven),
+            'unproven_split_symbols': split,
         }
     known = sum(m['known_items'] for m in counts.values())
     expected = sum(m['expected_items_audited'] for m in counts.values())
@@ -55,6 +65,8 @@ def accumulate(previous, symbols, observations, year, now, universe_verified):
                         'known_items': known, 'expected_items_audited': expected,
                         'coverage_ratio_audited': round(known/expected,4) if expected else None,
                         'coverage_ratio_market': round(known/expected,4) if full and expected else None,
-                        'markets': counts, 'observation_max_age_seconds': MAX_OBSERVATION_AGE,
+                        'markets': counts,
+                        'unproven_split_symbols': sum(m['unproven_split_symbols'] for m in counts.values()),
+                        'observation_max_age_seconds': MAX_OBSERVATION_AGE,
                         'oldest_observation_at': min((r['at'] for r in entries.values()), default=None),
                         'note': '分批、未交叉核對的資料診斷；未抽查標的不當作零或完整；不可啟用95%切換。'}}
