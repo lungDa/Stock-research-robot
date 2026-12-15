@@ -258,6 +258,8 @@ def run(slot,dry_run=True,now=None,catch_up=False,*,observe_top10_acceptance=Non
             # Same target-day market rows as Top 10, so watchlist stocks whose
             # cached quote already moved to another session still rank.
             snapshots=ranking_snapshots(target)
+        four_inputs['snapshot_seconds']=int(time.monotonic()-(deadline-600))
+        four_started=time.monotonic()
         for user in four_users:
             if time.monotonic()>deadline:raise TimeoutError('排名工作超過時間預算')
             four_key=f'four_rankings:outbox:{today}:{slot}:{user}'
@@ -282,6 +284,9 @@ def run(slot,dry_run=True,now=None,catch_up=False,*,observe_top10_acceptance=Non
             if four_text:
                 remaining=deliver_ranking(user,four_key,[four_text],dry_run,remaining)
                 four_reports+=1
+        four_inputs['four_seconds']=int(time.monotonic()-four_started)
+        print({'stage':'four_mode_timing','snapshot_seconds':four_inputs['snapshot_seconds'],
+               'four_seconds':four_inputs['four_seconds']},flush=True)
         after_four=remaining
         if not users:
             return _delivery_result(dry_run,[],four_reports,initial_remaining,after_four,remaining,
