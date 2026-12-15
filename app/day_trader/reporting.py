@@ -132,7 +132,10 @@ def _daily_ready(data, target_date):
 def _without_daily(data):
     # technical_history_incomplete keeps corporate_actions.attach (run again by
     # enrich() during rating) from rebuilding MA from the same gapped history.
-    return {**data,'technical_history_incomplete':True,'adjustment_status':'missing',
+    # daily_block keeps the original cause for the public counts (fixed code).
+    reason=data.get('adjustment_reason')
+    block=ADJUSTMENT_CODES.get(reason,'other') if reason and data.get('adjustment_status')!='verified' else 'history_gap'
+    return {**data,'daily_block':block,'technical_history_incomplete':True,'adjustment_status':'missing',
             'adjustment_reason':'歷史日線有缺口，等待月份回補',
             'ma20':None,'ma60':None,'volatility':None}
 
@@ -243,7 +246,9 @@ def refresh_cached(user, target_date=None, *, snapshots=None, deadline=None):
         fundamental=_component([c for c in checks if c.get('metric') in ANNUAL|{'etf_yield','expense_pct'}])
         technical=_component([c for c in checks if c.get('metric') in {'price_ma20','ma20_ma60','volatility'}])
         if technical is None:
-            bump('adjustment',ADJUSTMENT_CODES.get(quote.get('adjustment_reason'),'other'))
+            code=quote.get('daily_block')
+            bump('adjustment',code if code in ADJUSTMENT_CODES.values() or code=='other'
+                 else ADJUSTMENT_CODES.get(quote.get('adjustment_reason'),'other'))
         for c in checks:
             if type(c.get('passed')) is not bool:
                 bump('missing_metric',c.get('metric') if c.get('metric') in METRICS else 'other')

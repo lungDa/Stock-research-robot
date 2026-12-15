@@ -258,3 +258,11 @@ def test_stripped_daily_conditions_stay_stripped_through_rating_enrich(monkeypat
     again = ca.attach(stripped, lambda k, d=None: d)
     assert again['adjustment_status'] == 'missing' and again['ma60'] is None
     assert enrich(stripped, lambda k, d=None: d).get('ma60') is None
+
+
+def test_stripped_quote_keeps_original_cause_code():
+    from app.day_trader import reporting
+    out = reporting._without_daily({'adjustment_status': 'missing', 'adjustment_reason': '公司行動資料尚未涵蓋整段日線'})
+    assert out['daily_block'] == 'corporate_feed_not_covering'
+    assert reporting._without_daily({'adjustment_status': 'verified'})['daily_block'] == 'history_gap'
+    assert reporting._without_daily({'adjustment_status': 'missing', 'adjustment_reason': 'x SECRET'})['daily_block'] == 'other'
