@@ -81,6 +81,80 @@ LOGIN_MESSAGES = (
     ("條件單權限取得失敗", "no_strategy_permission"),
     ("連線異常", "connection_error"),
 )
+# Fixed server messages from the SDK's own error table (ErrMsgDis, DLL v2.2026.1203.0;
+# 118 duplicates 117 and is left out).
+# A refused Login reply's MsgContent is reported only as the number of the phrase
+# it contains, because free text from the server may hold personal data.
+SERVER_MESSAGES = (
+    (101, '查無資料'),
+    (102, '密碼凍結或未啟用'),
+    (103, '密碼變更失敗，由於安全考量，此組密碼已被設限，請另設一組新的密碼(密碼過於簡單)'),
+    (104, '密碼錯誤，請重新輸入'),
+    (105, '密碼已凍結，請洽分公司開戶櫃檯重新申請'),
+    (106, '帳號使用時間超過期限'),
+    (107, '參數不足'),
+    (108, '測試帳號期限已過'),
+    (109, '已過下單日'),
+    (110, '密碼只能為數字'),
+    (111, '新密碼的長度過長或不足'),
+    (112, '無此權限使用此功能'),
+    (113, 'CA憑證認證失敗'),
+    (114, 'CA憑證重複申請'),
+    (115, '個人資料檢核失敗'),
+    (116, '此IP無法登入'),
+    (117, '連線逾時，請重新登入'),
+    (119, '子帳號不正確'),
+    (120, '子帳號不存在'),
+    (121, '非實動交易客戶，請洽詢您的專屬營業員服務'),
+    (122, 'SignOn密碼錯誤'),
+    (123, 'SignOn使用者帳號已存在'),
+    (124, '密碼只能為英數字'),
+    (125, 'CA電子憑證已過期，請臨櫃註銷後，重新申請憑證!'),
+    (126, '行動憑證未上傳，請先由網站上傳憑證！'),
+    (127, '行動憑證已過期，請重新上傳憑證！'),
+    (128, 'CA電子憑證已註銷，請重新申請憑證！'),
+    (129, '查無客戶憑證資料，請重新申請憑證！'),
+    (130, '憑證不符合，請檢查憑證或者臨櫃註銷後，重新申請憑證!'),
+    (131, 'Base64編碼錯誤'),
+    (132, '身分證字號不符'),
+    (133, '出生年月日不符'),
+    (134, '連絡電話不符'),
+    (135, '未設定連絡電話'),
+    (136, '未設定電子帳單Email'),
+    (137, '客戶姓名不符'),
+    (138, '通行密碼凍結，請重新申請'),
+    (139, '通行密碼已失效，請重新申請'),
+    (140, '錯誤已達上限，請洽分公司開戶櫃檯重新申請'),
+    (141, '帳號輸入錯誤'),
+    (142, '上傳查詢資料不正確'),
+    (143, '密碼輸入錯誤(不能含有單引號)'),
+    (145, '委託狀態異常，請查詢委託回報是否已接收或洽詢業務員！'),
+    (146, '連線逾時，請重新查詢或洽詢所屬業務員、客服人員！'),
+    (900, '系統錯誤'),
+    (901, '資料庫讀寫錯誤'),
+    (902, '電子護照執行錯誤'),
+    (903, '執行登入發生錯誤'),
+    (904, '等候逾時'),
+    (905, '登入帳號不得為空白'),
+    (906, 'SignOn認證失敗'),
+    (907, '傳送SignOnServer失敗'),
+    (908, '無法傳送給SignOnServer'),
+    (909, 'SignOn執行發生例外'),
+    (910, 'SignOn類別失敗'),
+    (911, '系統因維護作業而暫停服務'),
+    (912, 'WebQuery回傳失敗'),
+    (913, 'PMMServer解密解壓失敗'),
+)
+
+
+def server_message_key(text):
+    """Number of the longest known phrase in text, else None. Never returns text."""
+    if not isinstance(text, str):
+        return None
+    hits = [(len(phrase), -key) for key, phrase in SERVER_MESSAGES if phrase in text]
+    return -max(hits)[1] if hits else None
+
+
 LOGIN_FAILURES = {3: "not_logged_in", 4: "wrong_account", 5: "no_permission", 9: "certificate_error",
                   10: "logged_out", 11: "account_error", 13: "usage_limit", 14: "suspended"}
 
@@ -742,6 +816,8 @@ class SparkSession:
                 raw = str(getattr(getattr(value, "LoginStatus", None), "MsgCode", ""))
                 if raw not in LOGIN_OK:
                     code = raw if RTN_CODE.fullmatch(raw) else "unknown_rtn"
+                    key = server_message_key(getattr(getattr(value, "LoginStatus", None), "MsgContent", None))
+                    code += f"_msg{key}" if key is not None else "_msg_other"
             elif mark == 0 and name == "" and index in OPEN_FAILURES:
                 code = OPEN_FAILURES[index]
             elif mark == 1 and name == "" and index in LOGIN_FAILURES:

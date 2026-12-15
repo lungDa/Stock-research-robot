@@ -748,7 +748,7 @@ def test_login_refusal_reports_callback_code_and_pfx_check(pfx):
     with pytest.raises(ys.SparkError) as caught:
         with session:
             pass
-    assert caught.value.code == "login_rejected_cert_read_failed_other_message_-0003"
+    assert caught.value.code == "login_rejected_cert_read_failed_other_message_-0003_msg_other"
     assert "S0000" not in str(caught.value) and "王" not in str(caught.value)
 
     flooded = ys.SparkSession(ys.SparkSettings.from_env(env(pfx)), sdk=make_sdk(), list_type=Lists(), timeout=1)
@@ -779,3 +779,14 @@ def test_probe_reports_connected_and_log_summary_on_failure(pfx):
     assert result["connected"] is True and result["error"] == "login_failed_0102"
     assert result["sdk_log"] == ["tag:Login", "type:System.InvalidOperationException"]
     assert ACCOUNT not in json.dumps(result)
+
+
+def test_server_message_key_reports_numbers_only():
+    assert ys.server_message_key("密碼錯誤，請重新輸入") == 104
+    assert ys.server_message_key("王小明 S00001234567 密碼錯誤，請重新輸入 A123456789") == 104
+    assert ys.server_message_key("密碼輸入錯誤(不能含有單引號)") == 143
+    assert ys.server_message_key("王小明") is None and ys.server_message_key(None) is None
+    assert ys.server_message_key("連線逾時，請重新登入") == 117
+    phrases = [phrase for _, phrase in ys.SERVER_MESSAGES]
+    assert len(set(phrases)) == len(phrases) and all(p == p.strip() and p for p in phrases)
+    assert all(isinstance(key, int) for key, _ in ys.SERVER_MESSAGES)
