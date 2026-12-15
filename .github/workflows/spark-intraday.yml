@@ -24,6 +24,8 @@ on:
     types: [completed]
     branches: [main]
   workflow_dispatch:
+  push:  # TEMP: branch test, removed before merge
+    branches: [claude/project-thread-3hr3i1]
 permissions:
   contents: read
 concurrency:
@@ -32,7 +34,7 @@ concurrency:
 jobs:
   check:
     if: >-
-      github.ref == 'refs/heads/main' && github.run_attempt == 1 &&
+      (github.ref == 'refs/heads/main' || github.event_name == 'push') && github.run_attempt == 1 &&
       (github.event_name != 'workflow_run' || github.event.workflow_run.event == 'schedule')
     runs-on: ubuntu-24.04
     timeout-minutes: 8
