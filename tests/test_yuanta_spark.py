@@ -37,11 +37,16 @@ def test_settings_hide_secrets_and_validate(pfx):
     assert ACCOUNT not in text and "pw" not in text and pfx not in text
     assert settings.environment == "PROD" and settings.kind == "stock"
     assert ys.SparkSettings.from_env(env(pfx, YUANTA_SPARK_ACCOUNT="FF021000P001234567")).kind == "futures"
+    lettered = ys.SparkSettings.from_env(env(pfx, YUANTA_SPARK_ACCOUNT=" S981r1691656 "))
+    assert lettered.account == "S981r1691656" and lettered.kind == "stock"
+    assert ys.SparkSettings.from_env(env(pfx, YUANTA_SPARK_ACCOUNT="S981R1691656")).account == "S981R1691656"
 
 
 @pytest.mark.parametrize("change,code", [
     ({"YUANTA_SPARK_PASSWORD": ""}, "not_configured"),
     ({"YUANTA_SPARK_ACCOUNT": "S1234"}, "invalid_account_format"),
+    ({"YUANTA_SPARK_ACCOUNT": "981R1691656"}, "invalid_account_format"),
+    ({"YUANTA_SPARK_ACCOUNT": "S981R-1691656"}, "invalid_account_format"),
     ({"YUANTA_SPARK_ACCOUNT": "S٩٨٨٧٥٠٠٥٠٩١"}, "invalid_account_format"),
     ({"YUANTA_SPARK_ENV": "TEST"}, "invalid_environment"),
     ({"YUANTA_SPARK_SDK_DIR": "relative/dir"}, "not_configured"),

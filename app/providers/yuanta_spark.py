@@ -37,8 +37,10 @@ SOURCE = "yuanta_spark"
 DAILY_SOURCE = "yuanta_spark_daily"
 SYMBOL = re.compile(r"^([0-9]{4,6}[A-Z]?)\.(TW|TWO)$")
 CODE = re.compile(r"^[0-9]{4,6}[A-Z]?$")
-STOCK_ACCOUNT = re.compile(r"^S[0-9]{11}$")
-FUTURES_ACCOUNT = re.compile(r"^F[0-9A-Z]{17}$")
+# Branch codes may contain a letter (e.g. 981R, written "S981r1691656" in Yuanta's
+# own sample), so the 4-character branch part is alphanumeric. Case is kept.
+STOCK_ACCOUNT = re.compile(r"^[Ss][0-9A-Za-z]{4}[0-9]{7}$")
+FUTURES_ACCOUNT = re.compile(r"^[Ff][0-9A-Za-z]{17}$")
 CLOCK = re.compile(r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]$")
 MARKETS = {"TW": "TWSE", "TWO": "TWOTC"}
 SUFFIXES = {name: suffix for suffix, name in MARKETS.items()}
@@ -90,7 +92,7 @@ class SparkSettings:
         env = os.environ if env is None else env
         values = {
             "sdk_dir": env.get("YUANTA_SPARK_SDK_DIR", "").strip(),
-            "account": env.get("YUANTA_SPARK_ACCOUNT", "").strip().upper(),
+            "account": "".join(env.get("YUANTA_SPARK_ACCOUNT", "").split()),
             "password": env.get("YUANTA_SPARK_PASSWORD", ""),
             "pfx_path": (pfx_path or env.get("YUANTA_SPARK_PFX_PATH", "")).strip(),
             "pfx_password": env.get("YUANTA_SPARK_PFX_PASSWORD", ""),
@@ -117,7 +119,7 @@ class SparkSettings:
 
     @property
     def kind(self):
-        return "stock" if self.account.startswith("S") else "futures"
+        return "stock" if self.account[:1].upper() == "S" else "futures"
 
 
 @contextmanager
