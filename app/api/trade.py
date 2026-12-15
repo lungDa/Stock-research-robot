@@ -24,7 +24,7 @@ from fastapi import APIRouter, Header, HTTPException, Request
 from fastapi.responses import HTMLResponse
 
 from app.config import settings
-from app.db import acquire_lease, claim, get, put, release_lease, reserve_budget
+from app.db import acquire_lease, claim, get, put, release_lease, renew_lease, reserve_budget
 from app.services.freshness import local_now
 from app.services.trading_calendar import session as is_session
 from app.trading import order_intents as oi
@@ -225,7 +225,10 @@ RANGE_RETRY = 600
 RANGE_REASONS = {  # Fixed phrases only: shown on the card and logged, never upstream text.
     'no_token': '伺服器未設定 FinMind', 'cooldown': 'FinMind 額度暫停中', 'budget': '今日 FinMind 額度已用完',
     'busy': '查詢中，請稍後重開', 'http': 'FinMind 連線失敗', 'status': 'FinMind 拒絕查詢',
-    'short': 'FinMind 資料不足一年', 'not_latest': 'FinMind 尚未更新到前一交易日'}
+    'short': 'FinMind 資料不足一年', 'not_latest': 'FinMind 尚未更新到前一交易日',
+    'official_pending': '改用證交所/櫃買資料計算中，約1到2分鐘後重開卡片',
+    'official_failed': '證交所/櫃買資料暫時取不到',
+    'official_busy': '正在計算另一檔，請1到2分鐘後重開卡片再查一次'}
 
 
 LOG = logging.getLogger('uvicorn.error')  # The handler Render shows; app loggers have none.
@@ -283,39 +286,176 @@ def _range_result(code, reason, status=None):
     return {'state': 'unavailable', 'reason': reason, 'retry_at': time.time() + RANGE_RETRY}
 
 
-def year_range(code, until):
+def _usable(record):
+    """A cached range record still in force. Records without a reason predate the reason codes."""
+    return bool(record) and (record.get('state') == 'ok'
+                             or (record.get('reason') and record.get('retry_at', 0) > time.time()))
+
+
+def year_range(code, until, market='TW'):
     """Highest high and lowest low of the 365 days up to `until` (not adjusted for dividends).
 
-    One FinMind request per symbol per session, cached. Returns the cached record:
-    state 'ok' with the range, or 'unavailable' with a fixed reason code. Never blocks the quote.
+    FinMind first (one request); if it fails, the official monthly pages in the background.
+    Returns state 'ok' with the range, or 'unavailable' with a fixed reason code. Never blocks the quote.
     """
     key = f'trade:range:{code}:{until.isoformat()}'
     cached = get(key)
-    if cached and (cached.get('state') == 'ok' or cached.get('retry_at', 0) > time.time()):
+    if _usable(cached):
         return cached
     token = os.getenv('FINMIND_TOKEN', '').strip()
-    if not token:
-        return _range_result(code, 'no_token')
-    if time.time() < get('annual:source:finmind', {}).get('next_attempt', 0):
-        return _range_result(code, 'cooldown')
+    skip = get(key + ':finmind-skip', {}).get('until', 0) > time.time()
+    if not token or skip or time.time() < get('annual:source:finmind', {}).get('next_attempt', 0):
+        if not skip:
+            _range_result(code, 'no_token' if not token else 'cooldown')
+        return start_official_range(code, until, key, market)
     start = until - timedelta(days=364)  # 365 calendar days including both ends.
     lock = acquire_lease(key + ':lock', 15)
     if not lock:
-        # Transient: another request holds the fetch. Not cached or logged; no_token and
-        # cooldown are not cached either, since they are cheap local checks.
+        # Transient: another request holds the fetch. Not cached or logged.
         return {'state': 'unavailable', 'reason': 'busy'}
     try:
         cached = get(key)
-        if cached and (cached.get('state') == 'ok' or cached.get('retry_at', 0) > time.time()):
+        if _usable(cached):
             return cached
         if not reserve_budget('finmind:' + local_now().date().isoformat(), FINMIND_DAILY_CAP):
             result = _range_result(code, 'budget')
         else:
             result = _fetch_year_range(code, start, until, token)
-        put(key, result)
-        return result
+        if result.get('state') == 'ok':
+            put(key, result)
+            return result
+        put(key + ':finmind-skip', {'until': time.time() + RANGE_RETRY})
     finally:
         release_lease(key + ':lock', lock)
+    return start_official_range(code, until, key, market)
+
+
+OFFICIAL_SECONDS = 240
+
+
+def _months(start, until):
+    first = start.replace(day=1)
+    out = []
+    while first <= until:
+        out.append(first)
+        first = (first + timedelta(days=32)).replace(day=1)
+    return out
+
+
+OFFICIAL_BACKOFF = 1800
+WORKER_KEY = 'trade:range:official-worker'
+
+
+class OfficialUnavailable(Exception):
+    pass
+
+
+def _month_rows(payload, first, start, until):
+    from app.providers.taiwan_official import numeric, trading_date
+    tables = payload.get('tables', [payload]) if isinstance(payload, dict) else []
+    rows, recognised = {}, False
+    for table in tables:
+        fields = [re.sub(r'\s+', '', str(x)) for x in (table.get('fields') or [])]
+        high_col = next((x for x in ('最高價', '最高') if x in fields), None)
+        low_col = next((x for x in ('最低價', '最低') if x in fields), None)
+        if '日期' not in fields or not high_col or not low_col:
+            continue
+        recognised = True
+        for raw in table.get('data') or []:
+            row = dict(zip(fields, raw))
+            try:
+                day = date.fromisoformat(trading_date(row['日期']))
+            except (KeyError, ValueError, TypeError):
+                raise OfficialUnavailable('bad_row') from None
+            if (day.year, day.month) != (first.year, first.month):
+                raise OfficialUnavailable('month_mismatch')
+            raw_high, raw_low = str(row.get(high_col, '')).strip(), str(row.get(low_col, '')).strip()
+            if raw_high in ('--', '---') and raw_low in ('--', '---'):
+                continue  # No trade that day ("--"): nothing to count.
+            high, low = numeric(raw_high), numeric(raw_low)
+            if not (high and low and 0 < low <= high):
+                raise OfficialUnavailable('bad_row')  # Never cache a month with a row we cannot read.
+            if start <= day <= until:
+                rows[day.isoformat()] = [day.isoformat(), str(high), str(low)]
+    # Every month in a year window has sessions; an unrecognised or empty month means a bad page.
+    if not recognised or not rows:
+        raise OfficialUnavailable('bad_month')
+    return list(rows.values())
+
+
+def official_range_rows(code, market, start, until, request=None):
+    """Daily highs and lows from the official monthly pages (TWSE STOCK_DAY / TPEx tradingStock).
+
+    Every month must parse, or the whole range is refused. Finished months are cached for good.
+    """
+    from app.providers.taiwan_official import _request
+    request = request or _request
+    out = []
+    current = until.replace(day=1)
+    for first in _months(start, until):
+        cache_key = f'trade:month-hl:{market}:{code}:{first:%Y%m}'
+        cached = get(cache_key) if first < current else None
+        if cached is None:
+            if market == 'TW':
+                payload = request('https://www.twse.com.tw/exchangeReport/STOCK_DAY',
+                                  {'response': 'json', 'date': first.strftime('%Y%m%d'), 'stockNo': code})
+            else:
+                payload = request('https://www.tpex.org.tw/www/zh-tw/afterTrading/tradingStock',
+                                  {'response': 'json', 'date': first.strftime('%Y/%m/%d'), 'code': code})
+            month_end = until if first == current else (first + timedelta(days=32)).replace(day=1) - timedelta(days=1)
+            month = _month_rows(payload, first, first, month_end)
+            if first < current:
+                put(cache_key, month)
+        else:
+            month = cached
+        out += [(d, Decimal(h), Decimal(l)) for d, h, l in month if str(start) <= d <= str(until)]
+    return out
+
+
+def _summarise(rows, until, source):
+    top = max(rows, key=lambda r: (r[1], r[0]))
+    bottom = min(rows, key=lambda r: (r[2], r[0]))
+    return {'state': 'ok', 'source': source, 'from': min(r[0] for r in rows), 'to': str(until), 'sessions': len(rows),
+            'high': f'{top[1]:.2f}', 'high_date': top[0], 'low': f'{bottom[2]:.2f}', 'low_date': bottom[0]}
+
+
+def _official_worker(code, market, until, key, owner):
+    try:
+        rows = official_range_rows(code, market, until - timedelta(days=364), until)
+        if len(rows) >= 120 and max(r[0] for r in rows) == str(until):
+            result = _summarise(rows, until, 'official')
+            LOG.info('trade_year_range code=%s reason=official_ok status=%s', code, len(rows))
+        else:
+            result = _range_result(code, 'official_failed', len(rows))
+    except Exception as exc:
+        status = getattr(getattr(exc, 'response', None), 'status_code', None)
+        if status in (403, 429):  # The exchange is pushing back: leave it alone for a while.
+            put('trade:range:official-backoff', {'until': time.time() + OFFICIAL_BACKOFF})
+        result = _range_result(code, 'official_failed', status if isinstance(status, int) else type(exc).__name__)
+    # Write only while this worker still holds the lease, so a lapsed worker never overwrites.
+    if renew_lease(WORKER_KEY, owner, 5):
+        put(key, result)
+    release_lease(WORKER_KEY, owner)
+
+
+def _spawn(target, *args):
+    import threading
+    threading.Thread(target=target, args=args, daemon=True).start()
+
+
+def start_official_range(code, until, key, market):
+    """One background worker at a time computes a range from official pages (about 40 to 120 s)."""
+    if get('trade:range:official-backoff', {}).get('until', 0) > time.time():
+        return {'state': 'unavailable', 'reason': 'official_failed'}
+    owner = acquire_lease(WORKER_KEY, OFFICIAL_SECONDS)
+    if not owner:
+        running = get(WORKER_KEY + ':symbol', {})
+        if running.get('key') == key and running.get('until', 0) > time.time():
+            return {'state': 'unavailable', 'reason': 'official_pending'}  # This stock is the one running.
+        return {'state': 'unavailable', 'reason': 'official_busy'}  # Not scheduled; retry on the next open.
+    put(WORKER_KEY + ':symbol', {'key': key, 'until': time.time() + OFFICIAL_SECONDS})
+    _spawn(_official_worker, code, market, until, key, owner)
+    return {'state': 'unavailable', 'reason': 'official_pending'}
 
 
 def _fetch_year_range(code, start, until, token):
@@ -326,7 +466,8 @@ def _fetch_year_range(code, start, until, token):
                                        'end_date': str(until)},
                              headers={'Authorization': 'Bearer ' + token}, max_bytes=262144, seconds=6)
     except Exception as exc:
-        return _range_result(code, 'http', type(exc).__name__)  # Exception type only, never its text.
+        status = getattr(getattr(exc, 'response', None), 'status_code', None)
+        return _range_result(code, 'http', status if isinstance(status, int) else type(exc).__name__)
     status = payload.get('status') if isinstance(payload, dict) else None
     if status != 200 or not isinstance(payload.get('data'), list):
         return _range_result(code, 'status', status if isinstance(status, int) else None)
@@ -345,10 +486,7 @@ def _fetch_year_range(code, start, until, token):
         return _range_result(code, 'short', len(rows))
     if max(r[0] for r in rows) != str(until):
         return _range_result(code, 'not_latest', max(r[0] for r in rows))
-    top = max(rows, key=lambda r: (r[1], r[0]))
-    bottom = min(rows, key=lambda r: (r[2], r[0]))
-    return {'state': 'ok', 'from': min(r[0] for r in rows), 'to': str(until), 'sessions': len(rows),
-            'high': f'{top[1]:.2f}', 'high_date': top[0], 'low': f'{bottom[2]:.2f}', 'low_date': bottom[0]}
+    return _summarise(rows, until, 'finmind')
 
 
 def session_close(day):
@@ -396,9 +534,9 @@ def quote(code: str, authorization: str = Header(default='')):
     reference, data = lookup(code)
     down, up = oi.price_band(reference)
     _, previous = sessions(local_now())
-    span = year_range(reference.symbol, previous)
-    ok = span.get('state') == 'ok'
     market = 'TWO' if str(data.get('symbol', '')).endswith('.TWO') else 'TW'
+    span = year_range(reference.symbol, previous, market)
+    ok = span.get('state') == 'ok'
     live = live_quote(reference.symbol, market)
     return {'live': live, 'version': os.getenv('RENDER_GIT_COMMIT', '')[:7],'year_range': {k: span[k] for k in ('high', 'high_date', 'low', 'low_date', 'from', 'to')} if ok else None,
             'year_range_note': None if ok else RANGE_REASONS.get(span.get('reason'), '暫無資料'),

@@ -1,4 +1,5 @@
 import threading
+from decimal import Decimal
 import time
 from datetime import date, datetime
 
@@ -11,6 +12,7 @@ from app.config import settings
 from app.db import get, put
 
 LIVE = trade.live_quote
+OFFICIAL_ROWS = trade.official_range_rows
 
 OWNER = 'U' + 'a' * 32
 OTHER = 'U' + 'b' * 32
@@ -33,6 +35,8 @@ def client(monkeypatch):
     monkeypatch.setattr(research, 'cached_quote', lambda s: quotes.get(s))
     monkeypatch.setattr(research, 'research', lambda s, refresh=False: quotes.get(s) or (_ for _ in ()).throw(KeyError(s)))
     monkeypatch.setattr(trade, 'live_quote', lambda code, market: None)
+    monkeypatch.setattr(trade, '_spawn', lambda target, *args: target(*args))  # Run the official worker inline.
+    monkeypatch.setattr(trade, 'official_range_rows', lambda *a, **k: [])
     clock = {'now': datetime(2026, 12, 15, 10, 0)}
     monkeypatch.setattr(trade, 'local_now', lambda: clock['now'])
     with TestClient(app) as c:
@@ -278,17 +282,65 @@ def test_year_range_unavailable(client, monkeypatch):
     headers = login(client, monkeypatch)
     monkeypatch.delenv('FINMIND_TOKEN', raising=False)
     q = client.get('/trade/quote/2330', headers=headers).json()
-    assert q['year_range'] is None and q['year_range_note'] == '伺服器未設定 FinMind'
-    monkeypatch.setenv('FINMIND_TOKEN', 't')
-    monkeypatch.setattr(http, 'fetch_json', lambda *a, **k: {'status': 200, 'data': year_rows(days=30)})
+    # No FinMind: the official fallback runs (inline here) and finds nothing.
+    assert q['year_range'] is None and q['year_range_note'] == '改用證交所/櫃買資料計算中，約1到2分鐘後重開卡片'
     q = client.get('/trade/quote/2330', headers=headers).json()
-    assert q['year_range'] is None and q['year_range_note'] == 'FinMind 資料不足一年'
+    assert q['year_range_note'] == '證交所/櫃買資料暫時取不到'
+    assert client.get('/trade/quote/2330', headers=headers).status_code == 200
+
+
+def test_finmind_reasons(client, monkeypatch):
+    import app.providers.bounded_http as http
+    start, until = date(2025, 12, 15), date(2026, 12, 14)
+    monkeypatch.setattr(http, 'fetch_json', lambda *a, **k: {'status': 200, 'data': year_rows(days=30)})
+    assert trade._fetch_year_range('2330', start, until, 't')['reason'] == 'short'
+
+    class Resp:
+        status_code = 402
 
     def boom(*a, **k):
-        raise RuntimeError('net')
+        err = RuntimeError('quota')
+        err.response = Resp()
+        raise err
     monkeypatch.setattr(http, 'fetch_json', boom)
-    assert trade.year_range('2317', date(2026, 12, 14))['reason'] == 'http'
-    assert client.get('/trade/quote/2330', headers=headers).status_code == 200
+    assert trade._fetch_year_range('2330', start, until, 't')['reason'] == 'http'
+
+
+def test_finmind_failure_falls_back_to_official(client, monkeypatch):
+    import app.providers.bounded_http as http
+    monkeypatch.setenv('FINMIND_TOKEN', 't')
+    calls = []
+
+    def finmind(*a, **k):
+        calls.append(1)
+        return {'status': 402}
+    monkeypatch.setattr(http, 'fetch_json', finmind)
+    rows = [(r['date'], Decimal(str(r['max'])), Decimal(str(r['min']))) for r in year_rows()]
+    monkeypatch.setattr(trade, 'official_range_rows', lambda *a, **k: rows)
+    until = date(2026, 12, 14)
+    assert trade.year_range('2330', until)['reason'] == 'official_pending'
+    span = trade.year_range('2330', until)
+    assert span['state'] == 'ok' and span['source'] == 'official' and span['high'] == '1100.00'
+    assert len(calls) == 1  # FinMind is not retried once the official result exists.
+
+
+def test_old_reasonless_failure_record_is_ignored(client, monkeypatch):
+    monkeypatch.delenv('FINMIND_TOKEN', raising=False)
+    put('trade:range:2330:2026-12-14', {'state': 'unavailable', 'retry_at': time.time() + 3600})
+    assert trade.year_range('2330', date(2026, 12, 14))['reason'] == 'official_pending'
+
+
+def test_official_rows_parse_both_markets():
+    twse = {'fields': ['日期', '成交股數', '開盤價', '最高價', '最低價', '收盤價'],
+            'data': [['115/12/14', '1,000', '950.00', '960.00', '940.00', '955.00'],
+                     ['115/12/13', '0', '--', '--', '--', '--']]}
+    tpex = {'tables': [{'fields': ['日 期', '成交仟股', '開盤', '最高', '最低', '收盤'],
+                        'data': [['115/12/14', '10', '490', '495.5', '480', '491']]}]}
+    start, until = date(2026, 12, 1), date(2026, 12, 14)
+    tw = OFFICIAL_ROWS('2330', 'TW', start, until, request=lambda url, params: twse)
+    assert tw == [('2026-12-14', Decimal('960.0'), Decimal('940.0'))]
+    two = OFFICIAL_ROWS('6488', 'TWO', start, until, request=lambda url, params: tpex)
+    assert two == [('2026-12-14', Decimal('495.5'), Decimal('480.0'))]
 
 
 @pytest.mark.parametrize('field,value', [('quantity', '²'), ('sell_price', '1e40'), ('buy_price', '９４０'),
@@ -413,11 +465,11 @@ def test_refresh_failure_keeps_stale_as_503(client, monkeypatch):
 
 def test_year_range_not_latest_and_status(client, monkeypatch):
     import app.providers.bounded_http as http
-    monkeypatch.setenv('FINMIND_TOKEN', 't')
+    start, until = date(2025, 12, 15), date(2026, 12, 14)
     monkeypatch.setattr(http, 'fetch_json', lambda *a, **k: {'status': 200, 'data': year_rows(until=date(2026, 12, 12))})
-    assert trade.year_range('2330', date(2026, 12, 14))['reason'] == 'not_latest'
+    assert trade._fetch_year_range('2330', start, until, 't')['reason'] == 'not_latest'
     monkeypatch.setattr(http, 'fetch_json', lambda *a, **k: {'status': 402, 'msg': 'quota'})
-    assert trade.year_range('2317', date(2026, 12, 14))['reason'] == 'status'
+    assert trade._fetch_year_range('2317', start, until, 't')['reason'] == 'status'
 
 
 def test_year_range_log_has_no_upstream_text(client, monkeypatch, caplog):
@@ -426,7 +478,7 @@ def test_year_range_log_has_no_upstream_text(client, monkeypatch, caplog):
     rows = year_rows(until=date(2026, 12, 12)) + [{'stock_id': '2330', 'date': '2026-12-13\nINJECTED', 'max': 1, 'min': 1}]
     monkeypatch.setattr(http, 'fetch_json', lambda *a, **k: {'status': 200, 'data': rows})
     with caplog.at_level('INFO', logger='uvicorn.error'):
-        assert trade.year_range('2330', date(2026, 12, 14))['reason'] == 'not_latest'
+        assert trade._fetch_year_range('2330', date(2025, 12, 15), date(2026, 12, 14), 't')['reason'] == 'not_latest'
     assert 'INJECTED' not in caplog.text and 'status=2026-12-12' in caplog.text
 
 
@@ -468,3 +520,80 @@ def test_quote_shows_live_and_version(client, monkeypatch):
     headers = login(client, monkeypatch)
     q = client.get('/trade/quote/2330', headers=headers).json()
     assert q['live']['price'] == '965.00' and q['version'] == 'abcdef1' and q['reference_close'] == '950.00'
+
+
+def test_official_rows_refuse_bad_month_and_cache_finished_months(client):
+    good = lambda first: {'fields': ['日期', '最高價', '最低價'],
+                          'data': [[f'{first.year - 1911}/{first.month:02d}/02', '10', '9']]}
+    seen = []
+
+    def request(url, params):
+        first = date(int(params['date'][:4]), int(params['date'][4:6]), 1)
+        seen.append(first)
+        return good(first)
+    start, until = date(2025, 12, 15), date(2026, 12, 14)
+    rows = OFFICIAL_ROWS('2330', 'TW', start, until, request=request)
+    assert len(seen) == 13 and len(rows) == 12  # 2025-12-02 is before the window start.
+    seen.clear()
+    OFFICIAL_ROWS('2330', 'TW', start, until, request=request)
+    assert seen == [date(2026, 12, 1)]  # Only the running month is fetched again.
+
+    def roc(params):
+        return f"{int(params['date'][:4]) - 1911}/{params['date'][4:6]}/02"
+
+    def garbled(url, params):
+        return {'fields': ['日期', '最高價', '最低價'], 'data': [[roc(params), 'x', '9']]}
+    with pytest.raises(trade.OfficialUnavailable):
+        OFFICIAL_ROWS('1102', 'TW', start, until, request=garbled)
+
+    def blank(url, params):
+        return {'fields': ['日期', '最高價', '最低價'], 'data': [[roc(params), '', '']]}
+    with pytest.raises(trade.OfficialUnavailable):
+        OFFICIAL_ROWS('1103', 'TW', start, until, request=blank)
+
+    def empty(url, params):
+        return {'fields': ['日期', '最高價', '最低價'], 'data': []}
+    with pytest.raises(trade.OfficialUnavailable):
+        OFFICIAL_ROWS('1101', 'TW', start, until, request=empty)
+    assert get('trade:month-hl:TW:1101:202512') is None  # A bad month is never cached.
+
+    def broken(url, params):
+        return {'stat': 'error'}
+    with pytest.raises(trade.OfficialUnavailable):
+        OFFICIAL_ROWS('2317', 'TW', start, until, request=broken)
+
+
+def test_lapsed_worker_does_not_write(client, monkeypatch):
+    monkeypatch.setattr(trade, 'official_range_rows', lambda *a, **k: [])
+    trade._official_worker('2330', 'TW', date(2026, 12, 14), 'trade:range:2330:2026-12-14', 'not-the-owner')
+    assert get('trade:range:2330:2026-12-14') is None
+
+
+def test_backoff_after_exchange_refusal(client, monkeypatch):
+    class Resp:
+        status_code = 403
+
+    def refuse(*a, **k):
+        err = RuntimeError('waf')
+        err.response = Resp()
+        raise err
+    monkeypatch.setattr(trade, 'official_range_rows', refuse)
+    until = date(2026, 12, 14)
+    assert trade.start_official_range('2330', until, 'trade:range:2330:2026-12-14', 'TW')['reason'] == 'official_pending'
+    assert get('trade:range:2330:2026-12-14')['reason'] == 'official_failed'
+    assert trade.start_official_range('2317', until, 'trade:range:2317:2026-12-14', 'TW')['reason'] == 'official_failed'
+
+
+def test_worker_busy_is_not_reported_as_pending(client):
+    from app.db import acquire_lease
+    assert acquire_lease(trade.WORKER_KEY, 60)
+    span = trade.start_official_range('2330', date(2026, 12, 14), 'trade:range:2330:2026-12-14', 'TW')
+    assert span['reason'] == 'official_busy'
+
+
+def test_same_symbol_running_reports_pending(client, monkeypatch):
+    monkeypatch.setattr(trade, '_spawn', lambda target, *args: None)  # Leave the worker "running".
+    key = 'trade:range:2330:2026-12-14'
+    assert trade.start_official_range('2330', date(2026, 12, 14), key, 'TW')['reason'] == 'official_pending'
+    assert trade.start_official_range('2330', date(2026, 12, 14), key, 'TW')['reason'] == 'official_pending'
+    assert trade.start_official_range('2317', date(2026, 12, 14), 'trade:range:2317:2026-12-14', 'TW')['reason'] == 'official_busy'
