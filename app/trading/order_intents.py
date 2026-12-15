@@ -4,8 +4,10 @@ The card asks for a symbol, a lower buy price, an upper sell price and a
 quantity in shares or in TWD. Both prices are triggers (owner's choice,
 2026-12-15): nothing is sent until the price falls to the buy price; then a
 limit buy at that price is sent. Only after shares fill, and the price rises to
-the sell price, a limit sell for the filled shares is sent. Triggers are valid
-for the one target session. This module only
+the sell price, a limit sell for the filled shares is sent. An optional gain
+percentage adds an OR condition (owner, 2026-12-15): the sell also fires once
+the price is that many percent above the average fill price, whichever comes
+first. Triggers are valid for the one target session. This module only
 validates and normalises; execution is a separate, later step that must check
 everything again with the broker's own data.
 """
@@ -24,7 +26,7 @@ LOT = 1000
 LIMIT_RATE = Decimal("0.10")
 CODE = re.compile(r"[0-9]{4,6}[A-Z]?")
 MAX_SHARES = 999_000
-VALIDATION_VERSION = 3
+VALIDATION_VERSION = 4
 
 
 class IntentRejected(ValueError):
@@ -44,6 +46,25 @@ class Reference:
 
 PRICE_TEXT = re.compile(r"[0-9]{1,6}(?:\.[0-9]{1,2})?")
 SHARES_TEXT = re.compile(r"[0-9]{1,9}")
+GAIN_TEXT = re.compile(r"[0-9]{1,2}(?:\.[0-9]{1,2})?")
+MAX_GAIN_PCT = Decimal("20")  # Limit-down to limit-up in one session is about +22%.
+
+
+def gain_target(base, pct, kind, day):
+    """Lowest tick-grid price at least `pct` percent above `base`."""
+    return _to_tick(base * (1 + pct / 100), kind, day, ROUND_CEILING)
+
+
+def _gain(value):
+    text = str(value if value is not None else "").strip()
+    if not text:
+        return None
+    if not GAIN_TEXT.fullmatch(text):
+        raise IntentRejected("invalid_gain_pct")
+    pct = Decimal(text)
+    if not Decimal("0") < pct <= MAX_GAIN_PCT:
+        raise IntentRejected("invalid_gain_pct")
+    return pct
 
 
 def _money(value, code="invalid_price"):
@@ -97,6 +118,7 @@ def build(form, reference, *, max_notional):
         raise IntentRejected("invalid_symbol")
     buy = _money(form.get("buy_price"))
     sell = _money(form.get("sell_price"))
+    gain = _gain(form.get("sell_gain_pct"))
     if not buy < sell:
         raise IntentRejected("sell_must_exceed_buy")
     down, up = price_band(reference)
@@ -145,7 +167,12 @@ def build(form, reference, *, max_notional):
         "band": [f"{down:.2f}", f"{up:.2f}"],
         "mode": "price_trigger",
         "buy_trigger": "last_price_at_or_below_buy",
-        "sell_rule": "after_fill_last_price_at_or_above_sell",
+        "sell_rule": ("after_fill_last_price_at_or_above_sell_or_gain" if gain is not None
+                      else "after_fill_last_price_at_or_above_sell"),
+        # Percent above the average fill price; the sell fires at whichever target is hit first.
+        "sell_gain_pct": None if gain is None else f"{gain:.2f}",
+        # Target if the buy fills exactly at buy_price (shown on the card; execution uses the real fill).
+        "gain_target_at_buy": None if gain is None else f"{gain_target(buy, gain, reference.kind, reference.day):.2f}",
         # Part of the fingerprint, so a changed cap invalidates an open confirmation.
         "max_notional": f"{Decimal(max_notional):.2f}",
     }

@@ -331,3 +331,26 @@ def test_year_range_fetch_is_single_flight(client, monkeypatch):
     monkeypatch.setattr(http, 'fetch_json', lambda *a, **k: pytest.fail('must not fetch while locked'))
     assert acquire_lease('trade:range:2330:2026-12-14:lock', 15)
     assert trade.year_range('2330', date(2026, 12, 14)) is None
+
+
+def test_gain_pct_through_api(client, monkeypatch):
+    headers = login(client, monkeypatch)
+    r = client.post('/trade/preview', headers=headers, json={**FORM, 'sell_gain_pct': '2.5'})
+    assert r.status_code == 200 and r.json()['intent']['sell_gain_pct'] == '2.50'
+    ok = client.post('/trade/intents', headers=headers, json={'confirm': r.json()['confirm'], 'pin': PIN})
+    assert get('trade:intent:' + ok.json()['id'])['intent']['sell_gain_pct'] == '2.50'
+    assert 'id="gain"' in client.get('/trade/form').text
+
+
+def test_null_gain_confirms(client, monkeypatch):
+    headers = login(client, monkeypatch)
+    r = client.post('/trade/preview', headers=headers, json={**FORM, 'sell_gain_pct': None})
+    assert client.post('/trade/intents', headers=headers, json={'confirm': r.json()['confirm'], 'pin': PIN}).status_code == 200
+
+
+def test_gain_above_cap_uses_sell_price_cap(client, monkeypatch):
+    # 990 * 1000 fits 1,000,000; the 9% gain target (1025) * 1000 would not, but the OR fires at 990 first.
+    monkeypatch.setenv('SPARK_MAX_NOTIONAL_PER_ORDER', '1000000')
+    headers = login(client, monkeypatch)
+    r = client.post('/trade/preview', headers=headers, json={**FORM, 'quantity': '1000', 'sell_gain_pct': '9'})
+    assert r.status_code == 200 and r.json()['intent']['gain_target_at_buy'] == '1025.00'

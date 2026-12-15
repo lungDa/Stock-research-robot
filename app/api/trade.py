@@ -296,11 +296,11 @@ def quote(code: str, authorization: str = Header(default='')):
             'band': [f'{down:.2f}', f'{up:.2f}']}
 
 
-FORM_FIELDS = ('symbol', 'buy_price', 'sell_price', 'quantity_mode', 'quantity')
+FORM_FIELDS = ('symbol', 'buy_price', 'sell_price', 'sell_gain_pct', 'quantity_mode', 'quantity')
 
 
 def _form_fields(data):
-    return {key: str(data.get(key, ''))[:32] for key in FORM_FIELDS}
+    return {key: '' if data.get(key) is None else str(data[key])[:32] for key in FORM_FIELDS}
 
 
 def _build(data):
@@ -407,6 +407,7 @@ button:disabled{background:#b8c0cc}.err{color:#c62828;font-size:14px;margin-top:
 <div class="quote" id="quote">輸入代號後顯示股價</div>
 <div class="row"><div><label for="buy">下限買入價</label><input id="buy" inputmode="decimal"></div>
 <div><label for="sell">上限賣出價</label><input id="sell" inputmode="decimal"></div></div>
+<label for="gain">或漲幅達（%，選填）</label><input id="gain" inputmode="decimal" maxlength="5" placeholder="例如 3">
 <div class="row"><div><label for="mode">數量單位</label><select id="mode"><option value="shares">股數</option><option value="amount">金額（元）</option></select></div>
 <div><label for="qty">數量</label><input id="qty" inputmode="numeric"></div></div>
 <button id="preview" disabled>預覽</button>
@@ -420,7 +421,7 @@ button:disabled{background:#b8c0cc}.err{color:#c62828;font-size:14px;margin-top:
 const LIFF_ID=__LIFF_ID__;let session="",confirmToken="";
 const $=id=>document.getElementById(id);
 const err=t=>{$("err").textContent=t||""};
-const CODES={sell_must_exceed_buy:"賣出價要高於買入價",sell_outside_band:"賣出價超出漲跌停範圍",off_tick_grid:"價格不符合升降單位",buy_outside_band:"買入價超出漲跌停範圍",
+const CODES={sell_must_exceed_buy:"賣出價要高於買入價",sell_outside_band:"賣出價超出漲跌停範圍",invalid_gain_pct:"漲幅請填0.01到20之間的數字",off_tick_grid:"價格不符合升降單位",buy_outside_band:"買入價超出漲跌停範圍",
  invalid_price:"價格格式錯誤",quantity_too_small:"數量太少，換算不到1股",invalid_quantity:"數量格式錯誤",invalid_amount:"金額格式錯誤",
  over_notional_per_order:"超過單筆金額上限",invalid_symbol:"股票代號錯誤",unsupported_instrument:"不支援這類商品"};
 async function api(path,opt={}){opt.headers=Object.assign({"Content-Type":"application/json"},opt.headers||{});
@@ -431,7 +432,7 @@ async function start(){try{await liff.init({liffId:LIFF_ID});if(!liff.isLoggedIn
  catch(e){err(e.message)}}
 let timer,quoteSeq=0,previewSeq=0;
 function resetPreview(){previewSeq++;confirmToken="";$("pin").value="";$("pinbox").style.display="none";$("sum").style.display="none"}
-for(const id of ["code","buy","sell","mode","qty"]){$(id).addEventListener("input",resetPreview);$(id).addEventListener("change",resetPreview)}
+for(const id of ["code","buy","sell","gain","mode","qty"]){$(id).addEventListener("input",resetPreview);$(id).addEventListener("change",resetPreview)}
 $("code").addEventListener("input",()=>{clearTimeout(timer);quoteSeq++;timer=setTimeout(loadQuote,400)});
 async function loadQuote(){const seq=++quoteSeq,c=$("code").value.trim();
  if(!session){$("quote").textContent="驗證中，請稍候";return}
@@ -444,12 +445,12 @@ async function loadQuote(){const seq=++quoteSeq,c=$("code").value.trim();
  catch(e){if(seq===quoteSeq)$("quote").textContent=e.message}}
 $("preview").addEventListener("click",async()=>{err("");resetPreview();const seq=previewSeq;
  try{const d=await api("/trade/preview",{method:"POST",body:JSON.stringify({symbol:$("code").value.trim(),buy_price:$("buy").value.trim(),
-  sell_price:$("sell").value.trim(),quantity_mode:$("mode").value,quantity:$("qty").value.trim()})});if(seq!==previewSeq)return;
+  sell_price:$("sell").value.trim(),sell_gain_pct:$("gain").value.trim(),quantity_mode:$("mode").value,quantity:$("qty").value.trim()})});if(seq!==previewSeq)return;
   confirmToken=d.confirm;const i=d.intent;
   const legs=i.legs.map(l=>(l.board==="regular"?"一般盤 ":"盤中零股 ")+l.shares+" 股").join("、");
-  $("sum").textContent=`${i.symbol} 跌到 ${i.buy_price} 才送買單，買 ${i.shares} 股（約 ${Number(i.notional).toLocaleString()} 元，${legs}），買進成交後，漲到 ${i.sell_price} 才送賣單。僅限 ${i.session} 當日有效。`;
+  $("sum").textContent=`${i.symbol} 跌到 ${i.buy_price} 才送買單，買 ${i.shares} 股（約 ${Number(i.notional).toLocaleString()} 元，${legs}），買進成交後，漲到 ${i.sell_price}${i.sell_gain_pct?`，或比成交均價漲 ${i.sell_gain_pct}%（以 ${i.buy_price} 成交約 ${i.gain_target_at_buy}）`:""}才送賣單，先到先賣。僅限 ${i.session} 當日有效。`;
   $("sum").style.display="block";$("pinbox").style.display="block"}catch(e){if(seq===previewSeq)err(e.message)}});
-const FIELDS=["code","buy","sell","mode","qty","preview","confirm"];
+const FIELDS=["code","buy","sell","gain","mode","qty","preview","confirm"];
 function lock(on){for(const id of FIELDS)$(id).disabled=on}
 $("confirm").addEventListener("click",async()=>{err("");const token=confirmToken,pin=$("pin").value;$("pin").value="";
  if(!token){err("請先預覽");return}lock(true);  // No edits or new previews until this answer is in.

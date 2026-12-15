@@ -76,3 +76,19 @@ def test_caps_and_fingerprint():
     assert oi.fingerprint(a) == oi.fingerprint(b) != oi.fingerprint(c)
     rejected("unsupported_instrument", form(), ref=oi.Reference("2330", "WARRANT", Decimal("950"), DAY))
     rejected("invalid_form", None)
+
+
+def test_gain_pct_or_condition():
+    intent = oi.build(form(sell_gain_pct="3"), REF, max_notional=CAP)
+    assert intent["sell_gain_pct"] == "3.00"
+    assert intent["sell_rule"] == "after_fill_last_price_at_or_above_sell_or_gain"
+    assert intent["gain_target_at_buy"] == "969.00"  # 940 * 1.03 = 968.2, up to the 1-point tick.
+    plain = oi.build(form(), REF, max_notional=CAP)
+    assert plain["sell_gain_pct"] is None and plain["sell_rule"] == "after_fill_last_price_at_or_above_sell"
+    assert oi.fingerprint(intent) != oi.fingerprint(plain)
+    assert oi.build(form(sell_gain_pct=""), REF, max_notional=CAP) == plain
+
+
+@pytest.mark.parametrize("value", ["0", "20.01", "abc", "-3", "1e1", "３", "5.123"])
+def test_gain_pct_rejected(value):
+    rejected("invalid_gain_pct", form(sell_gain_pct=value))
