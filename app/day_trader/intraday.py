@@ -12,10 +12,11 @@ from datetime import datetime, time
 from math import isclose, isfinite
 
 SOURCE = 'yuanta_spark_1m'
+VERSION = 2   # Older summaries fail complete() and are fetched again.
 OPEN = time(9, 0)
 CLOSE = time(13, 30)
 MIDDAY = time(13, 0)
-MIDDAY_FROM = time(12, 55)     # The 13:00 reference must come from a bar this late.
+FIRST_BY = time(9, 1)          # First bar 09:00 (start-stamped) or 09:01 (end-stamped).
 MIN_BARS = 240                 # 270 one-minute bars in a full session.
 PRICE_TOLERANCE = 1e-6         # Float noise only: the close must equal the official close.
 
@@ -60,10 +61,12 @@ def summarize(bars, session_date):
     if volume <= 0:
         return None
     vwap = sum((v[1] + v[2] + v[3]) / 3 * vol for _, v, vol in picked) / volume
-    midday = [v[3] for at, v, _ in picked if MIDDAY_FROM <= at.time() <= MIDDAY]
+    if picked[0][0].time() > FIRST_BY:
+        return None   # The opening minutes are missing.
+    midday = [v[3] for at, v, _ in picked if at.time() == MIDDAY]
     if not midday:
-        return None
-    return {'source': SOURCE, 'date': session_date, 'bars': len(picked),
+        return None   # No bar stamped exactly 13:00.
+    return {'source': SOURCE, 'version': VERSION, 'date': session_date, 'bars': len(picked),
             'first': picked[0][0].isoformat(), 'last': picked[-1][0].isoformat(),
             'open': picked[0][1][0], 'high': max(v[1] for _, v, _ in picked),
             'low': min(v[2] for _, v, _ in picked), 'close': picked[-1][1][3],
@@ -78,7 +81,7 @@ def verified(summary, session_date, official_close):
 
 def complete(summary, session_date):
     """Structural checks of a stored summary (everything but the official close)."""
-    if not isinstance(summary, dict) or summary.get('source') != SOURCE:
+    if not isinstance(summary, dict) or summary.get('source') != SOURCE or summary.get('version') != VERSION:
         return False
     if summary.get('date') != session_date or type(summary.get('bars')) is not int:
         return False
@@ -90,7 +93,7 @@ def complete(summary, session_date):
     except (KeyError, TypeError, ValueError):
         return False
     if (last.date().isoformat() != session_date or last.time() != CLOSE
-            or first.date() != last.date() or not OPEN <= first.time() < MIDDAY):
+            or first.date() != last.date() or not OPEN <= first.time() <= FIRST_BY):
         return False
     if type(summary.get('volume_raw')) is not int or summary['volume_raw'] <= 0:
         return False

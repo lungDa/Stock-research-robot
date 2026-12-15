@@ -129,8 +129,11 @@ def test_no_rebuild_when_cached_quotes_match_target(monkeypatch):
     from app.day_trader import reporting
     from app.services import market_recommendations as mr
     monkeypatch.setattr(mr,'collect',lambda *a:(_ for _ in ()).throw(AssertionError('should not collect')))
-    quotes=[{'symbol':'2330.TW','date':'2026-12-14'}]
-    assert reporting._target_day_quotes(quotes,['2330.TW'],'alice','2026-12-14',{},0)==(quotes,0)
+    monkeypatch.setattr(reporting,'_with_month_history',lambda data,day:data)
+    quotes=[{'symbol':'2330.TW','date':'2026-12-14','ma20':1.0,'ma60':1.0}]
+    out,rebuilt=reporting._target_day_quotes(quotes,['2330.TW'],'alice','2026-12-14',{},0)
+    # Kept (no collect), but without daily conditions: no verified gap-free history.
+    assert rebuilt==0 and out[0]['symbol']=='2330.TW' and out[0]['ma60'] is None
 
 
 def _month_rows(start_day, count):
@@ -220,3 +223,18 @@ def test_public_reason_codes_never_echo_raw_text(monkeypatch):
     reasons = reporting.refresh_cached('alice', '2026-12-14')['missing_reasons']
     assert 'SECRET' not in str(reasons)
     assert reasons['adjustment'] == {'other': 1}
+
+
+def test_verified_quote_with_history_gap_loses_daily_conditions(monkeypatch):
+    from app.day_trader import reporting
+    from app.services import market_recommendations as mr
+    monkeypatch.setattr(mr, 'is_session', lambda day: day.weekday() < 5)
+    reporting._SESSIONS.clear()
+    monkeypatch.setattr(reporting, '_with_month_history', lambda data, day: data)
+    full = [{'date': r['date'], 'close': r['close']} for r in _month_rows('2026-09-01', 90) if r['date'] <= '2026-12-14']
+    good = {'symbol': '2330.TW', 'date': '2026-12-14', 'price': 1.0, 'adjustment_status': 'verified',
+            'ma20': 1.0, 'ma60': 1.0, 'history': full}
+    gap = {**good, 'symbol': '2317.TW', 'history': [r for r in full if r['date'] != '2026-11-20']}
+    out, _ = reporting._target_day_quotes([good, gap], ['2330.TW', '2317.TW'], 'alice', '2026-12-14', {}, 0)
+    assert out[0]['ma60'] == 1.0 and out[1]['ma60'] is None
+    reporting._SESSIONS.clear()

@@ -81,23 +81,53 @@ def _target_day_quotes(quotes, symbols, user, target_date, snapshots, deadline, 
         for data,_rows in items:
             by_symbol[data['symbol']]=data
     for symbol,data in list(by_symbol.items()):
-        if (data.get('date')==target_date and data.get('adjustment_status')!='verified'
-                and symbol.endswith(('.TW','.TWO')) and not stale(symbol)):
-            by_symbol[symbol]=_with_month_history(data,target_date)
+        if data.get('date')!=target_date or not symbol.endswith(('.TW','.TWO')) or stale(symbol):
+            continue
+        if not _daily_ready(data,target_date):
+            data=_with_month_history(data,target_date)
+            # Daily conditions only from a verified, gap-free 60-session history.
+            by_symbol[symbol]=data if _daily_ready(data,target_date) else _without_daily(data)
     return [by_symbol[s] for s in symbols if s in by_symbol and not stale(s)],len(items)
+
+
+_SESSIONS={}   # {date: (checked_at, is_session)}: one calendar read per day per hour.
+
+
+def _is_session(day):
+    import time
+    from app.services.market_recommendations import is_session
+    hit=_SESSIONS.get(day)
+    if hit is None or time.monotonic()-hit[0]>3600:
+        hit=_SESSIONS[day]=(time.monotonic(),is_session(day))
+    return hit[1]
 
 
 def _continuous(rows, target_date):
     """Every exchange session from the first row to target_date has a row."""
     from datetime import date, timedelta
-    from app.services.market_recommendations import is_session
-    if not rows or rows[-1]['date']!=target_date:return False
-    have={r['date'] for r in rows}
-    day=date.fromisoformat(rows[0]['date']);end=date.fromisoformat(target_date)
-    while day<=end:
-        if is_session(day) and day.isoformat() not in have:return False
-        day+=timedelta(days=1)
+    if not rows or rows[-1].get('date')!=target_date:return False
+    have={r.get('date') for r in rows}
+    try:
+        day=date.fromisoformat(rows[0]['date']);end=date.fromisoformat(target_date)
+        while day<=end:
+            if _is_session(day) and day.isoformat() not in have:return False
+            day+=timedelta(days=1)
+    except (KeyError,TypeError,ValueError,RuntimeError):
+        return False
     return True
+
+
+def _daily_ready(data, target_date):
+    """Verified adjustment, 60 sessions and no missing session in the history."""
+    rows=sorted([r for r in data.get('history') or [] if isinstance(r,dict) and isinstance(r.get('date'),str)],
+                key=lambda r:r['date'])
+    return (data.get('adjustment_status')=='verified' and data.get('ma60') is not None
+            and len(rows)>=60 and _continuous(rows,target_date))
+
+
+def _without_daily(data):
+    return {**data,'adjustment_status':'missing','adjustment_reason':'歷史日線有缺口，等待月份回補',
+            'ma20':None,'ma60':None,'volatility':None}
 
 
 def _with_month_history(data, target_date):
@@ -129,7 +159,7 @@ def _with_month_history(data, target_date):
         else:
             return data
         ordered=sorted(rows.values(),key=lambda r:r['date'])
-        if not _continuous(ordered[-60:],target_date):return data
+        if not _continuous(ordered,target_date):return data
         rebuilt=build_result(symbol,ordered,data,[])
     except (ValueError,TypeError,KeyError,RuntimeError):
         return data

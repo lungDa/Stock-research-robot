@@ -55,7 +55,7 @@ def wanted_symbols(read_members=None, read_watches=None, read_prefs=None):
             continue
         # Same bound as the report: the first 30 Taiwan symbols of each list.
         symbols += [s for s in lists(user) if s.endswith(('.TW', '.TWO'))][:30]
-    return list(dict.fromkeys(symbols))[:MAX_SYMBOLS]
+    return list(dict.fromkeys(symbols))   # The fetch cap applies after skipping finished symbols.
 
 
 def missing(symbols, day, get_many):
@@ -100,7 +100,11 @@ def run(env=None, *, ctx=None, session_factory=None, symbols=None, clock=time.mo
         return {**result, 'state': 'closed'}
     wanted = wanted_symbols() if symbols is None else symbols
     all_missing = missing(wanted, day.isoformat(), ctx['get_many'])
-    todo = all_missing[:MAX_SYMBOLS]   # Cap after skipping finished symbols.
+    # Symbols whose query failed in an earlier run today go last, so one bad
+    # symbol cannot use up the login budget for the others.
+    failed_key = f'spark:intraday:failed:{day.isoformat()}'
+    failed = set((ctx['get_many']([failed_key]).get(failed_key) or {}).get('symbols', []))
+    todo = sorted(all_missing, key=lambda s: s in failed)[:MAX_SYMBOLS]
     result.update(symbols=len(wanted), missing=len(all_missing), session=day.isoformat(), last_bar_times={})
     if not todo:
         return {**result, 'state': 'up_to_date'}
@@ -124,8 +128,13 @@ def run(env=None, *, ctx=None, session_factory=None, symbols=None, clock=time.mo
                     if clock() - started > MAX_RUN_SECONDS:
                         result['error'] = 'time_budget'
                         break
-                    # A failed query closes the SPARK session: let it end the run.
-                    bars, rejected = session.kline(symbol, '1m', day, day)
+                    # A failed query closes the SPARK session: let it end the run,
+                    # but remember the symbol (database only, never the log).
+                    try:
+                        bars, rejected = session.kline(symbol, '1m', day, day)
+                    except Exception:
+                        ctx['put_many']({failed_key: {'symbols': sorted(failed | {symbol})}})
+                        raise
                     result['rejected_bars'] += rejected
                     # Time of day of the last bar (no symbol or price): shows how SPARK stamps the close.
                     if bars:

@@ -168,3 +168,34 @@ def test_report_ranks_intraday_only_with_verified_summary(monkeypatch):
     # 2317: close differs; 2412: price has no official source.
     assert report['skipped']['unverified_minute_bars'] == 2
     assert 'intraday' not in report['mode_status']
+
+
+def test_missing_opening_or_old_version_is_incomplete():
+    assert minute.summarize(bars()[20:] + [], '2026-12-15') is None
+    s = minute.summarize(bars(), '2026-12-15')
+    assert not minute.complete({**s, 'version': 1}, '2026-12-15')
+    assert not minute.complete({**s, 'first': '2026-12-15T09:20:00+08:00'}, '2026-12-15')
+
+
+class FailingSession(FakeSession):
+    def kline(self, symbol, period, start, end):
+        if symbol == '1101.TW':
+            raise RuntimeError('boom')
+        return super().kline(symbol, period, start, end)
+
+
+def test_failed_symbol_is_remembered_and_tried_last(monkeypatch):
+    _fake_spark(monkeypatch)
+    stored = {}
+    result = job.run({}, ctx=ctx(stored, []), session_factory=FailingSession, symbols=['1101.TW', '2330.TW'])
+    assert result['state'] == 'failed' and stored['spark:intraday:failed:2026-12-15'] == {'symbols': ['1101.TW']}
+    result = job.run({}, ctx=ctx(stored, []), session_factory=FailingSession, symbols=['1101.TW', '2330.TW'])
+    assert result['stored'] == 1 and 'intraday:minute:2026-12-15:2330.TW' in stored
+
+
+def test_wanted_symbols_are_not_capped_before_skipping_finished(monkeypatch):
+    monkeypatch.setattr('app.services.accounts.can_use_personal', lambda u: True)
+    lists = {'a': [f'{1000 + i}.TW' for i in range(30)], 'b': [f'{2000 + i}.TW' for i in range(30)],
+             'c': [f'{3000 + i}.TW' for i in range(30)]}
+    out = job.wanted_symbols(lambda: list(lists), lists.__getitem__, lambda u: {'enabled': True})
+    assert len(out) == 90
