@@ -31,7 +31,7 @@ SDK 由 workflow 直接從元大官方網址下載 `YuantaSparkAPI_linux-x64_Pyt
 
 1. GitHub repo → Settings → Environments 建立 `YUANTA_SPARK`，限定 `main` 分支，建議開啟 Required reviewers。
 2. 在該 Environment 新增 secrets：
-   - `YUANTA_SPARK_ACCOUNT`：證券帳號（S + 分公司 4 碼 + 帳號 7 碼）
+   - `YUANTA_SPARK_ACCOUNT`：證券帳號（S + 分公司代號 4 碼，可含英文字母如 981R + 帳號 7 碼）
    - `YUANTA_SPARK_PASSWORD`：登入密碼
    - `YUANTA_SPARK_PFX_B64`：憑證 .pfx 檔的 base64 內容
    - `YUANTA_SPARK_PFX_PASSWORD`：憑證密碼
