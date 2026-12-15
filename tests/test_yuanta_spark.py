@@ -813,7 +813,9 @@ def _unseal(private, sealed):
     size = private.key_size // 8
     key = private.decrypt(blob[:size], padding.OAEP(mgf=padding.MGF1(hashes.SHA256()),
                                                     algorithm=hashes.SHA256(), label=None))
-    return json.loads(AESGCM(key).decrypt(blob[size:size + 12], blob[size + 12:], None))
+    import zlib
+
+    return json.loads(zlib.decompress(AESGCM(key).decrypt(blob[size:size + 12], blob[size + 12:], None)))
 
 
 def test_probe_seals_refusal_texts_only_for_the_key_holder(pfx):
@@ -833,7 +835,7 @@ def test_probe_seals_refusal_texts_only_for_the_key_holder(pfx):
     assert result["error"] == "login_rejected_0003_msg_other"
     output = json.dumps(result, ensure_ascii=False)
     assert "王" not in output and ACCOUNT not in output and "異常" not in output
-    assert _unseal(private, result["sealed"]) == [secret_text]
+    assert _unseal(private, result["sealed"]) == {"texts": [secret_text], "logs": {}}
     plain = spark_probe.probe(env(pfx), session_factory=factory)
     assert "sealed" not in plain and "王" not in json.dumps(plain, ensure_ascii=False)
     _, weak = _rsa_pair(2048)
@@ -858,7 +860,7 @@ def test_failed_login_reply_after_accept_is_sealed(pfx):
     private, public = _rsa_pair()
     result = spark_probe.probe(dict(env(pfx), SPARK_DIAG_PUBKEY=public), session_factory=factory)
     assert result["error"] == "login_failed_0003" and ACCOUNT not in json.dumps(result)
-    assert _unseal(private, result["sealed"]) == ["Login 執行異常，認證資料無法取得", "帳號狀態異常 S00001234567"]
+    assert _unseal(private, result["sealed"])["texts"] == ["Login 執行異常，認證資料無法取得", "帳號狀態異常 S00001234567"]
 
 
 def test_successful_login_seals_nothing(pfx):
@@ -874,3 +876,39 @@ def test_successful_login_seals_nothing(pfx):
     _, public = _rsa_pair()
     result = spark_probe.probe(dict(env(pfx), SPARK_DIAG_PUBKEY=public), session_factory=factory)
     assert result["authenticated"] is True and "sealed" not in result
+
+
+def test_probe_seals_sdk_logs_when_login_fails_silently(pfx):
+    def silent(self, *args):
+        with open(os.path.join(self.log_dir, "System.txt"), "w", encoding="big5") as handle:
+            handle.write("[LoginPfx] Error:王小明 S00001234567 something broke\n")
+        return False
+
+    def factory(settings, log_dir):
+        sdk = make_sdk()
+        sdk.YuantaSparkAPITrader = lambda d: type("T", (FakeTrader,), {"Login": silent})(sdk, d)
+        return ys.SparkSession(settings, sdk=sdk, list_type=Lists(), timeout=1, log_dir=log_dir)
+
+    private, public = _rsa_pair()
+    result = spark_probe.probe(dict(env(pfx), SPARK_DIAG_PUBKEY=public), session_factory=factory)
+    assert result["error"] == "login_rejected"
+    output = json.dumps(result, ensure_ascii=False)
+    assert "王" not in output and ACCOUNT not in output and "broke" not in output
+    opened = _unseal(private, result["sealed"])
+    import base64
+
+    assert opened["texts"] == []
+    assert "something broke" in base64.b64decode(opened["logs"]["System.txt"]).decode("big5")
+
+
+def test_log_tails_keep_newest_bytes_and_prefer_system_logs(tmp_path, monkeypatch):
+    import base64
+
+    monkeypatch.setattr(spark_probe, "LOG_TAIL_BYTES", 10)
+    monkeypatch.setattr(spark_probe, "LOG_TOTAL_BYTES", 15)
+    (tmp_path / "a_other.txt").write_bytes(b"0123456789abcdefOTHER")
+    (tmp_path / "z_System.txt").write_bytes(b"old old old NEWEST-ERR")
+    tails = spark_probe.log_tails(str(tmp_path))
+    assert base64.b64decode(tails["z_System.txt"]) == b"NEWEST-ERR"[-10:]
+    assert base64.b64decode(tails["a_other.txt"]) == b"OTHER"
+    assert spark_probe.log_tails(str(tmp_path / "missing")) == {}
