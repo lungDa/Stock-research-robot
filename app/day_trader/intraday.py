@@ -1,0 +1,111 @@
+"""Intraday (day-trade) research conditions from one session of 1-minute bars.
+
+Bars come from Yuanta SPARK GetKLine (1-minute) via jobs.spark_intraday. Only
+a compact summary of the session is stored; the score is rebuilt here when a
+report is made, and only after the summary is checked against the official
+daily close of the same session. Research only: never sizes or places trades.
+
+Volume units from SPARK are not verified (shares or lots), so only relative
+volume (the VWAP weighting) is used, never an absolute volume threshold.
+"""
+from datetime import datetime, time
+from math import isclose, isfinite
+
+SOURCE = 'yuanta_spark_1m'
+OPEN = time(9, 0)
+CLOSE = time(13, 30)
+MIDDAY = time(13, 0)
+LAST_BAR_FROM = time(13, 25)   # The closing auction prints at 13:30; allow a short gap.
+MIN_BARS = 240                 # 270 one-minute bars in a full session.
+PRICE_TOLERANCE = 0.011        # Smallest Taiwan tick is 0.01.
+
+# Each condition: (metric, label, weight). All weights are equal on purpose.
+CONDITIONS = (
+    ('close_vwap', '收盤價不低於當日均價', 25),
+    ('close_position', '收盤位於當日區間上段（≥60%）', 25),
+    ('range_pct', '當日振幅至少2%', 25),
+    ('late_strength', '收盤不低於13:00價格', 25),
+)
+
+
+def _finite(value):
+    return type(value) in (int, float) and isfinite(value)
+
+
+def summarize(bars, session_date):
+    """Compact summary of one session, or None when the bars are incomplete.
+
+    bars: SPARK rows {'time': ISO-8601 Taipei, 'open','high','low','close','volume_raw'}.
+    """
+    picked = []
+    for bar in bars:
+        try:
+            at = datetime.fromisoformat(bar['time'])
+            values = [float(bar[k]) for k in ('open', 'high', 'low', 'close')]
+            volume = bar['volume_raw']
+        except (KeyError, TypeError, ValueError):
+            return None
+        if at.date().isoformat() != session_date or not OPEN <= at.time() <= CLOSE:
+            continue
+        if not all(isfinite(v) and v > 0 for v in values) or type(volume) is not int or volume < 0:
+            return None
+        picked.append((at, values, volume))
+    picked.sort(key=lambda item: item[0])
+    if len(picked) < MIN_BARS or picked[-1][0].time() < LAST_BAR_FROM:
+        return None
+    if len({item[0] for item in picked}) != len(picked):
+        return None
+    volume = sum(item[2] for item in picked)
+    if volume <= 0:
+        return None
+    vwap = sum((v[1] + v[2] + v[3]) / 3 * vol for _, v, vol in picked) / volume
+    midday = [v[3] for at, v, _ in picked if at.time() <= MIDDAY]
+    if not midday:
+        return None
+    return {'source': SOURCE, 'date': session_date, 'bars': len(picked),
+            'first': picked[0][0].isoformat(), 'last': picked[-1][0].isoformat(),
+            'open': picked[0][1][0], 'high': max(v[1] for _, v, _ in picked),
+            'low': min(v[2] for _, v, _ in picked), 'close': picked[-1][1][3],
+            'vwap': round(vwap, 4), 'close_1300': midday[-1], 'volume_raw': volume}
+
+
+def verified(summary, session_date, official_close):
+    """True when the summary is for session_date and ends on the official close."""
+    if not isinstance(summary, dict) or summary.get('source') != SOURCE:
+        return False
+    if summary.get('date') != session_date or type(summary.get('bars')) is not int:
+        return False
+    if summary['bars'] < MIN_BARS:
+        return False
+    keys = ('open', 'high', 'low', 'close', 'vwap', 'close_1300')
+    if not all(_finite(summary.get(k)) and summary[k] > 0 for k in keys) or not _finite(official_close):
+        return False
+    if not summary['low'] <= min(summary['open'], summary['close']) <= max(summary['open'], summary['close']) <= summary['high']:
+        return False
+    return isclose(summary['close'], official_close, abs_tol=PRICE_TOLERANCE)
+
+
+def score(summary):
+    """Weighted pass rate (0-100) of CONDITIONS and the evaluated checks."""
+    high, low, close = summary['high'], summary['low'], summary['close']
+    span = high - low
+    values = {
+        'close_vwap': close - summary['vwap'],
+        'close_position': (close - low) / span * 100 if span > 0 else 0.0,
+        'range_pct': span / summary['open'] * 100,
+        'late_strength': close - summary['close_1300'],
+    }
+    passed = {
+        'close_vwap': values['close_vwap'] >= 0,
+        'close_position': span > 0 and values['close_position'] >= 60,
+        'range_pct': values['range_pct'] >= 2,
+        'late_strength': values['late_strength'] >= 0,
+    }
+    checks = [{'metric': m, 'label': label, 'weight': w, 'value': round(values[m], 4), 'passed': passed[m]}
+              for m, label, w in CONDITIONS]
+    total = sum(c['weight'] for c in checks)
+    return round(100 * sum(c['weight'] for c in checks if c['passed']) / total, 2), checks
+
+
+def summary_key(session_date, symbol):
+    return f'intraday:minute:{session_date}:{symbol}'

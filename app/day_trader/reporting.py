@@ -113,6 +113,13 @@ def refresh_cached(user, target_date=None, *, snapshots=None, deadline=None):
     reasons={'adjustment':{},'missing_metric':{}}
     def bump(group,key):
         reasons[group][key]=reasons[group].get(key,0)+1
+    from app.db import get_many
+    from app.day_trader import intraday as minute
+    minute_keys=[minute.summary_key(q.get('date'),q['symbol']) for q in quotes]
+    minute_docs={}
+    for offset in range(0,len(minute_keys),80):minute_docs.update(get_many(minute_keys[offset:offset+80]))
+    minute_found=0
+    skipped['missing_minute_bars']=skipped['unverified_minute_bars']=0
     for quote in quotes:
         if not market_usable(quote) or (target_date and quote.get('date')!=target_date):
             skipped['stale_quote']+=1
@@ -126,10 +133,17 @@ def refresh_cached(user, target_date=None, *, snapshots=None, deadline=None):
             if type(c.get('passed')) is not bool:bump('missing_metric',str(c.get('metric')))
         skipped['missing_fundamentals']+=int(fundamental is None)
         skipped['missing_daily_conditions']+=int(technical is None)
+        session=minute_docs.get(minute.summary_key(quote['date'],quote['symbol']))
+        minute_found+=int(bool(session))
+        intraday_ok=bool(session) and minute.verified(session,quote['date'],quote.get('price'))
+        intraday_score=minute.score(session)[0] if intraday_ok else None
+        skipped['missing_minute_bars']+=int(not session)
+        skipped['unverified_minute_bars']+=int(bool(session) and not intraday_ok)
         rows.append({'symbol':quote['symbol'],'name':quote.get('name',quote['symbol']),
                      'fundamental_score':fundamental,'technical_score':technical,
                      'fundamental_complete':fundamental is not None,'technical_complete':technical is not None,
-                     'intraday_verified':False,'signal':(quote.get('rating') or {}).get('grade','資料不足')})
+                     'intraday_verified':intraday_ok,'intraday_score':intraday_score,
+                     'signal':(quote.get('rating') or {}).get('grade','資料不足')})
         dates.append(quote['date'])
     report=rank_four_modes(rows)
     report.update(as_of=target_date or (min(dates) if dates else None),
@@ -140,9 +154,10 @@ def refresh_cached(user, target_date=None, *, snapshots=None, deadline=None):
                   mode_messages={'combined':'需要完整基本面與日線條件。',
                                  'long_term':'需要完整基本面條件。',
                                  'swing':'需要完整日線條件。',
-                                 'intraday':'尚未接入並驗證分鐘行情，暫不產生當沖排名。'},
-                  mode_status={'intraday':'awaiting_minute_feed'} if not any(
-                      r['intraday_verified'] for r in rows) else {})
+                                 'intraday':'需要該交易日已核對收盤價的元大1分K。'},
+                  # No minute summary stored at all = feed not delivered yet;
+                  # summaries that fail verification = ordinary data gap.
+                  mode_status={'intraday':'awaiting_minute_feed'} if rows and not minute_found else {})
     put('four_rankings:latest:'+user,report)
     return report
 

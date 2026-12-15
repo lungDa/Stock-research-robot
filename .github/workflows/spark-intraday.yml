@@ -1,0 +1,99 @@
+name: Yuanta SPARK intraday bars
+# After the Taiwan close, stores one session of 1-minute bars (summaries only)
+# for the four-mode report's 當沖 ranking. The first job only checks the
+# database; the SPARK job (one login) runs only when a summary is missing, and
+# the job itself caps logins at two per day. Read-only: places no orders.
+# Prints counts only, because this repository's Actions logs are public.
+on:
+  schedule:
+    # Taipei 13:50 / 14:20 / 15:20 / 17:20 / 18:50 (UTC+8); GitHub may delay or drop runs.
+    - cron: '50 5 * * 1-5'
+    - cron: '20 6 * * 1-5'
+    - cron: '20 7 * * 1-5'
+    - cron: '20 9 * * 1-5'
+    - cron: '50 10 * * 1-5'
+  # Scheduled runs of these workflows also wake this check (cheap when up to date).
+  workflow_run:
+    workflows:
+      - Check Render backend every 10 minutes (best effort)
+      - Check Render and Streamlit (best effort)
+      - Daily scan and digest
+      - Replenish data and clean expired records
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: yuanta-spark-intraday
+  cancel-in-progress: false
+jobs:
+  check:
+    if: >-
+      (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch') && github.run_attempt == 1 &&
+      (github.event_name != 'workflow_run' || github.event.workflow_run.event == 'schedule')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    outputs:
+      needed: ${{ steps.check.outputs.needed }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: requirements-worker.txt
+      - name: Install dependencies
+        run: pip install --disable-pip-version-check -q -r requirements-worker.txt
+      - name: Check for missing session summaries
+        id: check
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: python -m jobs.spark_intraday --check
+  fetch:
+    needs: check
+    if: needs.check.outputs.needed == 'true'
+    runs-on: ubuntu-24.04
+    environment: YUANTA_SPARK
+    timeout-minutes: 25
+    concurrency:
+      # Shares the account with the live-quote watcher: never two logins at once.
+      group: yuanta-spark-account
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: requirements-worker.txt
+      - name: Install .NET 8 runtime, pythonnet and worker dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q aspnetcore-runtime-8.0
+          pip install --disable-pip-version-check -q -r requirements-worker.txt \
+            "pythonnet==3.2.1" "clr_loader==0.3.1" "cryptography==50.0.1"
+      - name: Download and verify the official SDK
+        env:
+          # Same pinned package as spark-live.yml / spark-probe.yml.
+          SDK_URL: https://ys.yuanta.com.tw/quartet/api/YuantaSparkAPI_linux-x64_Python.zip
+          SDK_SHA256: 19e9db4f236dbcf8b1b69a52301cc3c4c56d645285697684c100746aac045853
+        run: |
+          curl -fsSL --proto '=https' --max-filesize 314572800 -o "$RUNNER_TEMP/spark.zip" "$SDK_URL"
+          sdk=$(python -I scripts/spark_unpack.py "$RUNNER_TEMP/spark.zip" "$SDK_SHA256" "$RUNNER_TEMP/spark-sdk")
+          rm -f "$RUNNER_TEMP/spark.zip"
+          chmod -R a-w "$RUNNER_TEMP/spark-sdk"
+          echo "YUANTA_SPARK_SDK_DIR=$sdk" >> "$GITHUB_ENV"
+      - name: Store 1-minute session summaries (read-only)
+        env:
+          YUANTA_SPARK_ENV: ${{ vars.YUANTA_SPARK_ENV || 'PROD' }}
+          YUANTA_SPARK_ACCOUNT: ${{ secrets.YUANTA_SPARK_ACCOUNT }}
+          YUANTA_SPARK_PASSWORD: ${{ secrets.YUANTA_SPARK_PASSWORD }}
+          YUANTA_SPARK_PFX_B64: ${{ secrets.YUANTA_SPARK_PFX_B64 }}
+          YUANTA_SPARK_PFX_PASSWORD: ${{ secrets.YUANTA_SPARK_PFX_PASSWORD }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: python -m jobs.spark_intraday
