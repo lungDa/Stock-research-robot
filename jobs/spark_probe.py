@@ -79,6 +79,13 @@ def probe(env=None, *, account_queries=False, session_factory=ys.SparkSession, t
     except Exception as exc:  # Only the type: SDK exception text may hold account data.
         result["error"] = type(exc).__name__
     finally:
+        if session is not None and getattr(session, "connected_once", False):
+            result["connected"] = True
+        if result["state"] != "ok":
+            # Only error tags and exception type names; see ys.sdk_log_summary.
+            summary = ys.sdk_log_summary(log_dir)
+            if summary:
+                result["sdk_log"] = summary
         failures += list(getattr(session, "cleanup_failures", []) or [])
         try:
             shutil.rmtree(log_dir)

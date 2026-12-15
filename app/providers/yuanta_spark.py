@@ -477,6 +477,108 @@ def runtime_config_path(folder):
 
 _SDK = None
 
+KNOWN_LOG_TAGS = frozenset({
+    "Open", "Close", "Dispose", "Login", "LogOut", "TestConnect", "GetAPIInfo",
+    "GetAPIInfoForJson", "SetLogHandle", "OnResponse",
+    "開啟連線", "關閉連線", "登入", "登出", "連線", "斷線", "憑證", "簽章", "加簽",
+}) | QUERY_METHODS | frozenset(method[:-4] for method in QUERY_METHODS)
+KNOWN_EXCEPTION_TYPES = frozenset({
+    "System.ArgumentException", "System.ArgumentNullException", "System.ArgumentOutOfRangeException",
+    "System.FormatException", "System.InvalidCastException", "System.InvalidOperationException",
+    "System.IndexOutOfRangeException", "System.NotSupportedException", "System.NotImplementedException",
+    "System.NullReferenceException", "System.ObjectDisposedException", "System.TimeoutException",
+    "System.UnauthorizedAccessException", "System.OperationCanceledException",
+    "System.AggregateException", "System.Exception",
+    "System.IO.IOException", "System.IO.FileNotFoundException", "System.IO.DirectoryNotFoundException",
+    "System.Net.WebException", "System.Net.Http.HttpRequestException",
+    "System.Net.Sockets.SocketException", "System.Security.SecurityException",
+    "System.Security.Authentication.AuthenticationException",
+    "System.Security.Cryptography.CryptographicException",
+    "System.Threading.Tasks.TaskCanceledException", "System.Text.Json.JsonException",
+    "System.DllNotFoundException", "System.TypeInitializationException",
+    "Grpc.Core.RpcException",
+})
+LOG_ERROR = re.compile(
+    r"^[0-9]{4}/[0-9]{2}/[0-9]{2} [0-9:.]{8,20} \[Error\s*\] \[([^\]]{1,40})\]"
+    r"(?: \[[0-9]{1,3}\]ExceptionType : \[([^\]]{1,120})\]\s*$)?"
+)
+LOG_TYPE = re.compile(r"^\[[0-9]{1,3}\]ExceptionType : \[([^\]]{1,120})\]\s*$")
+
+
+def inspect_pfx(path, password):  # pragma: no cover - needs .NET (checked with the real runtime)
+    """Return an error code when the certificate cannot be used, else None.
+
+    Uses .NET's own X509 loader, the same stack the SDK uses. Never returns
+    any field of the certificate itself.
+    """
+    import clr
+
+    clr.AddReference("System.Security.Cryptography")
+    from System import DateTime
+    from System.Security.Cryptography.X509Certificates import X509Certificate2, X509KeyStorageFlags
+
+    try:
+        cert = X509Certificate2(path, password, X509KeyStorageFlags.EphemeralKeySet)
+    except Exception:
+        return "pfx_wrong_password_or_format"
+    try:
+        if not cert.HasPrivateKey:
+            return "pfx_no_private_key"
+        now = DateTime.Now
+        if now > cert.NotAfter:
+            return "pfx_expired"
+        if now < cert.NotBefore:
+            return "pfx_not_yet_valid"
+        return None
+    finally:
+        cert.Dispose()
+
+
+def sdk_log_summary(log_dir, limit=10):
+    """Known error tags and .NET exception type names from SDK logs, nothing else.
+
+    SDK logs can contain names, IDs and account data, so a value is kept only
+    when it is in a fixed allowlist (tags) or is a known framework exception
+    type. Everything else on the line is ignored.
+    """
+    found = []
+    try:
+        names = sorted(os.listdir(log_dir))
+    except OSError:
+        return found
+
+    def add(item):
+        if item not in found:
+            found.append(item)
+        return len(found) >= limit
+
+    for name in names:
+        try:
+            with open(os.path.join(log_dir, name), "rb") as handle:
+                raw = handle.read(2 * 1024 * 1024)
+        except OSError:
+            continue
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            text = raw.decode("big5", "ignore")
+        for line in text.splitlines():
+            items = []
+            match = LOG_ERROR.match(line)
+            if match:
+                if match.group(1) in KNOWN_LOG_TAGS:
+                    items.append("tag:" + match.group(1))
+                kind = match.group(2)
+            else:
+                only_type = LOG_TYPE.match(line)
+                kind = only_type.group(1) if only_type else None
+            if kind in KNOWN_EXCEPTION_TYPES:
+                items.append("type:" + kind)
+            for item in items:
+                if add(item):
+                    return found
+    return found
+
 
 def load_sdk(sdk_dir):  # pragma: no cover - needs the official SDK and .NET 8
     """Load the official SDK through pythonnet once per process."""
@@ -508,11 +610,17 @@ class SparkSession:
     """One logged-in, read-only SPARK connection. Single-use context manager."""
 
     def __init__(self, settings, *, sdk=None, list_type=None, log_dir=None, timeout=20.0,
-                 limiter=None, clock=None):
+                 limiter=None, clock=None, pfx_check=None):
         if not isinstance(settings, SparkSettings):
             raise TypeError("settings must be SparkSettings")
         self.settings = settings
-        self._sdk, self._list = (sdk, list_type) if sdk is not None else load_sdk(settings.sdk_dir)
+        if sdk is None:
+            self._sdk, self._list = load_sdk(settings.sdk_dir)
+            pfx_check = pfx_check or inspect_pfx
+        else:
+            self._sdk, self._list = sdk, list_type
+        self._pfx_check = pfx_check
+        self.connected_once = False
         # SDK logs may contain account data; a folder created here is deleted on close.
         self._owns_log_dir = not log_dir
         self._log_dir = log_dir or tempfile.mkdtemp(prefix="spark-log-")
@@ -595,13 +703,33 @@ class SparkSession:
 
         self._await(lambda e: e[0] == 0 and e[1] == CONNECTED, failure, "open")
         self._state = "connected"
+        self.connected_once = True
         self._check_events()  # A disconnect right behind Connect must stop the login.
 
     def _login(self):
         s = self.settings
+        if s.pfx_path and self._pfx_check is not None:
+            problem = self._pfx_check(s.pfx_path, s.pfx_password)
+            if problem:
+                raise SparkError(problem)
         accepted = (self._trader.Login(s.pfx_path, s.pfx_password, s.account, s.password)
                     if s.pfx_path else self._trader.Login(s.account, s.password))
         if accepted is False:
+            # The SDK may explain the refusal through a callback; report its code only.
+            deadline = _time.monotonic() + min(self._timeout, 3.0)
+            while _time.monotonic() < deadline:
+                try:
+                    mark, index, name, value = self._events.get(timeout=max(0.0, deadline - _time.monotonic()))
+                except queue.Empty:
+                    break
+                if mark == 1 and name == "Login":
+                    code = str(getattr(getattr(value, "LoginStatus", None), "MsgCode", ""))
+                    if code not in LOGIN_OK and re.fullmatch(r"[0-9]{4,5}", code):
+                        raise SparkError(f"login_rejected_{code}")
+                if mark == 0 and name == "" and index in OPEN_FAILURES:
+                    raise SparkError(f"login_rejected_{OPEN_FAILURES[index]}")
+                if mark == 1 and name == "" and index in LOGIN_FAILURES:
+                    raise SparkError(f"login_rejected_{LOGIN_FAILURES[index]}")
             raise SparkError("login_rejected", "SDK refused the login call")
 
         def failure(event):

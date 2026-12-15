@@ -683,3 +683,69 @@ def test_monthly_bars_start_at_month_of_first_day():
     assert len(bars) == 1
     with pytest.raises(ys.SparkError, match="bar_out_of_range"):
         ys.parse_kline(kline_result([bar(date(2026, 2, 1))]), "2330.TW", "1mo", first=first, last=TODAY)
+
+
+def test_sdk_log_summary_keeps_only_known_values(tmp_path):
+    (tmp_path / "a.txt").write_text("\n".join([
+        "2026/12/15 00:24:20.37 [Error      ] [Login] x",
+        "[1]ExceptionType : [System.Security.Cryptography.CryptographicException]",
+        "[1]Message : [帳號 S981r0256970 密碼錯誤 A123456789]",
+        "2026/12/15 00:24:20.37 [Error      ] [S981r0256970] x",
+        "2026/12/15 00:24:20.37 [Error      ] [王小明] x",
+        "2026/12/15 00:24:20.37 [Error      ] [Abcdefgh] x",
+        "[1]ExceptionType : [A123456789]",
+        "[1]ExceptionType : [S981r0256970]",
+        "[1]ExceptionType : [System.Abc1234567Exception]",
+        "[1]ExceptionType : [System.AliceSmithException]",
+        "[1]Message : [ExceptionType : [System.NullReferenceException]]",
+        "note [Error ] [Open] not at line start",
+        "2026/12/15 00:24:20.37 [Error      ] [開啟連線] x",
+        "[2]ExceptionType : [System.NullReferenceException]",
+        "2026/12/12 16:53:34.4188192 [Error      ] [GetAPIInfoForJson] [1]ExceptionType : [System.Net.Http.HttpRequestException]",
+        "2026/12/12 16:53:34.4188192 [Error      ] [Login] [1]ExceptionType : [A123456789]",
+    ]), encoding="utf-8")
+    (tmp_path / "b.txt").write_bytes("2026/12/15 00:24:20.37 [Error ] [登入] x\n".encode("big5"))
+    summary = ys.sdk_log_summary(str(tmp_path))
+    assert summary == ["tag:Login", "type:System.Security.Cryptography.CryptographicException", "tag:開啟連線",
+                       "type:System.NullReferenceException", "tag:GetAPIInfoForJson",
+                       "type:System.Net.Http.HttpRequestException", "tag:登入"]
+    assert ys.sdk_log_summary(str(tmp_path / "missing")) == []
+
+
+def test_login_refusal_reports_callback_code_and_pfx_check(pfx):
+    sdk = make_sdk()
+
+    def refuse(self, *args):
+        self.emit(0, 1, "", "duplicate connect")  # Must not be reported as the refusal.
+        self.emit(1, 0, "Login", NS(LoginStatus=NS(MsgCode="0001")))  # A success code must not mask the refusal.
+        self.emit(1, 99, "", "unknown")
+        self.emit(1, 9, "", "憑證異常")
+        return False
+
+    sdk.YuantaSparkAPITrader = lambda log_dir: type("T", (FakeTrader,), {"Login": refuse})(sdk, log_dir)
+    session = session_for(pfx, sdk)
+    with pytest.raises(ys.SparkError) as caught:
+        with session:
+            pass
+    assert caught.value.code == "login_rejected_certificate_error" and session.connected_once
+    settings = ys.SparkSettings.from_env(env(pfx))
+    checked = ys.SparkSession(settings, sdk=make_sdk(), list_type=Lists(), timeout=1,
+                              pfx_check=lambda path, password: "pfx_expired")
+    with pytest.raises(ys.SparkError, match="pfx_expired"):
+        with checked:
+            pass
+
+
+def test_probe_reports_connected_and_log_summary_on_failure(pfx):
+    sdk = make_sdk(login_code="0102")
+
+    def factory(settings, log_dir):
+        with open(os.path.join(log_dir, "sdk.txt"), "w", encoding="utf-8") as handle:
+            handle.write("2026/12/15 00:00:00.1 [Error ] [Login] x\n[1]ExceptionType : [System.InvalidOperationException]\n"
+                         "[1]Message : [S00001234567]\n")
+        return ys.SparkSession(settings, sdk=sdk, list_type=Lists(), timeout=1, log_dir=log_dir)
+
+    result = spark_probe.probe(env(pfx), session_factory=factory)
+    assert result["connected"] is True and result["error"] == "login_failed_0102"
+    assert result["sdk_log"] == ["tag:Login", "type:System.InvalidOperationException"]
+    assert ACCOUNT not in json.dumps(result)
