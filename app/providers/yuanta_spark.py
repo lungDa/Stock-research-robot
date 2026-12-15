@@ -669,6 +669,19 @@ def sdk_log_summary(log_dir, limit=10):
     return found
 
 
+def trader_ready(trader):  # pragma: no cover - needs .NET (checked with the real runtime)
+    """False while the SDK's internal IsGsDisconnected flag is set; None if unreadable."""
+    try:
+        import clr
+        from System.Reflection import BindingFlags
+
+        field = clr.GetClrType(type(trader)).GetField(
+            "IsGsDisconnected", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)
+        return None if field is None else not bool(field.GetValue(trader))
+    except Exception:
+        return None
+
+
 def load_sdk(sdk_dir):  # pragma: no cover - needs the official SDK and .NET 8
     """Load the official SDK through pythonnet once per process."""
     global _SDK
@@ -702,16 +715,18 @@ class SparkSession:
     """One logged-in, read-only SPARK connection. Single-use context manager."""
 
     def __init__(self, settings, *, sdk=None, list_type=None, log_dir=None, timeout=20.0,
-                 limiter=None, clock=None, pfx_check=None):
+                 limiter=None, clock=None, pfx_check=None, ready_check=None):
         if not isinstance(settings, SparkSettings):
             raise TypeError("settings must be SparkSettings")
         self.settings = settings
         if sdk is None:
             self._sdk, self._list = load_sdk(settings.sdk_dir)
             pfx_check = pfx_check or inspect_pfx
+            ready_check = ready_check or trader_ready
         else:
             self._sdk, self._list = sdk, list_type
         self._pfx_check = pfx_check
+        self._ready_check = ready_check
         self.connected_once = False
         # Raw refusal texts from the SDK/server. Kept in memory only, never logged;
         # jobs.spark_probe may seal them for the owner with a public key.
@@ -800,6 +815,28 @@ class SparkSession:
         self._state = "connected"
         self.connected_once = True
         self._check_events()  # A disconnect right behind Connect must stop the login.
+        self._wait_ready()
+
+    def _wait_ready(self):
+        """Wait until the SDK itself is ready for Login.
+
+        The SDK posts Connect before it clears its internal IsGsDisconnected flag,
+        and Login() returns False without any callback while that flag is set
+        (decompiled DLL v2.2026.1203.0). Calling Login on the Connect event alone
+        can lose that race, so poll the flag for a short while first.
+        """
+        if self._ready_check is None:
+            return
+        deadline = _time.monotonic() + min(self._timeout, 5.0)
+        while True:
+            ready = self._ready_check(self._trader)
+            if ready is None or ready:
+                return
+            remaining = deadline - _time.monotonic()
+            if remaining <= 0:
+                raise SparkError("sdk_not_ready", "SDK stayed disconnected after Connect")
+            _time.sleep(min(0.05, remaining))
+            self._check_events()
 
     def _refusal_code(self):
         """Fixed codes for the callbacks that explain a refused Login, nothing else.

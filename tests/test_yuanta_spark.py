@@ -912,3 +912,27 @@ def test_log_tails_keep_newest_bytes_and_prefer_system_logs(tmp_path, monkeypatc
     assert base64.b64decode(tails["z_System.txt"]) == b"NEWEST-ERR"[-10:]
     assert base64.b64decode(tails["a_other.txt"]) == b"OTHER"
     assert spark_probe.log_tails(str(tmp_path / "missing")) == {}
+
+
+def test_login_waits_until_sdk_is_ready(pfx):
+    sdk = make_sdk()
+    states = iter([False, False, True])
+    seen = []
+
+    def ready(trader):
+        value = next(states)
+        seen.append(value)
+        return value
+
+    session = ys.SparkSession(ys.SparkSettings.from_env(env(pfx)), sdk=sdk, list_type=Lists(), timeout=1,
+                              ready_check=ready)
+    with session:
+        assert session._state == "logged_in"
+    assert seen == [False, False, True]
+
+    never = ys.SparkSession(ys.SparkSettings.from_env(env(pfx)), sdk=make_sdk(), list_type=Lists(), timeout=0.2,
+                            ready_check=lambda trader: False)
+    with pytest.raises(ys.SparkError, match="sdk_not_ready"):
+        with never:
+            pass
+    assert never.connected_once
