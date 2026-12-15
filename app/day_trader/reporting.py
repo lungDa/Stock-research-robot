@@ -62,7 +62,7 @@ def official_closes(symbols, snapshots, target_date):
     return closes
 
 
-def _target_day_quotes(quotes, symbols, user, target_date, snapshots, deadline, official=None):
+def _target_day_quotes(quotes, symbols, user, target_date, snapshots, deadline, official=None, gaps=None):
     """Use target-day official rows for the watchlist (stocks only).
 
     The cached quote moves to the next session during trading hours, so the
@@ -84,10 +84,17 @@ def _target_day_quotes(quotes, symbols, user, target_date, snapshots, deadline, 
         for data,_rows in items:
             by_symbol[data['symbol']]=data
     kept=[by_symbol[s] for s in symbols if s in by_symbol and not stale(s)]
-    return _checked_daily(kept),len(items)
+    return _checked_daily(kept,gaps),len(items)
 
 
 _SESSIONS={}   # {date: (checked_at, is_session)}: one calendar read per day per hour.
+# Unplanned whole-day closures (typhoon: Taipei City suspended work, so TWSE
+# and TPEx closed). The official holiday schedule behind is_session lists
+# planned holidays only, so these would look like gaps in every daily history.
+UNPLANNED_CLOSURES = {
+    '2026-07-10': 'https://finance.ettoday.net/news/3198381',          # 巴威颱風
+    '2026-10-23': 'https://uanalyze.com.tw/articles/5914457629',      # 薔琵颱風
+}
 _PREVIOUS={}   # {date: (checked_at, previous session ISO date)}
 
 
@@ -103,44 +110,42 @@ def _previous_session(day):
 def _is_session(day):
     import time
     from app.services.market_recommendations import is_session
+    if day.isoformat() in UNPLANNED_CLOSURES:
+        return False
     hit=_SESSIONS.get(day)
     if hit is None or time.monotonic()-hit[0]>3600:
         hit=_SESSIONS[day]=(time.monotonic(),is_session(day))
     return hit[1]
 
 
-_GAP_DATES={}   # Exchange dates found missing (market calendar dates only).
 DAILY_WINDOW = 120   # Sessions kept for daily conditions (MA60 + volatility).
 
 
-def _gap(rows, target_date, traded=None):
-    """None when every exchange session from the first row to target_date has
-    a row, else a fixed code: not_at_target, gap or calendar_unknown.
-
-    traded: dates on which at least one stock of the report has a daily row.
-    A calendar session nobody traded (typhoon closure: the exchange calendar
-    lists only planned holidays) is not counted as a gap."""
+def _gap(rows, target_date):
+    """(code, date) for the first problem, or (None, None) when every exchange
+    session from the first row to target_date has a row. Codes: not_at_target,
+    gap, calendar_unknown. Typhoon closures come from
+    UNPLANNED_CLOSURES."""
     from datetime import date, timedelta
-    if not rows or rows[-1].get('date')!=target_date:return 'not_at_target'
+    if not rows or rows[-1].get('date')!=target_date:return 'not_at_target',None
     have={r.get('date') for r in rows}
     try:
         day=date.fromisoformat(rows[0]['date']);end=date.fromisoformat(target_date)
     except (KeyError,TypeError,ValueError):
-        return 'gap'
+        return 'gap',None
     while day<=end:
         try:
             open_=_is_session(day)
         except (RuntimeError,ValueError,TypeError):
-            return 'calendar_unknown'
-        if open_ and (traded is None or day.isoformat() in traded) and day.isoformat() not in have:
-            _GAP_DATES[day.isoformat()]=_GAP_DATES.get(day.isoformat(),0)+1
-            return 'gap'
+            return 'calendar_unknown',day.isoformat()
+        if open_ and day.isoformat() not in have:
+            return 'gap',day.isoformat()
         day+=timedelta(days=1)
-    return None
+    return None,None
 
 
-def _continuous(rows, target_date, traded=None):
-    return _gap(rows, target_date, traded) is None
+def _continuous(rows, target_date):
+    return _gap(rows, target_date)[0] is None
 
 
 def _window(data):
@@ -150,18 +155,18 @@ def _window(data):
     return rows[-DAILY_WINDOW:]
 
 
-def _daily_problem(data, target_date, traded=None):
+def _daily_problem(data, target_date):
     """None when daily conditions are usable, else a fixed reason code."""
     if data.get('adjustment_status')!='verified':return 'not_verified'
     if data.get('ma60') is None:return 'no_ma60'
     rows=_window(data)
     if len(rows)<60:return 'short_history'
-    return _gap(rows,target_date,traded)
+    return _gap(rows,target_date)[0]
 
 
-def _daily_ready(data, target_date, traded=None):
+def _daily_ready(data, target_date):
     """Verified adjustment, 60 sessions and no missing session in the window."""
-    return _daily_problem(data,target_date,traded) is None
+    return _daily_problem(data,target_date) is None
 
 
 def _without_daily(data):
@@ -175,10 +180,9 @@ def _without_daily(data):
             'ma20':None,'ma60':None,'volatility':None}
 
 
-def _checked_daily(quotes, symbols=None):
+def _checked_daily(quotes, gaps=None):
     """Keep daily technicals only on a verified, gap-free 60-session history
     (dated by each quote), rebuilding from monthly caches when possible."""
-    traded={r['date'] for data in quotes for r in _window(data)}
     out=[]
     for data in quotes:
         symbol=data.get('symbol','')
@@ -187,18 +191,22 @@ def _checked_daily(quotes, symbols=None):
             if data.get('history'):
                 # Rating re-runs corporate_actions.attach on 'history': keep it to the checked window.
                 data={**data,'history':_window(data)}
-            problem=_daily_problem(data,day,traded)
+            problem=_daily_problem(data,day)
             if problem:
-                rebuilt=_with_month_history(data,day,traded)
-                if _daily_ready(rebuilt,day,traded):
+                rebuilt=_with_month_history(data,day)
+                if _daily_ready(rebuilt,day):
                     data=rebuilt
                 else:
+                    # Counted once per stock, only when it could not be repaired.
+                    gap_day=_gap(_window(data),day)[1] if problem in ('gap','calendar_unknown') else None
+                    if gaps is not None and gap_day:
+                        gaps[gap_day]=gaps.get(gap_day,0)+1
                     data={**_without_daily(data),'daily_problem':problem}
         out.append(data)
     return out
 
 
-def _with_month_history(data, target_date, traded=None):
+def _with_month_history(data, target_date):
     """Rebuild daily technicals from the official monthly caches.
 
     Uses rows up to target_date. When the monthly cache ends at the session
@@ -226,7 +234,7 @@ def _with_month_history(data, target_date, traded=None):
         else:
             return data
         ordered=sorted(rows.values(),key=lambda r:r['date'])[-DAILY_WINDOW:]
-        if not _continuous(ordered,target_date,traded):return data
+        if not _continuous(ordered,target_date):return data
         rebuilt=build_result(symbol,ordered,data,[])
     except (ValueError,TypeError,KeyError,RuntimeError):
         return data
@@ -255,17 +263,17 @@ def refresh_cached(user, target_date=None, *, snapshots=None, deadline=None):
     from app.services.multifactor import rated_many, ANNUAL
     from app.services.freshness import local_now, market_usable
     symbols=[s for s in watches(user) if s.endswith(('.TW','.TWO'))][:30]
-    _GAP_DATES.clear()
+    gaps={}   # Per report: market date -> stocks it left without daily conditions.
     cached=quotes_for(symbols)
     rebuilt=0
     official=None
     if target_date and snapshots is not None:
         official=official_closes(symbols,snapshots,target_date)
         cached,rebuilt=_target_day_quotes(cached,symbols,user,target_date,snapshots,
-                                          deadline if deadline is not None else time.monotonic()+120,official)
+                                          deadline if deadline is not None else time.monotonic()+120,official,gaps)
     else:
         # Manual refresh (no snapshots): same daily-history checks, by each quote's date.
-        cached=_checked_daily(cached)
+        cached=_checked_daily(cached,gaps)
     quotes=rated_many(cached,user)
     rows=[]
     skipped={'missing_quote':len(symbols)-len(quotes),'stale_quote':0,'rebuilt_from_snapshot':rebuilt,
@@ -314,7 +322,7 @@ def refresh_cached(user, target_date=None, *, snapshots=None, deadline=None):
                      'signal':(quote.get('rating') or {}).get('grade','資料不足')})
         dates.append(quote['date'])
     # Public: up to five market dates (no symbols) that broke a daily history.
-    reasons['gap_dates']=dict(sorted(_GAP_DATES.items())[:5])
+    reasons['gap_dates']=dict(sorted(gaps.items())[:5])
     report=rank_four_modes(rows)
     report.update(as_of=target_date or (min(dates) if dates else None),
                   generated_at=local_now().isoformat(),scope='personal_watchlist',
