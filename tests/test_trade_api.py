@@ -283,7 +283,7 @@ def test_year_range_unavailable(client, monkeypatch):
     monkeypatch.delenv('FINMIND_TOKEN', raising=False)
     q = client.get('/trade/quote/2330', headers=headers).json()
     # No FinMind: the official fallback runs (inline here) and finds nothing.
-    assert q['year_range'] is None and q['year_range_note'] == '改用證交所/櫃買資料計算中，約1到2分鐘後重開卡片'
+    assert q['year_range'] is None and q['year_range_note'] == '改用證交所/櫃買資料計算中，約1到3分鐘後重開卡片'
     q = client.get('/trade/quote/2330', headers=headers).json()
     assert q['year_range_note'] == '證交所/櫃買資料暫時取不到'
     assert client.get('/trade/quote/2330', headers=headers).status_code == 200
@@ -597,3 +597,45 @@ def test_same_symbol_running_reports_pending(client, monkeypatch):
     assert trade.start_official_range('2330', date(2026, 12, 14), key, 'TW')['reason'] == 'official_pending'
     assert trade.start_official_range('2330', date(2026, 12, 14), key, 'TW')['reason'] == 'official_pending'
     assert trade.start_official_range('2317', date(2026, 12, 14), 'trade:range:2317:2026-12-14', 'TW')['reason'] == 'official_busy'
+
+
+def test_official_request_retries_once_on_timeout(monkeypatch):
+    import requests
+    import app.providers.taiwan_official as official
+    calls = []
+
+    def flaky(url, params=None, **kw):
+        calls.append(kw)
+        if len(calls) == 1:
+            raise requests.ConnectTimeout('slow')
+        return {'ok': True}
+    monkeypatch.setattr(official, '_request', flaky)
+    assert trade._official_request('https://www.tpex.org.tw/x', {}) == {'ok': True}
+    assert len(calls) == 2 and calls[0]['socket_timeout'] == (5, 20)
+    calls.clear()
+    monkeypatch.setattr(official, '_request', lambda *a, **k: (_ for _ in ()).throw(requests.ConnectTimeout('slow')))
+    with pytest.raises(requests.ConnectTimeout):
+        trade._official_request('https://www.tpex.org.tw/x', {})
+
+
+def test_official_request_retries_time_budget_not_size(monkeypatch):
+    import app.providers.taiwan_official as official
+    from app.providers.bounded_http import ResourceLimitError
+    calls = []
+
+    def slow(url, params=None, **kw):
+        calls.append(1)
+        if len(calls) == 1:
+            raise ResourceLimitError('回應超過時間預算，停止下載')
+        return {'ok': True}
+    monkeypatch.setattr(official, '_request', slow)
+    assert trade._official_request('https://www.tpex.org.tw/x', {}) == {'ok': True} and len(calls) == 2
+    calls.clear()
+
+    def big(url, params=None, **kw):
+        calls.append(1)
+        raise ResourceLimitError('回應超過大小預算，停止下載')
+    monkeypatch.setattr(official, '_request', big)
+    with pytest.raises(ResourceLimitError):
+        trade._official_request('https://www.tpex.org.tw/x', {})
+    assert len(calls) == 1
