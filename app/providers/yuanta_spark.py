@@ -713,6 +713,9 @@ class SparkSession:
             self._sdk, self._list = sdk, list_type
         self._pfx_check = pfx_check
         self.connected_once = False
+        # Raw refusal texts from the SDK/server. Kept in memory only, never logged;
+        # jobs.spark_probe may seal them for the owner with a public key.
+        self.refusal_texts = []
         # SDK logs may contain account data; a folder created here is deleted on close.
         self._owns_log_dir = not log_dir
         self._log_dir = log_dir or tempfile.mkdtemp(prefix="spark-log-")
@@ -816,13 +819,16 @@ class SparkSession:
                 raw = str(getattr(getattr(value, "LoginStatus", None), "MsgCode", ""))
                 if raw not in LOGIN_OK:
                     code = raw if RTN_CODE.fullmatch(raw) else "unknown_rtn"
-                    key = server_message_key(getattr(getattr(value, "LoginStatus", None), "MsgContent", None))
+                    content = getattr(getattr(value, "LoginStatus", None), "MsgContent", None)
+                    self.refusal_texts.append(str(content)[:300])
+                    key = server_message_key(content)
                     code += f"_msg{key}" if key is not None else "_msg_other"
             elif mark == 0 and name == "" and index in OPEN_FAILURES:
                 code = OPEN_FAILURES[index]
             elif mark == 1 and name == "" and index in LOGIN_FAILURES:
                 code = LOGIN_FAILURES[index]
             elif mark == 1 and name == "" and index == SDK_MESSAGE and isinstance(value, str):
+                self.refusal_texts.append(value[:300])
                 code = next((known for phrase, known in LOGIN_MESSAGES if phrase in value), "other_message")
             if code and code not in codes:
                 codes.append(code)
@@ -848,7 +854,12 @@ class SparkSession:
             mark, index, name, value = event
             if mark == 1 and name == "Login":
                 code = str(getattr(getattr(value, "LoginStatus", None), "MsgCode", ""))
-                return None if code in LOGIN_OK else f"login_failed_{code if RTN_CODE.fullmatch(code) else 'unknown'}"
+                if code in LOGIN_OK:
+                    return None
+                self.refusal_texts.append(str(getattr(getattr(value, "LoginStatus", None), "MsgContent", None))[:300])
+                return f"login_failed_{code if RTN_CODE.fullmatch(code) else 'unknown'}"
+            if mark == 1 and name == "" and index == SDK_MESSAGE and isinstance(value, str):
+                self.refusal_texts.append(value[:300])
             if mark == 1 and name == "" and index in LOGIN_FAILURES:
                 return LOGIN_FAILURES[index]
             return None
@@ -856,6 +867,7 @@ class SparkSession:
         # The reply carries the customer name and national ID: never stored.
         self._await(lambda e: e[0] == 1 and e[2] == "Login", failure, "login")
         self._keep_values = False
+        self.refusal_texts = []  # Login succeeded: nothing to diagnose.
         self._state = "logged_in"
         self._check_events()  # A suspension may arrive right behind the login reply.
 
