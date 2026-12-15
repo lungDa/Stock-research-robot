@@ -55,6 +55,36 @@ def run_checks(session, *, account_queries, today):
     return checks
 
 
+SEAL_MIN_RSA_BITS = 3072
+
+
+def seal(public_key_b64, payload):
+    """Encrypt payload for the holder of the private key; returns base64 text.
+
+    RSA-OAEP(SHA-256) wraps a fresh AES-256-GCM key. The public Actions log only
+    ever sees ciphertext, so refusal texts that may hold personal data stay private.
+    """
+    import base64
+
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import padding, rsa
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    try:
+        raw = base64.b64decode(public_key_b64.strip(), validate=True)
+        key = serialization.load_der_public_key(raw)
+    except Exception:
+        raise ys.SparkError("diag_key_invalid") from None
+    if not isinstance(key, rsa.RSAPublicKey) or key.key_size < SEAL_MIN_RSA_BITS:
+        raise ys.SparkError("diag_key_invalid")
+    data_key = AESGCM.generate_key(bit_length=256)
+    nonce = os.urandom(12)
+    body = AESGCM(data_key).encrypt(nonce, payload.encode("utf-8"), None)
+    wrapped = key.encrypt(data_key, padding.OAEP(mgf=padding.MGF1(hashes.SHA256()),
+                                                 algorithm=hashes.SHA256(), label=None))
+    return base64.b64encode(wrapped + nonce + body).decode("ascii")
+
+
 def probe(env=None, *, account_queries=False, session_factory=ys.SparkSession, today=None):
     env = os.environ if env is None else env
     if env.get("GITHUB_RUN_ATTEMPT", "1") != "1":
@@ -86,6 +116,14 @@ def probe(env=None, *, account_queries=False, session_factory=ys.SparkSession, t
             summary = ys.sdk_log_summary(log_dir)
             if summary:
                 result["sdk_log"] = summary
+        texts = list(getattr(session, "refusal_texts", []) or [])
+        if texts and not result["authenticated"] and env.get("SPARK_DIAG_PUBKEY"):
+            try:
+                result["sealed"] = seal(env["SPARK_DIAG_PUBKEY"], json.dumps(texts, ensure_ascii=False))
+            except ys.SparkError as exc:
+                result["sealed_error"] = exc.code
+            except Exception as exc:  # Only the type name, never the texts.
+                result["sealed_error"] = type(exc).__name__
         failures += list(getattr(session, "cleanup_failures", []) or [])
         try:
             shutil.rmtree(log_dir)

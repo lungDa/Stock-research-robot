@@ -790,3 +790,87 @@ def test_server_message_key_reports_numbers_only():
     phrases = [phrase for _, phrase in ys.SERVER_MESSAGES]
     assert len(set(phrases)) == len(phrases) and all(p == p.strip() and p for p in phrases)
     assert all(isinstance(key, int) for key, _ in ys.SERVER_MESSAGES)
+
+
+def _rsa_pair(bits=3072):
+    import base64
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    private = rsa.generate_private_key(public_exponent=65537, key_size=bits)
+    der = private.public_key().public_bytes(serialization.Encoding.DER,
+                                            serialization.PublicFormat.SubjectPublicKeyInfo)
+    return private, base64.b64encode(der).decode()
+
+
+def _unseal(private, sealed):
+    import base64
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import padding
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    blob = base64.b64decode(sealed)
+    size = private.key_size // 8
+    key = private.decrypt(blob[:size], padding.OAEP(mgf=padding.MGF1(hashes.SHA256()),
+                                                    algorithm=hashes.SHA256(), label=None))
+    return json.loads(AESGCM(key).decrypt(blob[size:size + 12], blob[size + 12:], None))
+
+
+def test_probe_seals_refusal_texts_only_for_the_key_holder(pfx):
+    secret_text = "王小明 S00001234567 帳號狀態異常"
+
+    def refuse(self, *args):
+        self.emit(1, 100000, "Login", NS(LoginStatus=NS(MsgCode="0003", MsgContent=secret_text)))
+        return False
+
+    def factory(settings, log_dir):
+        sdk = make_sdk()
+        sdk.YuantaSparkAPITrader = lambda d: type("T", (FakeTrader,), {"Login": refuse})(sdk, d)
+        return ys.SparkSession(settings, sdk=sdk, list_type=Lists(), timeout=1, log_dir=log_dir)
+
+    private, public = _rsa_pair()
+    result = spark_probe.probe(dict(env(pfx), SPARK_DIAG_PUBKEY=public), session_factory=factory)
+    assert result["error"] == "login_rejected_0003_msg_other"
+    output = json.dumps(result, ensure_ascii=False)
+    assert "王" not in output and ACCOUNT not in output and "異常" not in output
+    assert _unseal(private, result["sealed"]) == [secret_text]
+    plain = spark_probe.probe(env(pfx), session_factory=factory)
+    assert "sealed" not in plain and "王" not in json.dumps(plain, ensure_ascii=False)
+    _, weak = _rsa_pair(2048)
+    for bad in (weak, "not base64!", ""):
+        out = spark_probe.probe(dict(env(pfx), SPARK_DIAG_PUBKEY=bad), session_factory=factory)
+        assert "sealed" not in out and "王" not in json.dumps(out, ensure_ascii=False)
+        if bad:
+            assert out["sealed_error"] == "diag_key_invalid"
+
+
+def test_failed_login_reply_after_accept_is_sealed(pfx):
+    def accept_then_refuse(self, *args):
+        self.emit(1, 100000, "", "Login 執行異常，認證資料無法取得")
+        self.emit(1, 0, "Login", NS(LoginStatus=NS(MsgCode="0003", MsgContent="帳號狀態異常 S00001234567")))
+        return True
+
+    def factory(settings, log_dir):
+        sdk = make_sdk()
+        sdk.YuantaSparkAPITrader = lambda d: type("T", (FakeTrader,), {"Login": accept_then_refuse})(sdk, d)
+        return ys.SparkSession(settings, sdk=sdk, list_type=Lists(), timeout=1, log_dir=log_dir)
+
+    private, public = _rsa_pair()
+    result = spark_probe.probe(dict(env(pfx), SPARK_DIAG_PUBKEY=public), session_factory=factory)
+    assert result["error"] == "login_failed_0003" and ACCOUNT not in json.dumps(result)
+    assert _unseal(private, result["sealed"]) == ["Login 執行異常，認證資料無法取得", "帳號狀態異常 S00001234567"]
+
+
+def test_successful_login_seals_nothing(pfx):
+    def chatty(self, *args):
+        self.emit(1, 100000, "", "Login 執行異常，認證資料無法取得")
+        return FakeTrader.Login(self, *args)
+
+    def factory(settings, log_dir):
+        sdk = make_sdk()
+        sdk.YuantaSparkAPITrader = lambda d: type("T", (FakeTrader,), {"Login": chatty})(sdk, d)
+        return ys.SparkSession(settings, sdk=sdk, list_type=Lists(), timeout=1, log_dir=log_dir)
+
+    _, public = _rsa_pair()
+    result = spark_probe.probe(dict(env(pfx), SPARK_DIAG_PUBKEY=public), session_factory=factory)
+    assert result["authenticated"] is True and "sealed" not in result

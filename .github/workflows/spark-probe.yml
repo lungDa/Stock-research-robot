@@ -9,6 +9,10 @@ on:
         description: Also check account queries (counts only)
         type: boolean
         default: false
+      diag_key:
+        description: Optional RSA public key (base64 DER, 3072+ bits) to seal login refusal texts
+        type: string
+        default: ''
 permissions:
   contents: read
 concurrency:
@@ -31,7 +35,7 @@ jobs:
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q aspnetcore-runtime-8.0
-          python -m pip install -q "pythonnet==3.2.1" "clr_loader==0.3.1"
+          python -m pip install -q "pythonnet==3.2.1" "clr_loader==0.3.1" "cryptography==50.0.1"
       - name: Download and verify the official SDK
         env:
           # Official linux-x64 package (Yuanta reuses this URL for new releases).
@@ -54,6 +58,7 @@ jobs:
           YUANTA_SPARK_PFX_B64: ${{ secrets.YUANTA_SPARK_PFX_B64 }}
           YUANTA_SPARK_PFX_PASSWORD: ${{ secrets.YUANTA_SPARK_PFX_PASSWORD }}
           ACCOUNT_QUERIES: ${{ inputs.account_queries }}
+          SPARK_DIAG_PUBKEY: ${{ inputs.diag_key }}
         run: |
           if [ "$ACCOUNT_QUERIES" = "true" ]; then
             python -m jobs.spark_probe --account-queries
