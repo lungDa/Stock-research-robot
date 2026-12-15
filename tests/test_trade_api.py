@@ -274,15 +274,17 @@ def test_year_range_unavailable(client, monkeypatch):
     import app.providers.bounded_http as http
     headers = login(client, monkeypatch)
     monkeypatch.delenv('FINMIND_TOKEN', raising=False)
-    assert client.get('/trade/quote/2330', headers=headers).json()['year_range'] is None
+    q = client.get('/trade/quote/2330', headers=headers).json()
+    assert q['year_range'] is None and q['year_range_note'] == '伺服器未設定 FinMind'
     monkeypatch.setenv('FINMIND_TOKEN', 't')
     monkeypatch.setattr(http, 'fetch_json', lambda *a, **k: {'status': 200, 'data': year_rows(days=30)})
-    assert client.get('/trade/quote/2330', headers=headers).json()['year_range'] is None  # Too short.
+    q = client.get('/trade/quote/2330', headers=headers).json()
+    assert q['year_range'] is None and q['year_range_note'] == 'FinMind 資料不足一年'
 
     def boom(*a, **k):
         raise RuntimeError('net')
     monkeypatch.setattr(http, 'fetch_json', boom)
-    assert trade.year_range('2317', date(2026, 12, 14)) is None
+    assert trade.year_range('2317', date(2026, 12, 14))['reason'] == 'http'
     assert client.get('/trade/quote/2330', headers=headers).status_code == 200
 
 
@@ -331,7 +333,7 @@ def test_year_range_fetch_is_single_flight(client, monkeypatch):
     monkeypatch.setenv('FINMIND_TOKEN', 't')
     monkeypatch.setattr(http, 'fetch_json', lambda *a, **k: pytest.fail('must not fetch while locked'))
     assert acquire_lease('trade:range:2330:2026-12-14:lock', 15)
-    assert trade.year_range('2330', date(2026, 12, 14)) is None
+    assert trade.year_range('2330', date(2026, 12, 14))['reason'] == 'busy'
 
 
 def test_gain_pct_through_api(client, monkeypatch):
@@ -404,3 +406,22 @@ def test_refresh_failure_keeps_stale_as_503(client, monkeypatch):
     assert calls == ['2412.TW', '2412.TWO']
     client.get('/trade/quote/2412', headers=headers)
     assert calls == ['2412.TW', '2412.TWO']  # Cooldown: no second upstream refresh within a minute.
+
+
+def test_year_range_not_latest_and_status(client, monkeypatch):
+    import app.providers.bounded_http as http
+    monkeypatch.setenv('FINMIND_TOKEN', 't')
+    monkeypatch.setattr(http, 'fetch_json', lambda *a, **k: {'status': 200, 'data': year_rows(until=date(2026, 12, 12))})
+    assert trade.year_range('2330', date(2026, 12, 14))['reason'] == 'not_latest'
+    monkeypatch.setattr(http, 'fetch_json', lambda *a, **k: {'status': 402, 'msg': 'quota'})
+    assert trade.year_range('2317', date(2026, 12, 14))['reason'] == 'status'
+
+
+def test_year_range_log_has_no_upstream_text(client, monkeypatch, caplog):
+    import app.providers.bounded_http as http
+    monkeypatch.setenv('FINMIND_TOKEN', 't')
+    rows = year_rows(until=date(2026, 12, 12)) + [{'stock_id': '2330', 'date': '2026-12-13\nINJECTED', 'max': 1, 'min': 1}]
+    monkeypatch.setattr(http, 'fetch_json', lambda *a, **k: {'status': 200, 'data': rows})
+    with caplog.at_level('WARNING'):
+        assert trade.year_range('2330', date(2026, 12, 14))['reason'] == 'not_latest'
+    assert 'INJECTED' not in caplog.text and 'status=2026-12-12' in caplog.text
