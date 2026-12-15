@@ -117,6 +117,9 @@ def score(summary):
         'range_pct': span / summary['open'] * 100,
         'late_strength': close - summary['close_1300'],
     }
+    # Prices have at most two decimals: compare at 1e-6 so float noise on an
+    # exact threshold (e.g. 10 -> 10.2 is 2%) does not fail the condition.
+    values = {k: round(v, 6) for k, v in values.items()}
     passed = {
         'close_vwap': values['close_vwap'] >= 0,
         'close_position': span > 0 and values['close_position'] >= 60,

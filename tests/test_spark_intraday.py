@@ -200,3 +200,15 @@ def test_wanted_symbols_are_not_capped_before_skipping_finished(monkeypatch):
              'c': [f'{3000 + i}.TW' for i in range(30)]}
     out = job.wanted_symbols(lambda: list(lists), lists.__getitem__, lambda u: {'enabled': True})
     assert len(out) == 90
+
+
+def test_exact_thresholds_pass_and_just_below_fail():
+    base = {'open': 10.0, 'low': 10.0, 'high': 10.2, 'close': 10.2, 'vwap': 10.1, 'close_1300': 10.1}
+    checks = {c['metric']: c['passed'] for c in minute.score(base)[1]}
+    assert checks['range_pct'] is True
+    position = {**base, 'high': 10.75, 'close': 10.45, 'vwap': 10.4, 'close_1300': 10.4}
+    assert {c['metric']: c['passed'] for c in minute.score(position)[1]}['close_position'] is True
+    below = {**position, 'close': 10.44}
+    assert {c['metric']: c['passed'] for c in minute.score(below)[1]}['close_position'] is False
+    narrow = {**base, 'high': 10.19, 'close': 10.19}
+    assert {c['metric']: c['passed'] for c in minute.score(narrow)[1]}['range_pct'] is False
