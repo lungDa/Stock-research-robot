@@ -70,7 +70,7 @@ def summarize(bars, session_date):
             'first': picked[0][0].isoformat(), 'last': picked[-1][0].isoformat(),
             'open': picked[0][1][0], 'high': max(v[1] for _, v, _ in picked),
             'low': min(v[2] for _, v, _ in picked), 'close': picked[-1][1][3],
-            'vwap': round(vwap, 4), 'close_1300': midday[-1], 'volume_raw': volume}
+            'vwap': vwap, 'close_1300': midday[-1], 'volume_raw': volume}
 
 
 def verified(summary, session_date, official_close):

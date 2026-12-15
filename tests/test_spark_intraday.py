@@ -212,3 +212,13 @@ def test_exact_thresholds_pass_and_just_below_fail():
     assert {c['metric']: c['passed'] for c in minute.score(below)[1]}['close_position'] is False
     narrow = {**base, 'high': 10.19, 'close': 10.19}
     assert {c['metric']: c['passed'] for c in minute.score(narrow)[1]}['range_pct'] is False
+
+
+def test_vwap_kept_at_full_precision_for_the_close_vwap_check():
+    session = bars()
+    for b in session:
+        b.update(open=9.0, high=9.0, low=9.0, close=9.0)
+    session[0].update(high=9.01, close=9.01, open=9.01)   # Lifts the VWAP a hair above 9.00.
+    s = minute.summarize(session, '2026-12-15')
+    assert s['vwap'] > 9.0
+    assert {c['metric']: c['passed'] for c in minute.score(s)[1]}['close_vwap'] is False
