@@ -1,0 +1,356 @@
+import threading
+import time
+from datetime import date, datetime
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.api import trade
+from app.api.server import app
+from app.config import settings
+from app.db import get, put
+
+OWNER = 'U' + 'a' * 32
+OTHER = 'U' + 'b' * 32
+PIN = '246810'
+TODAY = date(2026, 12, 15)
+
+
+@pytest.fixture
+def client(monkeypatch):
+    monkeypatch.setattr(settings, 'login_channel_id', '12345')
+    monkeypatch.setenv('LIFF_ID', '1234567890-AbCdEfGh')
+    monkeypatch.setenv('TRADE_OWNER_LINE_ID', OWNER)
+    monkeypatch.setenv('TRADE_PIN_HASH', trade.hash_pin(PIN, iterations=1000))
+    monkeypatch.setenv('SPARK_MAX_NOTIONAL_PER_ORDER', '3000000')
+    import app.services.research as research
+    put('recommendations:calendar:2026', {'year': 2026, 'closed': ['2026-12-25'], 'opened': []})
+    quotes = {'2330.TW': {'name': '台積電', 'price': 960.0, 'date': '2026-12-15',
+                          'history': [{'date': '2026-12-12', 'close': 940.0}, {'date': '2026-12-14', 'close': 950.0},
+                                      {'date': '2026-12-15', 'close': 960.0}]}}
+    monkeypatch.setattr(research, 'cached_quote', lambda s: quotes.get(s))
+    clock = {'now': datetime(2026, 12, 15, 10, 0)}
+    monkeypatch.setattr(trade, 'local_now', lambda: clock['now'])
+    with TestClient(app) as c:
+        c.quotes, c.clock = quotes, clock
+        yield c
+
+
+def profile(sub=OWNER, **kw):
+    base = {'iss': 'https://access.line.me', 'aud': '12345', 'exp': time.time() + 60, 'sub': sub}
+    base.update(kw)
+    return base
+
+
+def login(client, monkeypatch, prof=None):
+    monkeypatch.setattr(trade, 'verify_line_id_token', lambda token: prof or profile())
+    r = client.post('/trade/session', json={'id_token': 'x' * 40})
+    assert r.status_code == 200, r.text
+    return {'Authorization': 'Bearer ' + r.json()['session']}
+
+
+FORM = {'symbol': '2330', 'buy_price': '940', 'sell_price': '990', 'quantity_mode': 'shares', 'quantity': '2350'}
+
+
+def test_not_configured_is_closed(monkeypatch):
+    monkeypatch.delenv('LIFF_ID', raising=False)
+    with TestClient(app) as c:
+        assert c.get('/trade/form').status_code == 503
+        assert c.post('/trade/session', json={'id_token': 'x' * 40}).status_code == 503
+
+
+@pytest.mark.parametrize('prof', [profile(sub=OTHER), profile(aud='999'), profile(iss='https://evil'),
+                                  profile(exp=time.time() - 1)])
+def test_only_owner_with_valid_token(client, monkeypatch, prof):
+    monkeypatch.setattr(trade, 'verify_line_id_token', lambda token: prof)
+    assert client.post('/trade/session', json={'id_token': 'x' * 40}).status_code == 403
+
+
+def test_line_failure_and_bad_body(client, monkeypatch):
+    def boom(token):
+        raise RuntimeError('network')
+    monkeypatch.setattr(trade, 'verify_line_id_token', boom)
+    assert client.post('/trade/session', json={'id_token': 'x' * 40}).status_code == 502
+    assert client.post('/trade/session', content=b'id_token=x', headers={'Content-Type': 'text/plain'}).status_code == 415
+
+
+def test_quote_needs_session_and_shows_band(client, monkeypatch):
+    assert client.get('/trade/quote/2330').status_code == 401
+    headers = login(client, monkeypatch)
+    q = client.get('/trade/quote/2330', headers=headers).json()
+    assert q['price'] == 960.0 and q['reference_close'] == '950.00' and q['band'] == ['855.00', '1045.00']
+    assert q['realtime'] is False
+    assert client.get('/trade/quote/030001', headers=headers).status_code == 400
+    assert client.get('/trade/quote/9999', headers=headers).status_code == 404
+
+
+def test_preview_and_intent_flow(client, monkeypatch):
+    headers = login(client, monkeypatch)
+    r = client.post('/trade/preview', headers=headers, json=FORM)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body['intent']['legs'] == [{'board': 'regular', 'shares': 2000}, {'board': 'odd', 'shares': 350}]
+    r = client.post('/trade/intents', headers=headers, json={'confirm': body['confirm'], 'pin': PIN})
+    assert r.status_code == 200 and r.json()['status'] == 'pending_review'
+    stored = get('trade:intent:' + r.json()['id'])
+    assert stored['intent']['shares'] == 2350 and stored['owner'] == OWNER
+    again = client.post('/trade/intents', headers=headers, json={'confirm': body['confirm'], 'pin': PIN})
+    assert again.json()['id'] == r.json()['id']  # Same confirmation is idempotent, no second intent.
+    bad = client.post('/trade/preview', headers=headers, json={**FORM, 'buy_price': '940.5'})
+    assert bad.status_code == 422 and bad.json()['detail'] == 'off_tick_grid'
+
+
+def test_pin_lockout(client, monkeypatch):
+    headers = login(client, monkeypatch)
+    confirm = client.post('/trade/preview', headers=headers, json=FORM).json()['confirm']
+    for _ in range(trade.PIN_FAILURES):
+        assert client.post('/trade/intents', headers=headers, json={'confirm': confirm, 'pin': '000000'}).status_code == 403
+    assert client.post('/trade/intents', headers=headers, json={'confirm': confirm, 'pin': PIN}).status_code == 429
+
+
+def test_pin_rolling_window(client, monkeypatch):
+    headers = login(client, monkeypatch)
+    confirm = client.post('/trade/preview', headers=headers, json=FORM).json()['confirm']
+    real = time.time
+    for _ in range(trade.PIN_FAILURES):
+        client.post('/trade/intents', headers=headers, json={'confirm': confirm, 'pin': '000000'})
+    # A fixed 15-minute bucket would reset here; the rolling window does not.
+    monkeypatch.setattr(time, 'time', lambda: real() + trade.PIN_WINDOW - 5)  # Same module app.db uses.
+    assert trade.reserve_pin_attempt(OWNER) is None
+    monkeypatch.setattr(time, 'time', lambda: real() + trade.PIN_WINDOW + 1)
+    assert trade.reserve_pin_attempt(OWNER) is not None
+
+
+def test_correct_pin_frees_its_slot(client, monkeypatch):
+    headers = login(client, monkeypatch)
+    for _ in range(trade.PIN_FAILURES + 2):
+        confirm = client.post('/trade/preview', headers=headers, json=FORM).json()['confirm']
+        assert client.post('/trade/intents', headers=headers, json={'confirm': confirm, 'pin': PIN}).status_code == 200
+
+
+def test_parallel_pin_guesses_cannot_pass_limit(client, monkeypatch):
+    slow = trade.pin_matches
+
+    def slow_match(pin, stored):
+        time.sleep(0.05)
+        return slow(pin, stored)
+    monkeypatch.setattr(trade, 'pin_matches', slow_match)
+    results = []
+
+    def guess():
+        results.append(trade.reserve_pin_attempt(OWNER) is not None and not slow_match('000000', trade.config()['pin_hash']))
+    threads = [threading.Thread(target=guess) for _ in range(12)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert results.count(True) == trade.PIN_FAILURES
+
+
+def test_reference_is_exact_previous_session(client, monkeypatch):
+    headers = login(client, monkeypatch)
+    # Monday 12-14 is the previous session for Tuesday 12-15, not Friday 12-12.
+    assert client.get('/trade/quote/2330', headers=headers).json()['reference_close'] == '950.00'
+    # After the close the order is for 12-16 and the reference is today's close.
+    client.clock['now'] = datetime(2026, 12, 15, 14, 0)
+    q = client.get('/trade/quote/2330', headers=headers).json()
+    assert q['reference_close'] == '960.00'
+    # A quote two sessions behind is rejected, not used.
+    client.clock['now'] = datetime(2026, 12, 16, 14, 0)
+    assert client.get('/trade/quote/2330', headers=headers).status_code == 503
+    # Missing previous-session row in history is rejected.
+    client.clock['now'] = datetime(2026, 12, 15, 10, 0)
+    client.quotes['2330.TW']['history'] = [{'date': '2026-12-12', 'close': 940.0}]
+    assert client.get('/trade/quote/2330', headers=headers).status_code == 503
+
+
+def test_holiday_and_missing_calendar(client, monkeypatch):
+    headers = login(client, monkeypatch)
+    # 12-25 is closed: on 12-24 after the close the target is 12-28, reference 12-24.
+    client.quotes['2330.TW'].update(date='2026-12-24', price=970.0)
+    client.clock['now'] = datetime(2026, 12, 24, 15, 0)
+    assert client.get('/trade/quote/2330', headers=headers).json()['reference_close'] == '970.00'
+    put('recommendations:calendar:2026', {})
+    assert client.get('/trade/quote/2330', headers=headers).status_code == 503
+
+
+def test_session_rollover_invalidates_confirmation(client, monkeypatch):
+    headers = login(client, monkeypatch)
+    confirm = client.post('/trade/preview', headers=headers, json=FORM).json()['confirm']
+    client.clock['now'] = datetime(2026, 12, 15, 13, 31)  # Target session moves to 12-16.
+    r = client.post('/trade/intents', headers=headers, json={'confirm': confirm, 'pin': PIN})
+    assert r.status_code == 410
+
+
+def test_changed_reference_invalidates_confirmation(client, monkeypatch):
+    headers = login(client, monkeypatch)
+    confirm = client.post('/trade/preview', headers=headers, json=FORM).json()['confirm']
+    client.quotes['2330.TW']['history'][1]['close'] = 951.0
+    r = client.post('/trade/intents', headers=headers, json={'confirm': confirm, 'pin': PIN})
+    assert r.status_code == 410
+
+
+def test_sell_outside_band(client, monkeypatch):
+    headers = login(client, monkeypatch)
+    r = client.post('/trade/preview', headers=headers, json={**FORM, 'sell_price': '1050'})
+    assert r.status_code == 422 and r.json()['detail'] == 'sell_outside_band'
+
+
+def test_session_rate_limit(client, monkeypatch):
+    for _ in range(trade.SESSIONS_PER_MINUTE):
+        login(client, monkeypatch)
+    r = client.post('/trade/session', json={'id_token': 'x' * 40})
+    assert r.status_code == 429
+
+
+def test_expired_confirmation(client, monkeypatch):
+    headers = login(client, monkeypatch)
+    confirm = client.post('/trade/preview', headers=headers, json=FORM).json()['confirm']
+    real = time.time
+    monkeypatch.setattr(trade.time, 'time', lambda: real() + trade.CONFIRM_SECONDS + 1)
+    r = client.post('/trade/intents', headers=headers, json={'confirm': confirm, 'pin': PIN})
+    assert r.status_code == 410
+
+
+def test_form_page_headers(client):
+    r = client.get('/trade/form')
+    assert r.status_code == 200 and '"1234567890-AbCdEfGh"' in r.text
+    csp = r.headers['content-security-policy']
+    assert "frame-ancestors 'none'" in csp and "base-uri 'none'" in csp and "form-action 'none'" in csp
+    assert "'unsafe-inline'" not in csp.split('script-src')[1].split(';')[0]
+    nonce = csp.split("'nonce-")[1].split("'")[0]
+    assert r.text.count(f'nonce="{nonce}"') == 2 and '__NONCE__' not in r.text
+    # Every form field resets the preview and PIN, and stale responses are dropped.
+    assert 'resetPreview' in r.text and 'seq!==previewSeq' in r.text and 'seq!==quoteSeq' in r.text
+
+
+def test_bad_liff_id_keeps_form_closed(client, monkeypatch):
+    monkeypatch.setenv('LIFF_ID', '</script><script>alert(1)</script>')
+    assert client.get('/trade/form').status_code == 503
+
+
+def test_pin_hash_roundtrip():
+    stored = trade.hash_pin('123456', iterations=1000)
+    assert trade.pin_matches('123456', stored) and not trade.pin_matches('654321', stored)
+    assert not trade.pin_matches('123456', 'garbage')
+
+
+def test_line_order_command_only_for_owner(client):
+    from app.channels.commands import handle
+    assert handle(OWNER, '下單') == '開啟下單卡片：https://liff.line.me/1234567890-AbCdEfGh'
+    assert handle(OTHER, '下單') == '目前沒有開放下單。'
+
+
+def year_rows(days=200, until=date(2026, 12, 14)):
+    from datetime import timedelta
+    rows = []
+    for i in range(days):
+        day = until - timedelta(days=i)
+        rows.append({'stock_id': '2330', 'date': str(day), 'max': 1000 + (i == 30) * 100, 'min': 900 - (i == 60) * 50,
+                     'close': 950})
+    return rows
+
+
+def test_year_range_on_card(client, monkeypatch):
+    import app.providers.bounded_http as http
+    calls = []
+
+    def fake(url, params=None, **kw):
+        calls.append(params)
+        return {'status': 200, 'data': year_rows()}
+    monkeypatch.setattr(http, 'fetch_json', fake)
+    monkeypatch.setenv('FINMIND_TOKEN', 't')
+    headers = login(client, monkeypatch)
+    q = client.get('/trade/quote/2330', headers=headers).json()
+    assert q['year_range']['high'] == '1100.00' and q['year_range']['high_date'] == '2026-11-14'
+    assert q['year_range']['low'] == '850.00' and q['year_range']['low_date'] == '2026-10-15'
+    assert calls[0]['start_date'] == '2025-12-15' and calls[0]['end_date'] == '2026-12-14'
+    client.get('/trade/quote/2330', headers=headers)
+    assert len(calls) == 1  # Cached for the session.
+
+
+def test_year_range_unavailable(client, monkeypatch):
+    import app.providers.bounded_http as http
+    headers = login(client, monkeypatch)
+    monkeypatch.delenv('FINMIND_TOKEN', raising=False)
+    assert client.get('/trade/quote/2330', headers=headers).json()['year_range'] is None
+    monkeypatch.setenv('FINMIND_TOKEN', 't')
+    monkeypatch.setattr(http, 'fetch_json', lambda *a, **k: {'status': 200, 'data': year_rows(days=30)})
+    assert client.get('/trade/quote/2330', headers=headers).json()['year_range'] is None  # Too short.
+
+    def boom(*a, **k):
+        raise RuntimeError('net')
+    monkeypatch.setattr(http, 'fetch_json', boom)
+    assert trade.year_range('2317', date(2026, 12, 14)) is None
+    assert client.get('/trade/quote/2330', headers=headers).status_code == 200
+
+
+@pytest.mark.parametrize('field,value', [('quantity', '²'), ('sell_price', '1e40'), ('buy_price', '９４０'),
+                                          ('quantity_mode', 'amount'), ('buy_price', '1' * 50)])
+def test_odd_numbers_are_422(client, monkeypatch, field, value):
+    headers = login(client, monkeypatch)
+    form = {**FORM, field: value}
+    if field == 'quantity_mode':
+        form['quantity'] = '1e1000005'
+    assert client.post('/trade/preview', headers=headers, json=form).status_code == 422
+
+
+def test_cap_change_invalidates_confirmation(client, monkeypatch):
+    headers = login(client, monkeypatch)
+    confirm = client.post('/trade/preview', headers=headers, json=FORM).json()['confirm']
+    monkeypatch.setenv('SPARK_MAX_NOTIONAL_PER_ORDER', '2500000')  # Order still fits the new cap.
+    assert client.post('/trade/intents', headers=headers, json={'confirm': confirm, 'pin': PIN}).status_code == 410
+
+
+def test_trigger_mode_recorded(client, monkeypatch):
+    headers = login(client, monkeypatch)
+    intent = client.post('/trade/preview', headers=headers, json=FORM).json()['intent']
+    assert intent['mode'] == 'price_trigger' and intent['session'] == '2026-12-15'
+
+
+def test_sell_side_must_fit_cap(client, monkeypatch):
+    monkeypatch.setenv('SPARK_MAX_NOTIONAL_PER_ORDER', '50000')
+    headers = login(client, monkeypatch)
+    form = {**FORM, 'buy_price': '950', 'sell_price': '1045', 'quantity': '50'}
+    r = client.post('/trade/preview', headers=headers, json=form)
+    assert r.status_code == 422 and r.json()['detail'] == 'over_notional_per_order'
+
+
+def test_intent_expires_at_target_session_close(client, monkeypatch):
+    headers = login(client, monkeypatch)
+    confirm = client.post('/trade/preview', headers=headers, json=FORM).json()['confirm']
+    r = client.post('/trade/intents', headers=headers, json={'confirm': confirm, 'pin': PIN})
+    stored = get('trade:intent:' + r.json()['id'])
+    assert stored['expires_at'] == datetime(2026, 12, 15, 5, 30, tzinfo=__import__('datetime').timezone.utc).timestamp()
+
+
+def test_year_range_fetch_is_single_flight(client, monkeypatch):
+    from app.db import acquire_lease
+    import app.providers.bounded_http as http
+    monkeypatch.setenv('FINMIND_TOKEN', 't')
+    monkeypatch.setattr(http, 'fetch_json', lambda *a, **k: pytest.fail('must not fetch while locked'))
+    assert acquire_lease('trade:range:2330:2026-12-14:lock', 15)
+    assert trade.year_range('2330', date(2026, 12, 14)) is None
+
+
+def test_gain_pct_through_api(client, monkeypatch):
+    headers = login(client, monkeypatch)
+    r = client.post('/trade/preview', headers=headers, json={**FORM, 'sell_gain_pct': '2.5'})
+    assert r.status_code == 200 and r.json()['intent']['sell_gain_pct'] == '2.50'
+    ok = client.post('/trade/intents', headers=headers, json={'confirm': r.json()['confirm'], 'pin': PIN})
+    assert get('trade:intent:' + ok.json()['id'])['intent']['sell_gain_pct'] == '2.50'
+    assert 'id="gain"' in client.get('/trade/form').text
+
+
+def test_null_gain_confirms(client, monkeypatch):
+    headers = login(client, monkeypatch)
+    r = client.post('/trade/preview', headers=headers, json={**FORM, 'sell_gain_pct': None})
+    assert client.post('/trade/intents', headers=headers, json={'confirm': r.json()['confirm'], 'pin': PIN}).status_code == 200
+
+
+def test_gain_above_cap_uses_sell_price_cap(client, monkeypatch):
+    # 990 * 1000 fits 1,000,000; the 9% gain target (1025) * 1000 would not, but the OR fires at 990 first.
+    monkeypatch.setenv('SPARK_MAX_NOTIONAL_PER_ORDER', '1000000')
+    headers = login(client, monkeypatch)
+    r = client.post('/trade/preview', headers=headers, json={**FORM, 'quantity': '1000', 'sell_gain_pct': '9'})
+    assert r.status_code == 200 and r.json()['intent']['gain_target_at_buy'] == '1025.00'

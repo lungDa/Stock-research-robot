@@ -24,6 +24,7 @@ def parse(text):
        '開啟通知':'通知開啟','關閉通知':'通知關閉','不要通知':'通知關閉','暫停通知':'通知關閉','通知狀態':'通知設定',
        '只通知重要訊號':'只看重要訊號','開啟盤後摘要':'盤後摘要開啟','關閉盤後摘要':'盤後摘要關閉'}
     if short in synonyms:return synonyms[short],''
+    if short in ('下單','我要下單','下單卡片'):return '下單',''
     known={'排名通知開啟','排名通知關閉','排名通知狀態','功能選單','我的清單','我的分級','今日重點','綁定','個人設定','修改密碼','歷史資料','使用說明','通知設定','通知開啟','通知關閉','盤後摘要開啟','盤後摘要關閉','只看重要訊號','資料狀態','存股選股','波段選股','查詢','追蹤','取消追蹤'}
     if short in known:return short,''
     patterns=[('重大訊息',r'^(?:查)?重大訊息\s*(.+?)[。!！]?$'),
@@ -88,6 +89,14 @@ def format_quote(d):
     return '\n'.join(parts)
 
 
+def order_card_link(user):
+    """Only the configured owner gets the order card link; others get the normal unknown reply."""
+    import os
+    from app.api.trade import ready
+    if not ready() or user != os.getenv('TRADE_OWNER_LINE_ID', '').strip():
+        return '目前沒有開放下單。'
+    return '開啟下單卡片：https://liff.line.me/' + os.getenv('LIFF_ID', '').strip()
+
 def handle(user,text):
     command,arg=parse(text)
     # These instructions do not need a member lookup or market data.
@@ -95,6 +104,8 @@ def handle(user,text):
         return QUOTE_HELP
     if command in ('功能選單','使用說明'):
         return HELP
+    if command=='下單':
+        return order_card_link(user)
     personal=can_use_personal(user)
     if command in PRIVATE and not personal:return login_help()
     if command in ('綁定','個人設定','修改密碼','歷史資料'):
