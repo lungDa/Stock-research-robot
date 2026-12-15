@@ -157,8 +157,9 @@ def _patch_months(monkeypatch, rows, previous='2026-12-11'):
     monkeypatch.setattr(db, 'get_many', lambda keys: {
         k: {'at': 0, 'data': months.get(k.rsplit(':', 1)[1], [])} for k in keys})
     from datetime import date
-    monkeypatch.setattr(mr, 'target_day', lambda day, slot: date.fromisoformat(previous))
     monkeypatch.setattr(mr, 'is_session', lambda day: day.weekday() < 5)
+    from app.day_trader import reporting
+    reporting._SESSIONS.clear(); reporting._PREVIOUS.clear()
     monkeypatch.setattr(ca, 'attach', lambda data, read=None: {**data, 'adjustment_status': 'verified'})
 
 
@@ -298,3 +299,16 @@ def test_typhoon_closures_are_not_sessions_for_the_daily_check(monkeypatch):
             if r['date'] <= '2026-12-14' and r['date'] != '2026-10-23']
     assert reporting._continuous(rows, '2026-12-14')
     reporting._SESSIONS.clear()
+
+
+def test_month_rebuild_after_typhoon_closure_uses_session_before_it(monkeypatch):
+    from app.day_trader import reporting
+    from app.services import market_recommendations as mr
+    rows = [r for r in _month_rows('2026-04-01', 80) if r['date'] <= '2026-07-09']
+    _patch_months(monkeypatch, rows)
+    monkeypatch.setattr(mr, 'is_session', lambda day: day.weekday() < 5)
+    reporting._SESSIONS.clear(); reporting._PREVIOUS.clear()
+    out = reporting._with_month_history({'symbol': '2330.TW', 'date': '2026-07-13', 'price': 105.0}, '2026-07-13')
+    assert out['adjustment_status'] == 'verified'
+    assert out['history'][-1]['date'] == '2026-07-13'
+    reporting._SESSIONS.clear(); reporting._PREVIOUS.clear()

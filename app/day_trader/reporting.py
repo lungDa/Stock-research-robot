@@ -99,11 +99,18 @@ _PREVIOUS={}   # {date: (checked_at, previous session ISO date)}
 
 
 def _previous_session(day):
-    import time
-    from app.services.market_recommendations import target_day
+    """Previous exchange session by the same rules as _is_session (typhoon closures included)."""
+    from datetime import timedelta
     hit=_PREVIOUS.get(day)
+    import time
     if hit is None or time.monotonic()-hit[0]>3600:
-        hit=_PREVIOUS[day]=(time.monotonic(),str(target_day(day,'morning')))
+        cursor=day-timedelta(days=1)
+        for _ in range(20):
+            if _is_session(cursor):break
+            cursor-=timedelta(days=1)
+        else:
+            raise RuntimeError('無法確認前一交易日')
+        hit=_PREVIOUS[day]=(time.monotonic(),cursor.isoformat())
     return hit[1]
 
 
