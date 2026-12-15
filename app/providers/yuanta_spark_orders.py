@@ -1,0 +1,267 @@
+"""Validation for Yuanta SPARK stock orders. Pure Python: places nothing.
+
+This module only turns an order request into the exact SendStockOrder fields
+after strict checks. Sending is a separate, explicitly enabled step; nothing
+here talks to the SDK or the network.
+
+Field meanings follow Yuanta's SendStockOrder_IO_Spec (DLL v2.2026.1203.0):
+APCode 0 regular / 4 intraday odd lot, TradeKind 0 new / 3 change quantity /
+4 cancel / 7 change price, OrderType "0" cash, PriceFlag " " limit,
+Time_in_force "0" ROD. Two points are NOT stated by the spec and must be
+confirmed in UAT before production use (see UNCONFIRMED):
+  * the OrderQty unit on the regular board (assumed lots of 1000 shares), and
+  * whether a change-quantity order carries the quantity to cancel
+    (assumed) or the quantity that should remain.
+"""
+from __future__ import annotations
+
+import re
+import secrets
+from dataclasses import dataclass
+from datetime import date, datetime, time
+from decimal import Decimal, InvalidOperation
+
+from app.trading.sizing import on_tick_grid
+from app.services.freshness import TAIPEI
+
+LOT = 1000
+ACTIONS = {"new": 0, "change_qty": 3, "cancel": 4, "change_price": 7}
+BOARDS = {"regular": 0, "odd": 4}
+SIDES = {"buy": "B", "sell": "S"}
+SYMBOL = re.compile(r"[0-9]{4,6}[A-Z]?")
+ORDER_NO = re.compile(r"[0-9A-Za-z]{5}")
+REQUEST_ID = re.compile(r"[0-9a-f]{20}")
+TRADING_WINDOW = (time(9, 0), time(13, 25))
+UNCONFIRMED = ("regular_qty_unit_lots", "change_qty_means_cancel_amount")
+
+
+class OrderRejected(ValueError):
+    """A refused order. code is safe to log; it never holds order details."""
+
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+
+
+@dataclass(frozen=True)
+class OrderLimits:
+    max_shares_per_order: int = 1000
+    max_notional_per_order: Decimal = Decimal("50000")
+    max_orders_per_day: int = 5
+    max_notional_per_day: Decimal = Decimal("100000")
+
+    @classmethod
+    def from_env(cls, env):
+        def positive(name, default, kind):
+            raw = env.get(name, "").strip()
+            if not raw:
+                return default
+            try:
+                value = kind(raw)
+            except (InvalidOperation, ValueError):
+                raise OrderRejected("invalid_limit") from None
+            if (kind is Decimal and not value.is_finite()) or value <= 0:
+                raise OrderRejected("invalid_limit")
+            return value
+
+        base = cls()
+        return cls(
+            max_shares_per_order=positive("SPARK_MAX_SHARES_PER_ORDER", base.max_shares_per_order, int),
+            max_notional_per_order=positive("SPARK_MAX_NOTIONAL_PER_ORDER", base.max_notional_per_order, Decimal),
+            max_orders_per_day=positive("SPARK_MAX_ORDERS_PER_DAY", base.max_orders_per_day, int),
+            max_notional_per_day=positive("SPARK_MAX_NOTIONAL_PER_DAY", base.max_notional_per_day, Decimal),
+        )
+
+
+@dataclass(frozen=True)
+class DayUsage:
+    """Orders already sent today and their limit notional (from the ledger)."""
+    orders: int = 0
+    notional: Decimal = Decimal("0")
+
+
+@dataclass(frozen=True)
+class Instrument:
+    """Trusted metadata for one symbol (from the SDK stock list, not from the request)."""
+    symbol: str
+    kind: str  # "STOCK" or "ETF"; anything else is refused.
+
+
+@dataclass(frozen=True)
+class PriceBand:
+    """Today's limit-down and limit-up prices for one symbol."""
+    symbol: str
+    day: date
+    down: Decimal
+    up: Decimal
+
+
+@dataclass(frozen=True)
+class OriginalOrder:
+    """Trusted snapshot of the order to change, read from today's broker report."""
+    order_no: str
+    trade_date: date
+    account: str
+    symbol: str
+    side: str
+    board: str
+    remaining_shares: int
+    price: Decimal
+
+
+@dataclass(frozen=True)
+class OrderRequest:
+    action: str
+    symbol: str
+    side: str
+    board: str = "regular"
+    shares: int = 0
+    price: Decimal | None = None
+    order_no: str = ""
+    trade_date: date | None = None
+    request_id: str = ""
+
+
+def new_request_id():
+    """20 hex characters; travels in BasketNo so broker reports can be matched."""
+    return secrets.token_hex(10)
+
+
+def _decimal(value):
+    try:
+        number = Decimal(str(value))
+    except (InvalidOperation, TypeError, ValueError):
+        raise OrderRejected("invalid_price") from None
+    if not number.is_finite() or number <= 0 or number.as_tuple().exponent < -2:
+        raise OrderRejected("invalid_price")
+    return number
+
+
+def confirmation_text(request):
+    """The exact text a person must type to approve this request."""
+    parts = [request.action.upper(), request.side.upper(), request.symbol, request.board.upper()]
+    if request.shares:
+        parts.append(f"{request.shares}SH")
+    if request.price is not None:
+        parts.append(f"@{_decimal(request.price):.2f}")
+    if request.order_no:
+        parts.append(f"#{request.order_no}")
+    return " ".join(parts)
+
+
+def _check_usage(usage):
+    if (type(usage.orders) is not int or usage.orders < 0 or not isinstance(usage.notional, Decimal)
+            or not usage.notional.is_finite() or usage.notional < 0):
+        raise OrderRejected("invalid_usage")
+
+
+def validate(request, *, limits, band, usage, now, account, instrument, trading_day,
+             original=None, production=False, confirmed=frozenset()):
+    """Return (SendStockOrder fields, added notional) for request, or raise OrderRejected.
+
+    trading_day is the exchange calendar's answer for today; original is the
+    broker's own record of the order being changed (required for amendments).
+    """
+    if production and not set(UNCONFIRMED) <= set(confirmed):
+        raise OrderRejected("unconfirmed_contract")
+    if request.action not in ACTIONS:
+        raise OrderRejected("invalid_action")
+    if request.side not in SIDES:
+        raise OrderRejected("invalid_side")
+    if request.board not in BOARDS:
+        raise OrderRejected("invalid_board")
+    if not isinstance(request.symbol, str) or not SYMBOL.fullmatch(request.symbol):
+        raise OrderRejected("invalid_symbol")
+    if not REQUEST_ID.fullmatch(request.request_id or ""):
+        raise OrderRejected("invalid_request_id")
+    if instrument is None or instrument.symbol != request.symbol or instrument.kind not in ("STOCK", "ETF"):
+        raise OrderRejected("unsupported_instrument")
+    if not isinstance(now, datetime) or now.utcoffset() is None:
+        raise OrderRejected("naive_time")
+    _check_usage(usage)
+    local = now.astimezone(TAIPEI)
+    today = local.date()
+    if trading_day is not True or local.weekday() >= 5 or not TRADING_WINDOW[0] <= local.time() < TRADING_WINDOW[1]:
+        raise OrderRejected("outside_trading_window")
+
+    fields = {
+        "Account": account,
+        "APCode": BOARDS[request.board],
+        "TradeKind": ACTIONS[request.action],
+        "OrderType": "0",
+        "StkCode": request.symbol,
+        "BuySell": SIDES[request.side],
+        "PriceFlag": " ",
+        "Price": 0.0,
+        "OrderQty": 0,
+        "Time_in_force": "0",
+        "BasketNo": request.request_id,
+        "OrderNo": "",
+        "TradeDate": today.strftime("%Y/%m/%d"),
+    }
+
+    if request.action == "new":
+        if request.order_no or request.trade_date is not None or original is not None:
+            raise OrderRejected("new_order_with_order_id")
+    else:
+        if not isinstance(request.order_no, str) or not ORDER_NO.fullmatch(request.order_no):
+            raise OrderRejected("invalid_order_no")
+        if request.trade_date != today:
+            raise OrderRejected("not_todays_order")
+        if original is None:
+            raise OrderRejected("original_order_required")
+        if (original.order_no != request.order_no or original.trade_date != today or original.account != account
+                or original.symbol != request.symbol or original.side != request.side
+                or original.board != request.board):
+            raise OrderRejected("original_order_mismatch")
+        if type(original.remaining_shares) is not int or original.remaining_shares <= 0:
+            raise OrderRejected("nothing_left_to_change")
+        if request.board == "odd" and request.action == "change_price":
+            raise OrderRejected("odd_lot_price_change_not_allowed")
+        fields["OrderNo"] = request.order_no
+
+    if request.action in ("new", "change_qty"):
+        shares = request.shares
+        if type(shares) is not int or shares <= 0:
+            raise OrderRejected("invalid_quantity")
+        if request.board == "regular" and shares % LOT:
+            raise OrderRejected("regular_board_needs_whole_lots")
+        if request.board == "odd" and shares >= LOT:
+            raise OrderRejected("odd_lot_must_be_under_1000")
+        if shares > limits.max_shares_per_order:
+            raise OrderRejected("over_shares_per_order")
+        if request.action == "change_qty" and shares > original.remaining_shares:
+            raise OrderRejected("change_exceeds_remaining")
+        fields["OrderQty"] = shares // LOT if request.board == "regular" else shares
+    elif request.shares:
+        raise OrderRejected("unexpected_quantity")
+
+    added = Decimal("0")
+    if request.action in ("new", "change_price"):
+        if request.price is None:
+            raise OrderRejected("limit_price_required")
+        price = _decimal(request.price)
+        if band is None or band.symbol != request.symbol or band.day != today:
+            raise OrderRejected("stale_price_band")
+        if not band.down <= price <= band.up:
+            raise OrderRejected("outside_price_band")
+        if not on_tick_grid(price, instrument.kind, today):
+            raise OrderRejected("off_tick_grid")
+        fields["Price"] = float(price)
+        if request.action == "new":
+            exposure, added = price * request.shares, price * request.shares
+        else:
+            if original.remaining_shares > limits.max_shares_per_order:
+                raise OrderRejected("over_shares_per_order")
+            exposure = price * original.remaining_shares
+            added = max(Decimal("0"), (price - _decimal(original.price)) * original.remaining_shares)
+        if exposure > limits.max_notional_per_order:
+            raise OrderRejected("over_notional_per_order")
+    elif request.price is not None:
+        raise OrderRejected("unexpected_price")
+
+    if request.action == "new" and usage.orders + 1 > limits.max_orders_per_day:
+        raise OrderRejected("over_orders_per_day")
+    if added > 0 and usage.notional + added > limits.max_notional_per_day:
+        raise OrderRejected("over_notional_per_day")
+    return fields, added
