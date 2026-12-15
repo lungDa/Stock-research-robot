@@ -322,6 +322,7 @@ def test_calendar_network_error_degrades_to_calendar_unknown(monkeypatch):
         raise requests.Timeout('calendar')
     monkeypatch.setattr(mr, 'is_session', boom)
     reporting._SESSIONS.clear(); reporting._PREVIOUS.clear()
+    monkeypatch.setattr(reporting, '_CALENDAR_DOWN', [0.0])
     monkeypatch.setattr('app.db.get_many', lambda keys: {k: {'at': 0, 'data': [{'date': '2026-12-10', 'close': 1.0}]} for k in keys})
     rows = [{'date': '2026-12-11', 'close': 1.0}, {'date': '2026-12-14', 'close': 1.0}]
     assert reporting._gap(rows, '2026-12-14') == ('calendar_unknown', '2026-12-11')
@@ -329,4 +330,24 @@ def test_calendar_network_error_degrades_to_calendar_unknown(monkeypatch):
     assert reporting._with_month_history(data, '2026-12-14') is data
     out = reporting._checked_daily([{**data, 'adjustment_status': 'verified', 'ma60': 1.0, 'history': rows * 1}])
     assert out[0]['daily_problem'] in ('short_history', 'calendar_unknown') and out[0]['ma60'] is None
+    reporting._SESSIONS.clear(); reporting._PREVIOUS.clear()
+
+
+def test_persistent_calendar_failure_is_tried_once(monkeypatch):
+    from app.day_trader import reporting
+    from app.services import market_recommendations as mr
+    from tests.test_four_rankings_reporting import _month_rows
+    calls = []
+    def boom(day):
+        calls.append(day)
+        raise TimeoutError('calendar')
+    monkeypatch.setattr(mr, 'is_session', boom)
+    monkeypatch.setattr(reporting, '_CALENDAR_DOWN', [0.0])
+    monkeypatch.setattr(reporting, '_with_month_history', lambda data, day: data)
+    reporting._SESSIONS.clear(); reporting._PREVIOUS.clear()
+    rows = [{'date': r['date'], 'close': 1.0} for r in _month_rows('2026-07-01', 120) if r['date'] <= '2026-12-14']
+    quotes = [{'symbol': f'{1000 + i}.TW', 'date': '2026-12-14', 'price': 1.0, 'adjustment_status': 'verified',
+               'ma60': 1.0, 'history': rows} for i in range(30)]
+    out = reporting._checked_daily(quotes)
+    assert len(calls) == 1 and all(q['ma60'] is None for q in out)
     reporting._SESSIONS.clear(); reporting._PREVIOUS.clear()

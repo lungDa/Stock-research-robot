@@ -96,6 +96,8 @@ UNPLANNED_CLOSURES = {
     '2026-10-23': 'https://uanalyze.com.tw/articles/5914457629',      # 薔琵颱風
 }
 _PREVIOUS={}   # {date: (checked_at, previous session ISO date)}
+_CALENDAR_DOWN=[0.0]   # monotonic time until which calendar lookups fail fast
+CALENDAR_RETRY=600
 
 
 def _previous_session(day):
@@ -121,7 +123,15 @@ def _is_session(day):
         return False
     hit=_SESSIONS.get(day)
     if hit is None or time.monotonic()-hit[0]>3600:
-        hit=_SESSIONS[day]=(time.monotonic(),is_session(day))
+        # After one failure, fail fast for CALENDAR_RETRY seconds instead of
+        # retrying per day and per stock (each try may wait on the network).
+        if time.monotonic()<_CALENDAR_DOWN[0]:
+            raise RuntimeError('calendar unavailable')
+        try:
+            hit=_SESSIONS[day]=(time.monotonic(),is_session(day))
+        except Exception:
+            _CALENDAR_DOWN[0]=time.monotonic()+CALENDAR_RETRY
+            raise
     return hit[1]
 
 
