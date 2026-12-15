@@ -226,9 +226,9 @@ RANGE_REASONS = {  # Fixed phrases only: shown on the card and logged, never ups
     'no_token': '伺服器未設定 FinMind', 'cooldown': 'FinMind 額度暫停中', 'budget': '今日 FinMind 額度已用完',
     'busy': '查詢中，請稍後重開', 'http': 'FinMind 連線失敗', 'status': 'FinMind 拒絕查詢',
     'short': 'FinMind 資料不足一年', 'not_latest': 'FinMind 尚未更新到前一交易日',
-    'official_pending': '改用證交所/櫃買資料計算中，約1到3分鐘後重開卡片',
+    'official_pending': '第一次查這檔，正在用證交所/櫃買資料計算，算好會自動顯示',
     'official_failed': '證交所/櫃買資料暫時取不到',
-    'official_busy': '正在計算另一檔，請1到2分鐘後重開卡片再查一次'}
+    'official_busy': '正在計算另一檔，輪到這檔後會自動顯示'}
 
 
 LOG = logging.getLogger('uvicorn.error')  # The handler Render shows; app loggers have none.
@@ -442,13 +442,18 @@ def _official_worker(code, market, until, key, owner):
             result = _range_result(code, 'official_failed', len(rows))
     except Exception as exc:
         status = getattr(getattr(exc, 'response', None), 'status_code', None)
-        if status in (403, 429):  # The exchange is pushing back: leave it alone for a while.
-            put('trade:range:official-backoff', {'until': time.time() + OFFICIAL_BACKOFF})
         result = _range_result(code, 'official_failed', status if isinstance(status, int) else type(exc).__name__)
-    # Write only while this worker still holds the lease, so a lapsed worker never overwrites.
-    if renew_lease(WORKER_KEY, owner, 5):
-        put(key, result)
-    release_lease(WORKER_KEY, owner)
+        if status in (403, 429):  # The exchange is pushing back: leave it alone for a while.
+            try:
+                put('trade:range:official-backoff', {'until': time.time() + OFFICIAL_BACKOFF})
+            except Exception:
+                LOG.warning('trade_year_range code=%s reason=backoff_write_failed', code)
+    try:
+        # Write only while this worker still holds the lease, so a lapsed worker never overwrites.
+        if renew_lease(WORKER_KEY, owner, 5):
+            put(key, result)
+    finally:
+        release_lease(WORKER_KEY, owner)
 
 
 def _spawn(target, *args):
@@ -460,15 +465,46 @@ def start_official_range(code, until, key, market):
     """One background worker at a time computes a range from official pages (about 40 to 120 s)."""
     if get('trade:range:official-backoff', {}).get('until', 0) > time.time():
         return {'state': 'unavailable', 'reason': 'official_failed'}
+    try:
+        quick = _only_running_month_missing(code, market, until)
+    except Exception:
+        quick = False
     owner = acquire_lease(WORKER_KEY, OFFICIAL_SECONDS)
     if not owner:
         running = get(WORKER_KEY + ':symbol', {})
         if running.get('key') == key and running.get('until', 0) > time.time():
             return {'state': 'unavailable', 'reason': 'official_pending'}  # This stock is the one running.
         return {'state': 'unavailable', 'reason': 'official_busy'}  # Not scheduled; retry on the next open.
-    put(WORKER_KEY + ':symbol', {'key': key, 'until': time.time() + OFFICIAL_SECONDS})
-    _spawn(_official_worker, code, market, until, key, owner)
+    import threading
+    done = threading.Event()
+
+    def run():
+        try:
+            _official_worker(code, market, until, key, owner)
+        finally:
+            done.set()
+
+    try:
+        put(WORKER_KEY + ':symbol', {'key': key, 'until': time.time() + OFFICIAL_SECONDS})
+        _spawn(run)
+    except Exception:
+        release_lease(WORKER_KEY, owner)
+        raise
+    # Finished months cached: only the running month is fetched, so wait briefly and answer now.
+    if quick and done.wait(INLINE_WAIT):
+        result = get(key)
+        if isinstance(result, dict) and result.get('state') == 'ok' and result.get('to') == str(until):
+            return result
     return {'state': 'unavailable', 'reason': 'official_pending'}
+
+
+INLINE_WAIT = 12
+
+
+def _only_running_month_missing(code, market, until):
+    current = until.replace(day=1)
+    finished = [f for f in _months(until - timedelta(days=364), until) if f < current]
+    return all(get(f'trade:month-hl:{market}:{code}:{f:%Y%m}') is not None for f in finished)
 
 
 def _fetch_year_range(code, start, until, token):
@@ -553,6 +589,7 @@ def quote(code: str, authorization: str = Header(default='')):
     live = live_quote(reference.symbol, market)
     return {'live': live, 'version': os.getenv('RENDER_GIT_COMMIT', '')[:7],'year_range': {k: span[k] for k in ('high', 'high_date', 'low', 'low_date', 'from', 'to')} if ok else None,
             'year_range_note': None if ok else RANGE_REASONS.get(span.get('reason'), '暫無資料'),
+            'year_range_pending': span.get('reason') in ('official_pending', 'official_busy'),
             'code': reference.symbol, 'name': data.get('name', ''), 'price': data.get('price'),
             'date': data.get('date'), 'realtime': False, 'reference_close': f'{reference.close:.2f}',
             'band': [f'{down:.2f}', f'{up:.2f}']}
@@ -688,25 +725,27 @@ const CODES={sell_must_exceed_buy:"賣出價要高於買入價",sell_outside_ban
  over_notional_per_order:"超過單筆金額上限",invalid_symbol:"股票代號錯誤",unsupported_instrument:"不支援這類商品"};
 async function api(path,opt={}){opt.headers=Object.assign({"Content-Type":"application/json"},opt.headers||{});
  if(session)opt.headers.Authorization="Bearer "+session;const r=await fetch(path,opt);let d={};try{d=await r.json()}catch(e){}
- if(!r.ok)throw new Error(CODES[d.detail]||d.detail||"暫時無法處理");return d}
+ if(!r.ok){const e=new Error(r.status===401?"登入已逾時，請重開卡片":(CODES[d.detail]||d.detail||"暫時無法處理"));e.status=r.status;throw e}return d}
 async function start(){try{await liff.init({liffId:LIFF_ID});if(!liff.isLoggedIn()){liff.login();return}
  const d=await api("/trade/session",{method:"POST",body:JSON.stringify({id_token:liff.getIDToken()})});session=d.session;$("preview").disabled=false;if($("code").value.trim())loadQuote()}
  catch(e){err(e.message)}}
-let timer,quoteSeq=0,previewSeq=0;
+let timer,poll,quoteSeq=0,previewSeq=0,polls=0;const MAX_POLLS=56;
+function again(seq,c){if(polls>=MAX_POLLS)return false;polls++;poll=setTimeout(()=>{if(seq===quoteSeq&&$("code").value.trim()===c)loadQuote(true)},15000);return true}
 function resetPreview(){previewSeq++;confirmToken="";$("pin").value="";$("pinbox").style.display="none";$("sum").style.display="none"}
 for(const id of ["code","buy","sell","gain","mode","qty"]){$(id).addEventListener("input",resetPreview);$(id).addEventListener("change",resetPreview)}
 $("code").addEventListener("input",()=>{clearTimeout(timer);quoteSeq++;timer=setTimeout(loadQuote,400)});
-async function loadQuote(){const seq=++quoteSeq,c=$("code").value.trim();
+async function loadQuote(isAgain){clearTimeout(poll);if(isAgain!==true)polls=0;const seq=++quoteSeq,c=$("code").value.trim();
  if(!session){$("quote").textContent="驗證中，請稍候";return}
  if(!/^[0-9]{4,6}[A-Za-z]?$/.test(c)){$("quote").textContent="輸入代號後顯示股價";return}
  try{const q=await api("/trade/quote/"+encodeURIComponent(c));if(seq!==quoteSeq)return;$("quote").textContent="";
   const n=document.createElement("div");n.textContent=q.name+"（"+q.code+"）";const p=document.createElement("div");p.className="price";p.textContent=q.live?q.live.price:Number(q.price).toFixed(2);
   const m=document.createElement("div");
   m.textContent=(q.live?("即時 "+q.live.time+(q.live.basis==="bid"?"（委買價）":"")+(q.live.high?"｜今日高 "+q.live.high+" 低 "+q.live.low:"")):("收盤 "+q.date+"（目前無即時價）"))+"｜參考價 "+q.reference_close+"｜漲停 "+q.band[1]+"｜跌停 "+q.band[0];const y=document.createElement("div");
-  y.textContent=q.year_range?("近1年（未還原權息）最高 "+q.year_range.high+"（"+q.year_range.high_date+"）｜最低 "+q.year_range.low+"（"+q.year_range.low_date+"）"):"近1年高低價暫無資料（"+(q.year_range_note||"原因不明")+"）";
+  const waiting=q.year_range_pending&&!again(seq,c)?"計算比預期久，請稍後重開卡片":null;
+  y.textContent=q.year_range?("近1年（未還原權息）最高 "+q.year_range.high+"（"+q.year_range.high_date+"）｜最低 "+q.year_range.low+"（"+q.year_range.low_date+"）"):"近1年高低價暫無資料（"+(waiting||q.year_range_note||"原因不明")+"）";
   const v=document.createElement("div");v.style.cssText="font-size:11px;color:#9aa1ad;margin-top:4px";v.textContent="版本 "+(q.version||"-");
   $("quote").append(n,p,m,y,v)}
- catch(e){if(seq===quoteSeq)$("quote").textContent=e.message}}
+ catch(e){if(seq!==quoteSeq)return;if(isAgain&&e.status!==401&&again(seq,c))return;$("quote").textContent=e.message}}
 $("preview").addEventListener("click",async()=>{err("");resetPreview();const seq=previewSeq;
  try{const d=await api("/trade/preview",{method:"POST",body:JSON.stringify({symbol:$("code").value.trim(),buy_price:$("buy").value.trim(),
   sell_price:$("sell").value.trim(),sell_gain_pct:$("gain").value.trim(),quantity_mode:$("mode").value,quantity:$("qty").value.trim()})});if(seq!==previewSeq)return;
