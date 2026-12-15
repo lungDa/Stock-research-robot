@@ -29,6 +29,7 @@ def client(monkeypatch):
                           'history': [{'date': '2026-12-12', 'close': 940.0}, {'date': '2026-12-14', 'close': 950.0},
                                       {'date': '2026-12-15', 'close': 960.0}]}}
     monkeypatch.setattr(research, 'cached_quote', lambda s: quotes.get(s))
+    monkeypatch.setattr(research, 'research', lambda s, refresh=False: quotes.get(s) or (_ for _ in ()).throw(KeyError(s)))
     clock = {'now': datetime(2026, 12, 15, 10, 0)}
     monkeypatch.setattr(trade, 'local_now', lambda: clock['now'])
     with TestClient(app) as c:
@@ -354,3 +355,52 @@ def test_gain_above_cap_uses_sell_price_cap(client, monkeypatch):
     headers = login(client, monkeypatch)
     r = client.post('/trade/preview', headers=headers, json={**FORM, 'quantity': '1000', 'sell_gain_pct': '9'})
     assert r.status_code == 200 and r.json()['intent']['gain_target_at_buy'] == '1025.00'
+
+
+def test_stale_cache_is_refreshed(client, monkeypatch):
+    import app.services.research as research
+    stale = {'name': '中華電', 'price': 120.0, 'date': '2026-12-11', 'history': []}
+    fresh = {'name': '中華電', 'price': 121.0, 'date': '2026-12-14', 'history': []}
+    calls = []
+    monkeypatch.setattr(research, 'cached_quote', lambda s: stale if s == '2412.TW' else None)
+
+    def refresh(s, refresh=False):
+        calls.append((s, refresh))
+        return fresh
+    monkeypatch.setattr(research, 'research', refresh)
+    headers = login(client, monkeypatch)
+    q = client.get('/trade/quote/2412', headers=headers).json()
+    assert q['reference_close'] == '121.00' and calls == [('2412.TW', True)]
+
+
+def test_uncached_otc_symbol_found(client, monkeypatch):
+    import app.services.research as research
+    otc = {'name': '元太', 'price': 250.0, 'date': '2026-12-14', 'history': []}
+    monkeypatch.setattr(research, 'cached_quote', lambda s: None)
+
+    def refresh(s, refresh=False):
+        if s != '8069.TWO':
+            raise ValueError('not on this market')
+        return otc
+    monkeypatch.setattr(research, 'research', refresh)
+    headers = login(client, monkeypatch)
+    assert client.get('/trade/quote/8069', headers=headers).json()['reference_close'] == '250.00'
+
+
+def test_refresh_failure_keeps_stale_as_503(client, monkeypatch):
+    import app.services.research as research
+    stale = {'name': '中華電', 'price': 120.0, 'date': '2026-12-11', 'history': []}
+    monkeypatch.setattr(research, 'cached_quote', lambda s: stale if s == '2412.TW' else None)
+    calls = []
+
+    def refresh(s, refresh=False):
+        calls.append(s)
+        if s == '2412.TW':
+            return stale  # research() hands back the old cache when the source fails.
+        raise ValueError('not on this market')
+    monkeypatch.setattr(research, 'research', refresh)
+    headers = login(client, monkeypatch)
+    assert client.get('/trade/quote/2412', headers=headers).status_code == 503
+    assert calls == ['2412.TW', '2412.TWO']
+    client.get('/trade/quote/2412', headers=headers)
+    assert calls == ['2412.TW', '2412.TWO']  # Cooldown: no second upstream refresh within a minute.

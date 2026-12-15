@@ -139,9 +139,43 @@ def sessions(now):
     raise HTTPException(503, '交易日曆無法確認')
 
 
+REFRESH_COOLDOWN = 60
+
+
+def _quote(code, wanted_dates):
+    """Cached quote first; if it is not for a wanted session, refresh it from the official source.
+
+    Symbols outside the tracked lists are only refreshed when someone looks them up, so the
+    cache can be several sessions old. Returns a quote for a wanted session, else the best
+    stale quote (lookup() then answers 503), else None (unknown symbol).
+    """
+    from app.services.research import cached_quote, research
+    fallback = None
+    cached_markets = []
+    for suffix in ('.TW', '.TWO'):
+        data = cached_quote(code + suffix)
+        if data and data.get('price') is not None:
+            if str(data.get('date')) in wanted_dates:
+                return data
+            cached_markets.append(suffix)
+            fallback = fallback or data
+    for suffix in cached_markets + [m for m in ('.TW', '.TWO') if m not in cached_markets]:
+        # At most one upstream refresh per symbol and market per minute.
+        if not acquire_lease(f'trade:quote-refresh:{code}{suffix}', REFRESH_COOLDOWN):
+            continue
+        try:
+            data = research(code + suffix, refresh=True)
+        except Exception:
+            continue  # Unknown on this market or source down; never log details here.
+        if data and data.get('price') is not None:
+            if str(data.get('date')) in wanted_dates:
+                return data
+            fallback = fallback or data
+    return fallback
+
+
 def lookup(code, now=None):
     """Trusted reference for the form: the exact close of the session before the target session."""
-    from app.services.research import cached_quote
     code = str(code or '').strip().upper()
     if ETF_CODE.fullmatch(code):
         kind = 'ETF'
@@ -150,12 +184,9 @@ def lookup(code, now=None):
     else:
         raise HTTPException(400, '只支援上市櫃股票與ETF代號')
     target, previous = sessions(now or local_now())
-    for suffix in ('.TW', '.TWO'):
-        data = cached_quote(code + suffix)
-        if data and data.get('price') is not None:
-            break
-    else:
-        raise HTTPException(404, '查無這檔股票的行情')
+    data = _quote(code, {previous.isoformat(), target.isoformat()})
+    if data is None:
+        raise HTTPException(404, '查不到行情：代號可能有誤，或行情來源暫時連不上，請稍後再試')
     try:
         quote_day = date.fromisoformat(str(data.get('date')))
     except ValueError:
