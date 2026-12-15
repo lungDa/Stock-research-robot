@@ -232,53 +232,37 @@ RANGE_REASONS = {  # Fixed phrases only: shown on the card and logged, never ups
 
 
 LOG = logging.getLogger('uvicorn.error')  # The handler Render shows; app loggers have none.
-MIS_URL = 'https://mis.twse.com.tw/stock/api/getStockInfo.jsp'
-MIS_PRICE = re.compile(r'[0-9]{1,6}(?:\.[0-9]{1,4})?')
-
-
-def _mis_price(value):
-    text = str(value or '').strip()
-    return _price(text) if MIS_PRICE.fullmatch(text) else None
-
-
 def live_quote(code, market):
-    """Intraday last price from TWSE MIS (about 5 s delayed), or None. Display only, never used for checks."""
-    from app.providers.bounded_http import fetch_json
-    prefix = 'tse' if market == 'TW' else 'otc'
+    """Intraday quote from the SPARK watcher (app.services.spark_live), or None. Display only, never used for checks.
+
+    Render cannot reach the exchange's real-time pages (refused from overseas cloud hosts).
+    """
+    from app.services import spark_live
     try:
-        payload = fetch_json(MIS_URL, {'ex_ch': f'{prefix}_{code}.tw', 'json': '1', 'delay': '0'},
-                             max_bytes=32768, seconds=3, socket_timeout=(1.5, 1.5))
-        rows = payload.get('msgArray') if isinstance(payload, dict) else None
-        row = rows[0] if isinstance(rows, list) and rows and isinstance(rows[0], dict) else None
-        if not row or str(row.get('c')) != code:
-            LOG.info('trade_live code=%s reason=empty', code)
-            return None
-        last = _mis_price(row.get('z'))
-        basis = 'last'
-        if last is None:  # No trade in the latest tick: show the best bid instead.
-            last = _mis_price(str(row.get('b') or '').split('_')[0])
-            basis = 'bid'
-        day, clock = str(row.get('d', '')), str(row.get('t', ''))
-        if last is None or not re.fullmatch(r'[0-9]{8}', day) or not re.fullmatch(r'[0-9]{2}:[0-9]{2}:[0-9]{2}', clock):
-            LOG.info('trade_live code=%s reason=no_price', code)
-            return None
-        now = local_now()
-        # Only today's session, during trading hours, counts as live; anything else is old data.
-        if (day != now.strftime('%Y%m%d') or not '09:00:00' <= clock <= '13:35:00'
-                or not '09:00:00' <= now.strftime('%H:%M:%S') <= '13:35:00' or not _is_session(now.date())):
-            LOG.info('trade_live code=%s reason=stale', code)
-            return None
-        tick = datetime.strptime(day + clock, '%Y%m%d%H:%M:%S')
-        age = (now.replace(tzinfo=None) - tick).total_seconds()
-        if not -60 <= age <= 300:  # Must be from the last five minutes, allowing a minute of clock skew.
-            LOG.info('trade_live code=%s reason=stale_tick', code)
-            return None
-        high, low = _mis_price(row.get('h')), _mis_price(row.get('l'))
-        return {'price': f'{last:.2f}', 'basis': basis, 'time': f'{day[:4]}-{day[4:6]}-{day[6:]} {clock}',
-                'high': f'{high:.2f}' if high else None, 'low': f'{low:.2f}' if low else None}
+        spark_live.want(code, market)
+        return spark_live.read_quote(code, market, local_now())
     except Exception as exc:
-        LOG.info('trade_live code=%s reason=http type=%s', code, type(exc).__name__)
+        LOG.info('trade_live code=%s reason=store type=%s', code, type(exc).__name__)
         return None
+
+
+def live_state(live):
+    """Why there is (or is not) a live price; wakes the watcher when needed."""
+    from app.services import spark_live
+    if live:
+        return 'live'
+    now = local_now()
+    try:
+        return spark_live.ensure_watcher(now, _is_session(now.date()))
+    except HTTPException:
+        return 'closed'
+    except Exception as exc:
+        LOG.info('trade_live reason=dispatch type=%s', type(exc).__name__)
+        return 'failed'
+
+
+LIVE_NOTES = {'starting': '即時行情啟動中，約2到3分鐘後自動顯示', 'failed': '即時行情啟動失敗，稍後重開卡片會再試',
+              'off': '即時行情尚未設定', 'limit': '今天即時行情啟動次數已用完', 'closed': None, 'live': None}
 
 
 def _range_result(code, reason, status=None):
@@ -587,12 +571,24 @@ def quote(code: str, authorization: str = Header(default='')):
     span = year_range(reference.symbol, previous, market)
     ok = span.get('state') == 'ok'
     live = live_quote(reference.symbol, market)
-    return {'live': live, 'version': os.getenv('RENDER_GIT_COMMIT', '')[:7],'year_range': {k: span[k] for k in ('high', 'high_date', 'low', 'low_date', 'from', 'to')} if ok else None,
+    state = live_state(live)
+    return {'live': live, 'live_state': state, 'live_note': LIVE_NOTES.get(state), 'market': market, 'version': os.getenv('RENDER_GIT_COMMIT', '')[:7],'year_range': {k: span[k] for k in ('high', 'high_date', 'low', 'low_date', 'from', 'to')} if ok else None,
             'year_range_note': None if ok else RANGE_REASONS.get(span.get('reason'), '暫無資料'),
             'year_range_pending': span.get('reason') in ('official_pending', 'official_busy'),
             'code': reference.symbol, 'name': data.get('name', ''), 'price': data.get('price'),
             'date': data.get('date'), 'realtime': False, 'reference_close': f'{reference.close:.2f}',
             'band': [f'{down:.2f}', f'{up:.2f}']}
+
+
+@router.get('/live/{code}')
+def live(code: str, market: str = 'TW', authorization: str = Header(default='')):
+    """Live price only, for the card's 5-second refresh (no lookup, no range)."""
+    owner_from(authorization)
+    if not re.fullmatch(r'[0-9]{4,6}[A-Z]?', code) or market not in ('TW', 'TWO'):
+        raise HTTPException(400, '格式錯誤')
+    quote_now = live_quote(code, market)
+    state = live_state(quote_now)
+    return {'live': quote_now, 'live_state': state, 'live_note': LIVE_NOTES.get(state)}
 
 
 FORM_FIELDS = ('symbol', 'buy_price', 'sell_price', 'sell_gain_pct', 'quantity_mode', 'quantity')
@@ -724,28 +720,46 @@ const CODES={sell_must_exceed_buy:"賣出價要高於買入價",sell_outside_ban
  invalid_price:"價格格式錯誤",quantity_too_small:"數量太少，換算不到1股",invalid_quantity:"數量格式錯誤",invalid_amount:"金額格式錯誤",
  over_notional_per_order:"超過單筆金額上限",invalid_symbol:"股票代號錯誤",unsupported_instrument:"不支援這類商品"};
 async function api(path,opt={}){opt.headers=Object.assign({"Content-Type":"application/json"},opt.headers||{});
- if(session)opt.headers.Authorization="Bearer "+session;const r=await fetch(path,opt);let d={};try{d=await r.json()}catch(e){}
+ if(session)opt.headers.Authorization="Bearer "+session;
+ // Reads time out (headers and body): 45 s for a full quote, which may compute on a cache miss, less for the live loop.
+ // Order writes never time out here, so a slow confirm is not retried blindly.
+ const read=!opt.method||opt.method==="GET",ms=opt.timeout||45000;delete opt.timeout;
+ const ac=new AbortController(),t=read?setTimeout(()=>ac.abort(),ms):0;if(read)opt.signal=ac.signal;
+ let r,d={},bad=false;try{r=await fetch(path,opt);try{d=await r.json()}catch(e){bad=true}}catch(x){throw new Error("連線逾時，請稍後再試")}finally{clearTimeout(t)}
+ if(r.ok&&bad){const e=new Error("暫時無法處理");e.status=502;throw e}
  if(!r.ok){const e=new Error(r.status===401?"登入已逾時，請重開卡片":(CODES[d.detail]||d.detail||"暫時無法處理"));e.status=r.status;throw e}return d}
 async function start(){try{await liff.init({liffId:LIFF_ID});if(!liff.isLoggedIn()){liff.login();return}
  const d=await api("/trade/session",{method:"POST",body:JSON.stringify({id_token:liff.getIDToken()})});session=d.session;$("preview").disabled=false;if($("code").value.trim())loadQuote()}
  catch(e){err(e.message)}}
-let timer,poll,quoteSeq=0,previewSeq=0,polls=0;const MAX_POLLS=56;
-function again(seq,c){if(polls>=MAX_POLLS)return false;polls++;poll=setTimeout(()=>{if(seq===quoteSeq&&$("code").value.trim()===c)loadQuote(true)},15000);return true}
+let timer,poll,liveT,rangeEl,quoteSeq=0,codeSeq=0,previewSeq=0,polls=0;const MAX_POLLS=56;
+function again(cs,c){if(polls>=MAX_POLLS)return false;polls++;poll=setTimeout(()=>{if(cs===codeSeq&&$("code").value.trim()===c)loadQuote(true)},15000);return true}
+function paint(q,p,m,live,note){p.textContent=live?live.price:Number(q.price).toFixed(2);
+ m.textContent=(live?("即時 "+live.time+(live.basis==="bid"?"（委買價）":"")+(live.high?"｜今日高 "+live.high+" 低 "+live.low:"")):("收盤 "+q.date+"（"+(note||"目前無即時價")+"）"))+"｜參考價 "+q.reference_close+"｜漲停 "+q.band[1]+"｜跌停 "+q.band[0]}
+// Live price only (light request) every 5 s while the watcher runs or starts; stops on 401 or after 5 failures in a row.
+function liveLoop(cs,c,q,p,m,fails){clearTimeout(liveT);liveT=setTimeout(async()=>{if(cs!==codeSeq||$("code").value.trim()!==c)return;
+ try{const d=await api("/trade/live/"+encodeURIComponent(q.code)+"?market="+encodeURIComponent(q.market),{timeout:8000});if(cs!==codeSeq||!p.isConnected)return;
+  paint(q,p,m,d.live,d.live_note);if(d.live_state==="live"||d.live_state==="starting")liveLoop(cs,c,q,p,m,0)}
+ catch(e){if(cs!==codeSeq||!p.isConnected)return;paint(q,p,m,null,e.status===401?"登入已逾時，請重開卡片":"即時價更新中斷");if(e.status!==401&&fails<5)liveLoop(cs,c,q,p,m,fails+1)}},5000)}
 function resetPreview(){previewSeq++;confirmToken="";$("pin").value="";$("pinbox").style.display="none";$("sum").style.display="none"}
 for(const id of ["code","buy","sell","gain","mode","qty"]){$(id).addEventListener("input",resetPreview);$(id).addEventListener("change",resetPreview)}
-$("code").addEventListener("input",()=>{clearTimeout(timer);quoteSeq++;timer=setTimeout(loadQuote,400)});
-async function loadQuote(isAgain){clearTimeout(poll);if(isAgain!==true)polls=0;const seq=++quoteSeq,c=$("code").value.trim();
+$("code").addEventListener("input",()=>{clearTimeout(timer);clearTimeout(poll);clearTimeout(liveT);quoteSeq++;codeSeq++;timer=setTimeout(loadQuote,400)});
+// The live loop and the 1-year-range reload run independently; a failed range reload keeps the live loop going.
+async function loadQuote(isAgain){clearTimeout(poll);if(isAgain!==true){polls=0;codeSeq++;clearTimeout(liveT)}const seq=++quoteSeq,cs=codeSeq,c=$("code").value.trim();
  if(!session){$("quote").textContent="驗證中，請稍候";return}
  if(!/^[0-9]{4,6}[A-Za-z]?$/.test(c)){$("quote").textContent="輸入代號後顯示股價";return}
  try{const q=await api("/trade/quote/"+encodeURIComponent(c));if(seq!==quoteSeq)return;$("quote").textContent="";
-  const n=document.createElement("div");n.textContent=q.name+"（"+q.code+"）";const p=document.createElement("div");p.className="price";p.textContent=q.live?q.live.price:Number(q.price).toFixed(2);
-  const m=document.createElement("div");
-  m.textContent=(q.live?("即時 "+q.live.time+(q.live.basis==="bid"?"（委買價）":"")+(q.live.high?"｜今日高 "+q.live.high+" 低 "+q.live.low:"")):("收盤 "+q.date+"（目前無即時價）"))+"｜參考價 "+q.reference_close+"｜漲停 "+q.band[1]+"｜跌停 "+q.band[0];const y=document.createElement("div");
-  const waiting=q.year_range_pending&&!again(seq,c)?"計算比預期久，請稍後重開卡片":null;
+  const n=document.createElement("div");n.textContent=q.name+"（"+q.code+"）";const p=document.createElement("div");p.className="price";
+  const m=document.createElement("div");paint(q,p,m,q.live,q.live_note);const y=document.createElement("div");
+  // While the 1-year range is computing, reload the whole quote every 15 s (capped). The live price has its own loop.
+  const waiting=q.year_range_pending&&!again(cs,c)?"計算比預期久，請稍後重開卡片":null;
+  clearTimeout(liveT);if(q.live_state==="live"||q.live_state==="starting")liveLoop(cs,c,q,p,m,0);
   y.textContent=q.year_range?("近1年（未還原權息）最高 "+q.year_range.high+"（"+q.year_range.high_date+"）｜最低 "+q.year_range.low+"（"+q.year_range.low_date+"）"):"近1年高低價暫無資料（"+(waiting||q.year_range_note||"原因不明")+"）";
   const v=document.createElement("div");v.style.cssText="font-size:11px;color:#9aa1ad;margin-top:4px";v.textContent="版本 "+(q.version||"-");
-  $("quote").append(n,p,m,y,v)}
- catch(e){if(seq!==quoteSeq)return;if(isAgain&&e.status!==401&&again(seq,c))return;$("quote").textContent=e.message}}
+  rangeEl=y;$("quote").append(n,p,m,y,v)}
+ catch(e){if(seq!==quoteSeq)return;
+  // A failed range reload never removes the live price: retry, or once retries run out only update the range line.
+  if(isAgain&&e.status!==401){if(!again(cs,c)&&rangeEl&&rangeEl.isConnected)rangeEl.textContent="近1年高低價暫無資料（計算比預期久，請稍後重開卡片）";return}
+  clearTimeout(liveT);$("quote").textContent=e.message}}
 $("preview").addEventListener("click",async()=>{err("");resetPreview();const seq=previewSeq;
  try{const d=await api("/trade/preview",{method:"POST",body:JSON.stringify({symbol:$("code").value.trim(),buy_price:$("buy").value.trim(),
   sell_price:$("sell").value.trim(),sell_gain_pct:$("gain").value.trim(),quantity_mode:$("mode").value,quantity:$("qty").value.trim()})});if(seq!==previewSeq)return;

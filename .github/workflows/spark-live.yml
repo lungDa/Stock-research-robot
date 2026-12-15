@@ -1,0 +1,54 @@
+name: Yuanta SPARK live quotes
+# Started on demand by the Render order card (workflow_dispatch from a token
+# that can only run workflows). Logs in once and stores intraday quotes for
+# the symbols the card asked for until 13:35 Taipei. Read-only: places no
+# orders. Prints counts only, because this repository's Actions logs are public.
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: yuanta-spark-account
+  cancel-in-progress: false
+jobs:
+  watch:
+    if: github.ref == 'refs/heads/main' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    environment: YUANTA_SPARK
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+      - name: Install .NET 8 runtime, pythonnet and database driver
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q aspnetcore-runtime-8.0
+          python -m pip install -q "pythonnet==3.2.1" "clr_loader==0.3.1" "cryptography==50.0.1" \
+            "sqlalchemy>=2.0,<3" "psycopg[binary]>=3.2,<4" "python-dotenv>=1,<2" "requests>=2.32,<3"
+      - name: Download and verify the official SDK
+        env:
+          # Official linux-x64 package (Yuanta reuses this URL for new releases).
+          # The pinned digest makes the job stop when Yuanta ships a new SDK, so
+          # each release is reviewed before it receives the credentials.
+          SDK_URL: https://ys.yuanta.com.tw/quartet/api/YuantaSparkAPI_linux-x64_Python.zip
+          SDK_SHA256: 19e9db4f236dbcf8b1b69a52301cc3c4c56d645285697684c100746aac045853
+        run: |
+          curl -fsSL --proto '=https' --max-filesize 314572800 -o "$RUNNER_TEMP/spark.zip" "$SDK_URL"
+          sdk=$(python -I scripts/spark_unpack.py "$RUNNER_TEMP/spark.zip" "$SDK_SHA256" "$RUNNER_TEMP/spark-sdk")
+          rm -f "$RUNNER_TEMP/spark.zip"
+          # The SDK may try to replace its own DLLs on Open(); keep it read-only.
+          chmod -R a-w "$RUNNER_TEMP/spark-sdk"
+          echo "YUANTA_SPARK_SDK_DIR=$sdk" >> "$GITHUB_ENV"
+      - name: Watch quotes (read-only)
+        env:
+          YUANTA_SPARK_ENV: ${{ vars.YUANTA_SPARK_ENV || 'PROD' }}
+          YUANTA_SPARK_ACCOUNT: ${{ secrets.YUANTA_SPARK_ACCOUNT }}
+          YUANTA_SPARK_PASSWORD: ${{ secrets.YUANTA_SPARK_PASSWORD }}
+          YUANTA_SPARK_PFX_B64: ${{ secrets.YUANTA_SPARK_PFX_B64 }}
+          YUANTA_SPARK_PFX_PASSWORD: ${{ secrets.YUANTA_SPARK_PFX_PASSWORD }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: python -m jobs.spark_live

@@ -1,0 +1,197 @@
+from datetime import datetime
+
+import pytest
+
+from app.db import get, init_db, put
+from app.services import spark_live as sl
+from jobs import spark_live as job
+
+T = sl.TAIPEI
+
+
+@pytest.fixture(autouse=True)
+def clean():
+    init_db()
+    for key in (sl.WANT_KEY, sl.HEARTBEAT_KEY, sl.DISPATCH_KEY, sl.QUOTE_PREFIX + '2330.TW'):
+        put(key, None)
+    yield
+
+
+def at(h, m, s=0):
+    return datetime(2026, 12, 15, h, m, s, tzinfo=T)
+
+
+def test_wants_expire_and_cap():
+    now = at(10, 0).timestamp()
+    record = {f'{1000 + i}.TW': now - i for i in range(60)}
+    record['9999.TW'] = now - sl.WANT_SECONDS - 1
+    wants = sl.active_wants(now, record)
+    assert len(wants) == sl.MAX_SYMBOLS and wants[0] == '1000.TW' and '9999.TW' not in wants
+    sl.want('2330', 'TW', now)
+    sl.want('2317', 'TW', now + 10)  # Different symbol: written.
+    assert set(get(sl.WANT_KEY)) == {'2330.TW', '2317.TW'}
+
+
+def test_read_quote_freshness_and_session():
+    now = at(10, 0)
+    base = {'fetched_epoch': now.timestamp() - 3, 'quote_time': '2026-12-15T09:59:59+08:00', 'last': '100.50',
+            'bid': '100.00', 'high': None, 'low': None}
+    put(sl.QUOTE_PREFIX + '2330.TW', base)
+    assert sl.read_quote('2330', 'TW', now)['price'] == '100.50'
+    put(sl.QUOTE_PREFIX + '2330.TW', {**base, 'last': None})
+    assert sl.read_quote('2330', 'TW', now)['basis'] == 'bid'
+    put(sl.QUOTE_PREFIX + '2330.TW', {**base, 'fetched_epoch': now.timestamp() + 10})
+    assert sl.read_quote('2330', 'TW', now)['price'] == '100.50'  # Runner clock 10 s ahead.
+    put(sl.QUOTE_PREFIX + '2330.TW', {**base, 'fetched_epoch': now.timestamp() - 31})
+    assert sl.read_quote('2330', 'TW', now) is None
+    put(sl.QUOTE_PREFIX + '2330.TW', {**base, 'quote_time': '2026-12-14T13:30:00+08:00'})
+    assert sl.read_quote('2330', 'TW', now) is None  # Yesterday.
+    put(sl.QUOTE_PREFIX + '2330.TW', {**base, 'quote_time': '2026-12-15T08:59:00+08:00'})
+    assert sl.read_quote('2330', 'TW', now) is None  # Pre-open.
+    put(sl.QUOTE_PREFIX + '2330.TW', {**base, 'quote_time': '2026-12-15T09:54:00+08:00'})
+    assert sl.read_quote('2330', 'TW', now) is None  # Re-read every few seconds but six minutes old.
+    put(sl.QUOTE_PREFIX + '2330.TW', {**base, 'quote_time': '2026-12-15T10:02:00+08:00'})
+    assert sl.read_quote('2330', 'TW', now) is None  # In the future.
+    put(sl.QUOTE_PREFIX + '2330.TW', {**base, 'quote_time': 'garbage'})
+    assert sl.read_quote('2330', 'TW', now) is None
+
+
+def test_ensure_watcher_states(monkeypatch):
+    sent = []
+    monkeypatch.setattr(sl, '_spawn', lambda target, *args: sent.append(args))
+    env = {'GITHUB_DISPATCH_TOKEN': 'tok'}
+    assert sl.ensure_watcher(at(10, 0), True, {}) == 'off'
+    assert sl.ensure_watcher(at(8, 30), True, env) == 'closed'
+    assert sl.ensure_watcher(at(13, 25), True, env) == 'closed'
+    assert sl.ensure_watcher(at(10, 0), False, env) == 'closed'
+    assert sl.ensure_watcher(at(10, 0), True, env) == 'starting' and len(sent) == 1
+    assert sent[0] == ('tok', 'lungDa/Stock-research-robot')
+    assert sl.ensure_watcher(at(10, 3), True, env) == 'starting' and len(sent) == 1
+    assert sl.ensure_watcher(at(10, 7), True, env) == 'failed' and len(sent) == 1
+    put(sl.HEARTBEAT_KEY, {'state': 'running', 'at': at(10, 8).timestamp()})
+    assert sl.ensure_watcher(at(10, 8, 30), True, env) == 'live'
+    put(sl.HEARTBEAT_KEY, {'state': 'stopped', 'at': at(10, 8).timestamp()})
+    assert sl.ensure_watcher(at(10, 8, 30), True, env) == 'failed'
+
+
+def test_starting_survives_the_last_start_cutoff(monkeypatch):
+    monkeypatch.setattr(sl, '_spawn', lambda target, *args: None)
+    env = {'GITHUB_DISPATCH_TOKEN': 'tok'}
+    assert sl.ensure_watcher(at(13, 19, 50), True, env) == 'starting'
+    assert sl.ensure_watcher(at(13, 21), True, env) == 'starting'
+    assert sl.ensure_watcher(at(13, 27), True, env) == 'closed'  # Past START_WAIT and the cut-off.
+    assert sl.ensure_watcher(at(13, 36), True, env) == 'closed'
+
+
+def test_daily_dispatch_cap(monkeypatch):
+    sent = []
+    monkeypatch.setattr(sl, '_spawn', lambda target, *args: sent.append(args))
+    monkeypatch.setattr(sl, 'acquire_lease', lambda key, seconds: 'owner')
+    env = {'GITHUB_DISPATCH_TOKEN': 'tok'}
+    states = [sl.ensure_watcher(at(9, 0 + 11 * i), True, env) for i in range(6)]
+    assert states[:4] == ['starting'] * 4 and states[4:] == ['limit', 'limit'] and len(sent) == 4
+
+
+def test_dispatch_never_logs_token(monkeypatch, caplog):
+    import requests
+
+    def post(url, **kw):
+        assert url.endswith('/actions/workflows/spark-live.yml/dispatches') and kw['json'] == {'ref': 'main'}
+        raise requests.ConnectionError('secret-token in message')
+    monkeypatch.setattr(requests, 'post', post)
+    with caplog.at_level('INFO', logger='uvicorn.error'):
+        sl._dispatch('secret-token', 'o/r')
+    assert 'secret-token' not in caplog.text and 'ConnectionError' in caplog.text
+
+
+class FakeSession:
+    def __init__(self, settings, log_dir=None):
+        self.calls = []
+        self.cleanup_failures = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def watchlist(self, symbols):
+        self.calls.append(list(symbols))
+        return {s: {'quote_time': '2026-12-15T10:00:00+08:00', 'last': 100.5, 'bid': 100.0, 'high': None,
+                    'low': 99.0, 'ask': None, 'open': None, 'previous_close': 99.5} for s in symbols}, 0
+
+
+def run_job(start, *, steps=3, wants=None, heartbeat=None, trading_day=True, write=None, reserve=None):
+    clock = {'t': start.timestamp()}
+    store = {sl.WANT_KEY: wants if wants is not None else {'2330.TW': start.timestamp()},
+             sl.HEARTBEAT_KEY: heartbeat or {}}
+    writes = []
+    sessions = []
+
+    def factory(settings, log_dir=None):
+        sessions.append(FakeSession(settings, log_dir))
+        return sessions[-1]
+
+    def sleep(seconds):
+        clock['t'] += seconds
+        if len(writes) >= steps:
+            clock['t'] = start.replace(hour=13, minute=35).timestamp()
+
+    def default_write(docs):
+        writes.append(docs)
+    import tempfile
+    pfx = tempfile.NamedTemporaryFile(suffix='.pfx', delete=False)
+    pfx.write(b'x')
+    pfx.close()
+    env = {'YUANTA_SPARK_ACCOUNT': 'S981R1234567', 'YUANTA_SPARK_PASSWORD': 'p', 'YUANTA_SPARK_PFX_PATH': pfx.name,
+           'YUANTA_SPARK_PFX_PASSWORD': 'q', 'YUANTA_SPARK_SDK_DIR': '/tmp', 'YUANTA_SPARK_ENV': 'PROD'}
+    result = job.run(env, session_factory=factory, clock=lambda: clock['t'], sleep=sleep,
+                     read=lambda key, default=None: store.get(key, default), write=write or default_write,
+                     trading_day=trading_day, reserve=reserve or (lambda key, cap: True))
+    import os
+    os.unlink(pfx.name)
+    return result, writes, sessions
+
+
+def test_job_polls_until_close_and_stops_heartbeat():
+    result, writes, sessions = run_job(at(10, 0))
+    assert result['state'] == 'ok' and result['polls'] == 2 and result['max_symbols'] == 1
+    quote = writes[1][sl.QUOTE_PREFIX + '2330.TW']
+    assert quote['last'] == '100.50' and quote['high'] is None and quote['low'] == '99.00'
+    assert writes[1][sl.HEARTBEAT_KEY]['state'] == 'running'
+    assert writes[-1][sl.HEARTBEAT_KEY]['state'] == 'stopped'
+    assert sessions[0].calls == [['2330.TW']] * 2
+    assert '2330' not in str(result)  # Public log: counts only.
+
+
+def test_job_refuses_closed_duplicate_and_rerun():
+    assert run_job(at(13, 40))[0]['state'] == 'closed'
+    assert run_job(at(10, 0), trading_day=False)[0]['state'] == 'closed'
+    alive = {'state': 'running', 'at': at(10, 0).timestamp() - 5}
+    result, writes, sessions = run_job(at(10, 0), heartbeat=alive)
+    assert result['state'] == 'duplicate' and not sessions and not writes
+    assert job.run({'GITHUB_RUN_ATTEMPT': '2'})['state'] == 'refused'
+
+
+def test_job_start_guards():
+    result, writes, sessions = run_job(at(10, 0), wants={})
+    assert result['state'] == 'idle' and not sessions and not writes
+    assert run_job(at(8, 30))[0]['state'] == 'closed'
+    assert run_job(at(13, 26))[0]['state'] == 'closed'
+    result, writes, sessions = run_job(at(10, 0), reserve=lambda key, cap: False)
+    assert result['error'] == 'daily_login_cap' and not sessions
+    seen = []
+    run_job(at(10, 0), reserve=lambda key, cap: seen.append((key, cap)) or True)
+    assert seen == [('spark:live:login:2026-12-15', sl.LOGINS_PER_DAY)]
+
+
+def test_job_stops_after_repeated_write_failures():
+    failing = {'n': 0}
+
+    def flaky(docs):
+        failing['n'] += 1
+        if failing['n'] >= 2:
+            raise RuntimeError('db down')
+    result, _, _ = run_job(at(10, 0), steps=10 ** 6, write=flaky)
+    assert result['state'] == 'failed' and result['error'] == 'store_unavailable'
+    assert result['write_failures'] == job.MAX_WRITE_FAILURES
