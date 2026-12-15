@@ -51,9 +51,10 @@ def _line_request(reason, call, *args):
 
 
 def _delivery_result(dry_run, reports, four_reports, initial_remaining, after_four, remaining,
-                     *, four_build_failed=0, four_mode_rows=None):
+                     *, four_build_failed=0, four_mode_rows=None, four_inputs=None):
     return {
         'four_mode_rows': four_mode_rows or {},
+        'four_inputs': four_inputs or {},
         'status': 'preview' if dry_run else ('partial' if four_build_failed else 'sent'),
         'reports': reports,
         'four_reports': four_reports,
@@ -62,6 +63,15 @@ def _delivery_result(dry_run, reports, four_reports, initial_remaining, after_fo
         'top10_messages_accepted': after_four - remaining,
         'four_rank_messages_accepted': initial_remaining - after_four,
     }
+
+
+def _merge_counts(total, part):
+    """Add nested integer counts from part into total."""
+    for key, value in part.items():
+        if isinstance(value, dict):
+            _merge_counts(total.setdefault(key, {}), value)
+        elif type(value) is int:
+            total[key] = total.get(key, 0) + value
 
 
 def _emit_attempt(record, diagnostics):
@@ -242,6 +252,7 @@ def run(slot,dry_run=True,now=None,catch_up=False,*,observe_top10_acceptance=Non
         initial_remaining=remaining
         four_reports=four_build_failed=0
         four_mode_rows={}  # rows per mode across users; counts only, no symbols
+        four_inputs={}  # why rows were left out, as counts of fixed phrases
         for user in four_users:
             if time.monotonic()>deadline:raise TimeoutError('排名工作超過時間預算')
             four_key=f'four_rankings:outbox:{today}:{slot}:{user}'
@@ -254,6 +265,9 @@ def run(slot,dry_run=True,now=None,catch_up=False,*,observe_top10_acceptance=Non
                 for mode in FOUR_LABELS:
                     rows=(four_report.get('rankings') or {}).get(mode)
                     four_mode_rows[mode]=four_mode_rows.get(mode,0)+(len(rows) if isinstance(rows,list) else 0)
+                _merge_counts(four_inputs,{'symbols_checked':four_report.get('symbols_checked') or 0,
+                                           'skipped':four_report.get('skipped') or {},
+                                           'missing_reasons':four_report.get('missing_reasons') or {}})
                 four_text=four_payload(four_report,four_summary) if any(four_report['rankings'].values()) else None
             except Exception:
                 # This report is independent. Keep processing Top 10, but do
@@ -266,7 +280,7 @@ def run(slot,dry_run=True,now=None,catch_up=False,*,observe_top10_acceptance=Non
         after_four=remaining
         if not users:
             return _delivery_result(dry_run,[],four_reports,initial_remaining,after_four,remaining,
-                                    four_build_failed=four_build_failed,four_mode_rows=four_mode_rows)
+                                    four_build_failed=four_build_failed,four_mode_rows=four_mode_rows,four_inputs=four_inputs)
         if not dry_run:
             pending_users = []
             for user in users:
@@ -278,7 +292,7 @@ def run(slot,dry_run=True,now=None,catch_up=False,*,observe_top10_acceptance=Non
             users = pending_users
             if not users:
                 return _delivery_result(False,[],four_reports,initial_remaining,after_four,remaining,
-                                        four_build_failed=four_build_failed,four_mode_rows=four_mode_rows)
+                                        four_build_failed=four_build_failed,four_mode_rows=four_mode_rows,four_inputs=four_inputs)
         from jobs.refresh_universe import build
         from app.providers.universe import load
         build();snapshots=ranking_snapshots(target)
@@ -313,7 +327,7 @@ def run(slot,dry_run=True,now=None,catch_up=False,*,observe_top10_acceptance=Non
             remaining=deliver_ranking(user,key,texts,dry_run,remaining,top10=True)
             reports.append({'matched':report['matched'],'round':report['round'],'coverage':coverage,'messages':len(texts)})
         return _delivery_result(dry_run,reports,four_reports,initial_remaining,after_four,remaining,
-                                four_build_failed=four_build_failed,four_mode_rows=four_mode_rows)
+                                four_build_failed=four_build_failed,four_mode_rows=four_mode_rows,four_inputs=four_inputs)
 
 
 def main(argv=None):

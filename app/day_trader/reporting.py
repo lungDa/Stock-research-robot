@@ -45,6 +45,10 @@ def refresh_cached(user, target_date=None):
     skipped={'missing_quote':len(symbols)-len(quotes),'stale_quote':0,
              'missing_fundamentals':0,'missing_daily_conditions':0}
     dates=[]
+    # Counts of fixed reason phrases only; never symbols or account data.
+    reasons={'adjustment':{},'missing_metric':{}}
+    def bump(group,key):
+        reasons[group][key]=reasons[group].get(key,0)+1
     for quote in quotes:
         if not market_usable(quote) or (target_date and quote.get('date')!=target_date):
             skipped['stale_quote']+=1
@@ -52,6 +56,10 @@ def refresh_cached(user, target_date=None):
         checks=(quote.get('rating') or {}).get('checks') or []
         fundamental=_component([c for c in checks if c.get('metric') in ANNUAL|{'etf_yield','expense_pct'}])
         technical=_component([c for c in checks if c.get('metric') in {'price_ma20','ma20_ma60','volatility'}])
+        if technical is None:
+            bump('adjustment',str(quote.get('adjustment_status'))+':'+str(quote.get('adjustment_reason') or '')[:40])
+        for c in checks:
+            if type(c.get('passed')) is not bool:bump('missing_metric',str(c.get('metric')))
         skipped['missing_fundamentals']+=int(fundamental is None)
         skipped['missing_daily_conditions']+=int(technical is None)
         rows.append({'symbol':quote['symbol'],'name':quote.get('name',quote['symbol']),
@@ -63,7 +71,7 @@ def refresh_cached(user, target_date=None):
     report.update(as_of=target_date or (min(dates) if dates else None),
                   generated_at=local_now().isoformat(),scope='personal_watchlist',
                   scope_label='個人追蹤清單（最多30檔台股）；非全市場排名',
-                  symbols_checked=len(symbols),skipped=skipped,
+                  symbols_checked=len(symbols),skipped=skipped,missing_reasons=reasons,
                   score_basis='依個人已啟用條件的權重計算通過率；未通過條件仍可列入研究排序，並非買入建議。',
                   mode_messages={'combined':'需要完整基本面與日線條件。',
                                  'long_term':'需要完整基本面條件。',
