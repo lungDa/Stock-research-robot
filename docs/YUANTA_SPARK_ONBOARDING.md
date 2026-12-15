@@ -29,7 +29,7 @@
 ## 設定步驟（需要帳號持有人操作）
 SDK 由 workflow 直接從元大官方網址下載 `YuantaSparkAPI_linux-x64_Python.zip`，並比對 workflow 內固定的 SHA-256（2026-12-12 版本：`19e9db4f…aac045853`）。元大更新 SDK 時網址不變、SHA-256 會變，workflow 會停下來，確認新版後再更新 SHA-256。不需要本機電腦。
 
-1. GitHub repo → Settings → Environments 建立 `yuanta-spark`，限定 `main` 分支，建議開啟 Required reviewers。
+1. GitHub repo → Settings → Environments 建立 `YUANTA_SPARK`，限定 `main` 分支，建議開啟 Required reviewers。
 2. 在該 Environment 新增 secrets：
    - `YUANTA_SPARK_ACCOUNT`：證券帳號（S + 分公司 4 碼 + 帳號 7 碼）
    - `YUANTA_SPARK_PASSWORD`：登入密碼
