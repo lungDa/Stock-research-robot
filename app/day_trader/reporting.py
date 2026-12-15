@@ -36,6 +36,9 @@ ADJUSTMENT_CODES={
 }
 
 
+DAILY_PROBLEMS=('not_verified','no_ma60','short_history','not_at_target','gap','calendar_unknown')
+
+
 def _component(checks):
     """Use only complete, explicitly evaluated conditions; no missing-as-zero."""
     if not checks or any(type(c.get('passed')) is not bool for c in checks):
@@ -106,27 +109,52 @@ def _is_session(day):
     return hit[1]
 
 
-def _continuous(rows, target_date):
-    """Every exchange session from the first row to target_date has a row."""
+DAILY_WINDOW = 120   # Sessions kept for daily conditions (MA60 + volatility).
+
+
+def _gap(rows, target_date):
+    """None when every exchange session from the first row to target_date has
+    a row, else a fixed code: not_at_target, gap or calendar_unknown."""
     from datetime import date, timedelta
-    if not rows or rows[-1].get('date')!=target_date:return False
+    if not rows or rows[-1].get('date')!=target_date:return 'not_at_target'
     have={r.get('date') for r in rows}
     try:
         day=date.fromisoformat(rows[0]['date']);end=date.fromisoformat(target_date)
-        while day<=end:
-            if _is_session(day) and day.isoformat() not in have:return False
-            day+=timedelta(days=1)
-    except (KeyError,TypeError,ValueError,RuntimeError):
-        return False
-    return True
+    except (KeyError,TypeError,ValueError):
+        return 'gap'
+    while day<=end:
+        try:
+            open_=_is_session(day)
+        except (RuntimeError,ValueError,TypeError):
+            return 'calendar_unknown'
+        if open_ and day.isoformat() not in have:return 'gap'
+        day+=timedelta(days=1)
+    return None
+
+
+def _continuous(rows, target_date):
+    return _gap(rows, target_date) is None
+
+
+def _window(data):
+    """History limited to the last DAILY_WINDOW rows, oldest first."""
+    rows=sorted([r for r in data.get('history') or [] if isinstance(r,dict) and isinstance(r.get('date'),str)],
+                key=lambda r:r['date'])
+    return rows[-DAILY_WINDOW:]
+
+
+def _daily_problem(data, target_date):
+    """None when daily conditions are usable, else a fixed reason code."""
+    if data.get('adjustment_status')!='verified':return 'not_verified'
+    if data.get('ma60') is None:return 'no_ma60'
+    rows=_window(data)
+    if len(rows)<60:return 'short_history'
+    return _gap(rows,target_date)
 
 
 def _daily_ready(data, target_date):
-    """Verified adjustment, 60 sessions and no missing session in the history."""
-    rows=sorted([r for r in data.get('history') or [] if isinstance(r,dict) and isinstance(r.get('date'),str)],
-                key=lambda r:r['date'])
-    return (data.get('adjustment_status')=='verified' and data.get('ma60') is not None
-            and len(rows)>=60 and _continuous(rows,target_date))
+    """Verified adjustment, 60 sessions and no missing session in the window."""
+    return _daily_problem(data,target_date) is None
 
 
 def _without_daily(data):
@@ -147,9 +175,17 @@ def _checked_daily(quotes, symbols=None):
     for data in quotes:
         symbol=data.get('symbol','')
         day=data.get('date')
-        if symbol.endswith(('.TW','.TWO')) and isinstance(day,str) and not _daily_ready(data,day):
-            data=_with_month_history(data,day)
-            data=data if _daily_ready(data,day) else _without_daily(data)
+        if symbol.endswith(('.TW','.TWO')) and isinstance(day,str):
+            if data.get('history'):
+                # Rating re-runs corporate_actions.attach on 'history': keep it to the checked window.
+                data={**data,'history':_window(data)}
+            problem=_daily_problem(data,day)
+            if problem:
+                rebuilt=_with_month_history(data,day)
+                if _daily_ready(rebuilt,day):
+                    data=rebuilt
+                else:
+                    data={**_without_daily(data),'daily_problem':problem}
         out.append(data)
     return out
 
@@ -181,7 +217,7 @@ def _with_month_history(data, target_date):
             rows[target_date]={'date':target_date,'close':close,'volume':None}
         else:
             return data
-        ordered=sorted(rows.values(),key=lambda r:r['date'])
+        ordered=sorted(rows.values(),key=lambda r:r['date'])[-DAILY_WINDOW:]
         if not _continuous(ordered,target_date):return data
         rebuilt=build_result(symbol,ordered,data,[])
     except (ValueError,TypeError,KeyError,RuntimeError):
@@ -227,7 +263,7 @@ def refresh_cached(user, target_date=None, *, snapshots=None, deadline=None):
              'missing_fundamentals':0,'missing_daily_conditions':0}
     dates=[]
     # Counts of fixed reason phrases only; never symbols or account data.
-    reasons={'adjustment':{},'missing_metric':{}}
+    reasons={'adjustment':{},'missing_metric':{},'daily_problem':{}}
     def bump(group,key):
         reasons[group][key]=reasons[group].get(key,0)+1
     from app.services.multifactor import METRICS
@@ -245,6 +281,8 @@ def refresh_cached(user, target_date=None, *, snapshots=None, deadline=None):
         checks=(quote.get('rating') or {}).get('checks') or []
         fundamental=_component([c for c in checks if c.get('metric') in ANNUAL|{'etf_yield','expense_pct'}])
         technical=_component([c for c in checks if c.get('metric') in {'price_ma20','ma20_ma60','volatility'}])
+        if quote.get('daily_problem'):
+            bump('daily_problem',quote['daily_problem'] if quote['daily_problem'] in DAILY_PROBLEMS else 'other')
         if technical is None:
             code=quote.get('daily_block')
             bump('adjustment',code if code in ADJUSTMENT_CODES.values() or code=='other'
