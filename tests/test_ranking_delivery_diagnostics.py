@@ -116,7 +116,7 @@ def test_real_worker_four_only_not_counted_as_top10(monkeypatch, capsys):
     monkeypatch.setattr(recommend, "quota", lambda: 100)
     monkeypatch.setattr(recommend, "target_day", lambda day, slot: day)
     monkeypatch.setattr(reporting, "preferences", lambda user: {"enabled": True})
-    monkeypatch.setattr(reporting, "refresh_cached", lambda *args: {"rankings": {"one": ["fixture"]}})
+    monkeypatch.setattr(reporting, "refresh_cached", lambda *args, **kwargs: {"rankings": {"one": ["fixture"]}})
     monkeypatch.setattr(reporting, "summary", lambda payload: "fixture message")
     monkeypatch.setattr(recommend, "push", lambda *args: {"delivery_status": "api_accepted_only"})
 

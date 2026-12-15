@@ -192,7 +192,7 @@ def test_four_report_recovers_independently_of_existing_main_outbox(monkeypatch,
             {'text':'saved four','retry_key':'four-retry','sent':False}]})
     monkeypatch.setattr(reporting,'preferences',lambda u:{'enabled':u=='Ualice'})
     refreshed=[]
-    def refresh(user,day):
+    def refresh(user,day,**kwargs):
         refreshed.append((user,day))
         return {'as_of':day,'rankings':{'long_term':[{'symbol':'2330.TW'}]}}
     monkeypatch.setattr(reporting,'refresh_cached',refresh)

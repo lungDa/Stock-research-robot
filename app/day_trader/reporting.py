@@ -33,16 +33,42 @@ def _component(checks):
     return 100*sum(c['weight'] for c in checks if c['passed'])/sum(weights)
 
 
-def refresh_cached(user, target_date=None):
-    """Bounded personal watchlist report. Reads DB caches, never calls providers."""
+def _target_day_quotes(quotes, symbols, user, target_date, snapshots, deadline):
+    """Replace cached quotes that are not dated target_date with the same
+    target-day market snapshot rows the Top 10 report ranks (stocks only).
+
+    The cached quote moves to the next session during trading hours, so the
+    11:30 report (previous session) and the 19:30 report (before the evening
+    refresh) would otherwise drop most of the watchlist as stale."""
+    from app.services.market_recommendations import collect
+    by_symbol={q['symbol']:q for q in quotes}
+    wanted=[s for s in symbols if (by_symbol.get(s) or {}).get('date')!=target_date]
+    if not wanted:return quotes,0
+    items,_=collect(wanted,snapshots,target_date,user,deadline)
+    for data,_rows in items:
+        by_symbol[data['symbol']]=data
+    return [by_symbol[s] for s in symbols if s in by_symbol],len(items)
+
+
+def refresh_cached(user, target_date=None, *, snapshots=None, deadline=None):
+    """Bounded personal watchlist report. Reads DB caches, never calls providers.
+
+    snapshots: optional target-day market snapshots (jobs.recommend) used for
+    stocks whose cached quote is not dated target_date."""
+    import time
     from app.services.watchlist import watches
     from app.services.research import quotes_for
     from app.services.multifactor import rated_many, ANNUAL
     from app.services.freshness import local_now, market_usable
     symbols=[s for s in watches(user) if s.endswith(('.TW','.TWO'))][:30]
-    quotes=rated_many(quotes_for(symbols),user)
+    cached=quotes_for(symbols)
+    rebuilt=0
+    if target_date and snapshots is not None:
+        cached,rebuilt=_target_day_quotes(cached,symbols,user,target_date,snapshots,
+                                          deadline if deadline is not None else time.monotonic()+120)
+    quotes=rated_many(cached,user)
     rows=[]
-    skipped={'missing_quote':len(symbols)-len(quotes),'stale_quote':0,
+    skipped={'missing_quote':len(symbols)-len(quotes),'stale_quote':0,'rebuilt_from_snapshot':rebuilt,
              'missing_fundamentals':0,'missing_daily_conditions':0}
     dates=[]
     # Counts of fixed reason phrases only; never symbols or account data.

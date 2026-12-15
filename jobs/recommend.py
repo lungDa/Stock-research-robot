@@ -253,6 +253,11 @@ def run(slot,dry_run=True,now=None,catch_up=False,*,observe_top10_acceptance=Non
         four_reports=four_build_failed=0
         four_mode_rows={}  # rows per mode across users; counts only, no symbols
         four_inputs={}  # why rows were left out, as counts of fixed phrases
+        snapshots=None
+        if any(dry_run or not get(f'four_rankings:outbox:{today}:{slot}:{u}') for u in four_users):
+            # Same target-day market rows as Top 10, so watchlist stocks whose
+            # cached quote already moved to another session still rank.
+            snapshots=ranking_snapshots(target)
         for user in four_users:
             if time.monotonic()>deadline:raise TimeoutError('排名工作超過時間預算')
             four_key=f'four_rankings:outbox:{today}:{slot}:{user}'
@@ -260,7 +265,7 @@ def run(slot,dry_run=True,now=None,catch_up=False,*,observe_top10_acceptance=Non
                 remaining=deliver_ranking(user,four_key,[],False,remaining)
                 continue
             try:
-                four_report=refresh_cached(user,str(target))
+                four_report=refresh_cached(user,str(target),snapshots=snapshots,deadline=deadline)
                 from app.day_trader.ranking import LABELS as FOUR_LABELS
                 for mode in FOUR_LABELS:
                     rows=(four_report.get('rankings') or {}).get(mode)
@@ -295,7 +300,8 @@ def run(slot,dry_run=True,now=None,catch_up=False,*,observe_top10_acceptance=Non
                                         four_build_failed=four_build_failed,four_mode_rows=four_mode_rows,four_inputs=four_inputs)
         from jobs.refresh_universe import build
         from app.providers.universe import load
-        build();snapshots=ranking_snapshots(target)
+        build()
+        if snapshots is None:snapshots=ranking_snapshots(target)
         missing_markets=[]
         for market,quotes in snapshots.items():
             dates={v['date'] for k,v in quotes.items() if k!='_meta' and isinstance(v,dict) and 'date' in v}

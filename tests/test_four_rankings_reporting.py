@@ -37,7 +37,7 @@ def test_cache_refresh_partial_data_and_tenant_scope(monkeypatch):
     assert not any(refresh_cached('alice','2000-01-01')['rankings'].values())
 
 
-def test_four_only_subscriber_generates_report_without_market_fetch(monkeypatch):
+def test_four_only_subscriber_generates_report_from_target_day_snapshots(monkeypatch):
     from jobs import recommend
     from app.day_trader import reporting
     from app.services.freshness import local_now
@@ -48,8 +48,15 @@ def test_four_only_subscriber_generates_report_without_market_fetch(monkeypatch)
     monkeypatch.setattr(recommend,'can_use_personal',lambda u:True)
     monkeypatch.setattr(recommend,'preferences',lambda u:{'enabled':False})
     monkeypatch.setattr(reporting,'preferences',lambda u:{'enabled':True})
-    monkeypatch.setattr(reporting,'refresh_cached',lambda u,d:{'as_of':d,'rankings':{'long_term':[{'symbol':'2330.TW'}]}})
+    fetched=[]
+    monkeypatch.setattr(recommend,'ranking_snapshots',lambda target:fetched.append(target) or {'TW':{},'TWO':{}})
+    seen={}
+    def refresh(u,d,**k):
+        seen.update(k)
+        return {'as_of':d,'rankings':{'long_term':[{'symbol':'2330.TW'}]}}
+    monkeypatch.setattr(reporting,'refresh_cached',refresh)
     result=recommend.run('morning',dry_run=True)
+    assert fetched==[day] and seen['snapshots']=={'TW':{},'TWO':{}}
     assert result['four_reports']==1
     assert result['reports']==[]
     assert result['four_mode_rows']=={'combined':0,'long_term':1,'swing':0,'intraday':0}
@@ -101,3 +108,26 @@ def test_swing_skips_symbol_with_unevaluated_daily_condition(monkeypatch):
     assert [r['symbol'] for r in report['rankings']['swing']]==['2330.TW']
     assert report['rankings']['swing'][0]['technical_score']==50
     assert report['skipped']['missing_daily_conditions']==1
+
+
+def test_stale_cached_stock_is_replaced_by_target_day_snapshot_row(monkeypatch):
+    from app.day_trader import reporting
+    from app.services import market_recommendations as mr
+    calls=[]
+    def collect(symbols,snapshots,target,user,deadline):
+        calls.append(list(symbols))
+        return [({'symbol':'2330.TW','date':target,'kind':'STOCK'},{})],{}
+    monkeypatch.setattr(mr,'collect',collect)
+    quotes=[{'symbol':'2330.TW','date':'2026-12-15'},{'symbol':'2412.TW','date':'2026-12-14'}]
+    out,rebuilt=reporting._target_day_quotes(quotes,['2330.TW','2412.TW','0050.TW'],'alice','2026-12-14',{},0)
+    assert calls==[['2330.TW','0050.TW']] and rebuilt==1
+    assert [q['symbol'] for q in out]==['2330.TW','2412.TW']
+    assert out[0]['date']=='2026-12-14'
+
+
+def test_no_rebuild_when_cached_quotes_match_target(monkeypatch):
+    from app.day_trader import reporting
+    from app.services import market_recommendations as mr
+    monkeypatch.setattr(mr,'collect',lambda *a:(_ for _ in ()).throw(AssertionError('should not collect')))
+    quotes=[{'symbol':'2330.TW','date':'2026-12-14'}]
+    assert reporting._target_day_quotes(quotes,['2330.TW'],'alice','2026-12-14',{},0)==(quotes,0)
