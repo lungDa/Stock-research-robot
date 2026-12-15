@@ -14,6 +14,7 @@ import os
 import shutil
 import sys
 import tempfile
+import zlib
 from datetime import datetime, timedelta
 
 from app.providers import yuanta_spark as ys
@@ -59,7 +60,7 @@ SEAL_MIN_RSA_BITS = 3072
 
 
 def seal(public_key_b64, payload):
-    """Encrypt payload for the holder of the private key; returns base64 text.
+    """Compress and encrypt payload for the holder of the private key; returns base64 text.
 
     RSA-OAEP(SHA-256) wraps a fresh AES-256-GCM key. The public Actions log only
     ever sees ciphertext, so refusal texts that may hold personal data stay private.
@@ -79,10 +80,44 @@ def seal(public_key_b64, payload):
         raise ys.SparkError("diag_key_invalid")
     data_key = AESGCM.generate_key(bit_length=256)
     nonce = os.urandom(12)
-    body = AESGCM(data_key).encrypt(nonce, payload.encode("utf-8"), None)
+    body = AESGCM(data_key).encrypt(nonce, zlib.compress(payload.encode("utf-8"), 9), None)
     wrapped = key.encrypt(data_key, padding.OAEP(mgf=padding.MGF1(hashes.SHA256()),
                                                  algorithm=hashes.SHA256(), label=None))
     return base64.b64encode(wrapped + nonce + body).decode("ascii")
+
+
+LOG_TAIL_BYTES = 64 * 1024
+LOG_TOTAL_BYTES = 256 * 1024
+LOG_MAX_FILES = 50
+
+
+def log_tails(log_dir):
+    """Newest bytes of the SDK log files, base64-encoded, for sealing only.
+
+    They may hold personal data, so they only ever leave inside seal(). System
+    and error logs come first because a silent Login failure is written there.
+    Raw bytes are kept so the reader decodes them (UTF-8 or Big5) locally.
+    """
+    import base64
+
+    paths = []
+    for root, _, files in os.walk(log_dir):
+        paths.extend(os.path.join(root, name) for name in files)
+    priority = lambda path: (0 if any(k in os.path.basename(path).lower() for k in ("system", "error")) else 1, path)
+    tails, left = {}, LOG_TOTAL_BYTES
+    for path in sorted(paths, key=priority)[:LOG_MAX_FILES]:
+        if left <= 0:
+            break
+        try:
+            with open(path, "rb") as handle:
+                want = min(LOG_TAIL_BYTES, left)
+                handle.seek(max(0, os.path.getsize(path) - want))
+                raw = handle.read(want)
+        except OSError:
+            continue
+        left -= len(raw)
+        tails[os.path.relpath(path, log_dir)] = base64.b64encode(raw).decode("ascii")
+    return tails
 
 
 def probe(env=None, *, account_queries=False, session_factory=ys.SparkSession, today=None):
@@ -116,10 +151,10 @@ def probe(env=None, *, account_queries=False, session_factory=ys.SparkSession, t
             summary = ys.sdk_log_summary(log_dir)
             if summary:
                 result["sdk_log"] = summary
-        texts = list(getattr(session, "refusal_texts", []) or [])
-        if texts and not result["authenticated"] and env.get("SPARK_DIAG_PUBKEY"):
+        if not result["authenticated"] and env.get("SPARK_DIAG_PUBKEY"):
             try:
-                result["sealed"] = seal(env["SPARK_DIAG_PUBKEY"], json.dumps(texts, ensure_ascii=False))
+                payload = {"texts": list(getattr(session, "refusal_texts", []) or []), "logs": log_tails(log_dir)}
+                result["sealed"] = seal(env["SPARK_DIAG_PUBKEY"], json.dumps(payload, ensure_ascii=False))
             except ys.SparkError as exc:
                 result["sealed_error"] = exc.code
             except Exception as exc:  # Only the type name, never the texts.
