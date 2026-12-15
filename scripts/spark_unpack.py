@@ -8,6 +8,7 @@ committed to the repository.
 """
 import hashlib
 import os
+import shutil
 import stat
 import sys
 import zipfile
@@ -58,7 +59,24 @@ def unpack(zip_path, expected, dest):
     found = [root for root, _, files in os.walk(dest) if "YuantaSparkAPI.dll" in files]
     if len(found) != 1:
         raise ValueError("expected exactly one YuantaSparkAPI.dll in the SDK archive")
-    return os.path.realpath(found[0])
+    sdk_dir = os.path.realpath(found[0])
+    add_crypto_alias(sdk_dir)
+    return sdk_dir
+
+
+# The SDK imports its certificate library as "YuantaCGCrypt", so .NET looks for
+# libYuantaCGCrypt.so on Linux. The linux-x64 package (DLL v2.2026.1203.0) ships
+# the same library as libCGCGCrypt.so only, and Login then cannot read the pfx.
+CRYPTO_SHIPPED = "libCGCGCrypt.so"
+CRYPTO_IMPORTED = "libYuantaCGCrypt.so"
+
+
+def add_crypto_alias(sdk_dir):
+    shipped = os.path.join(sdk_dir, CRYPTO_SHIPPED)
+    imported = os.path.join(sdk_dir, CRYPTO_IMPORTED)
+    if os.path.lexists(imported) or not os.path.isfile(shipped) or os.path.islink(shipped):
+        return
+    shutil.copyfile(shipped, imported)
 
 
 if __name__ == "__main__":

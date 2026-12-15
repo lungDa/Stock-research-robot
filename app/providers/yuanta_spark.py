@@ -66,6 +66,21 @@ MAX_INFO = 200
 LOGIN_OK = frozenset({"0001", "00001"})
 CONNECTED = 1
 OPEN_FAILURES = {2: "disconnected", 3: "network_error", 4: "sdk_update_required", 5: "not_connected"}
+SDK_MESSAGE = 100000
+RTN_CODE = re.compile(r"-?[0-9]{4,5}")
+# Fixed phrases of the SDK's own Login messages (decoded from DLL v2.2026.1203.0).
+LOGIN_MESSAGES = (
+    ("此帳號己登入過", "already_logged_in"),
+    ("取得憑證失敗", "cert_read_failed"),
+    ("憑證檢核失敗", "cert_verify_failed"),
+    ("檢核憑證失敗", "cert_check_error"),
+    ("輸入的憑證資訊異常", "cert_input_invalid"),
+    ("登入資料無法取得", "no_login_reply"),
+    ("認證資料無法取得", "no_auth_data"),
+    ("憑證認證失敗", "cert_auth_failed"),
+    ("條件單權限取得失敗", "no_strategy_permission"),
+    ("連線異常", "connection_error"),
+)
 LOGIN_FAILURES = {3: "not_logged_in", 4: "wrong_account", 5: "no_permission", 9: "certificate_error",
                   10: "logged_out", 11: "account_error", 13: "usage_limit", 14: "suspended"}
 
@@ -588,6 +603,9 @@ def load_sdk(sdk_dir):  # pragma: no cover - needs the official SDK and .NET 8
     dll = os.path.join(sdk_dir, "YuantaSparkAPI.dll")
     if not os.path.isabs(sdk_dir) or not os.path.isfile(dll):
         raise SparkError("sdk_missing", "YuantaSparkAPI.dll not found in YUANTA_SPARK_SDK_DIR")
+    if sys.platform.startswith("linux") and not os.path.isfile(os.path.join(sdk_dir, "libYuantaCGCrypt.so")):
+        # Without it Login cannot read the certificate (see scripts/spark_unpack.py).
+        raise SparkError("sdk_crypto_missing", "libYuantaCGCrypt.so not found in YUANTA_SPARK_SDK_DIR")
     import pythonnet
 
     folder = tempfile.mkdtemp(prefix="spark-rt-")
@@ -706,6 +724,36 @@ class SparkSession:
         self.connected_once = True
         self._check_events()  # A disconnect right behind Connect must stop the login.
 
+    def _refusal_code(self):
+        """Fixed codes for the callbacks that explain a refused Login, nothing else.
+
+        The SDK reports most refusals as free text (index 100000), which can
+        hold the account, so only known SDK phrases are turned into codes.
+        """
+        codes = []
+        deadline = _time.monotonic() + min(self._timeout, 3.0)
+        while len(codes) < 4 and _time.monotonic() < deadline:
+            try:
+                mark, index, name, value = self._events.get(timeout=max(0.0, deadline - _time.monotonic()))
+            except queue.Empty:
+                break
+            code = None
+            if mark == 1 and name == "Login":
+                raw = str(getattr(getattr(value, "LoginStatus", None), "MsgCode", ""))
+                if raw not in LOGIN_OK:
+                    code = raw if RTN_CODE.fullmatch(raw) else "unknown_rtn"
+            elif mark == 0 and name == "" and index in OPEN_FAILURES:
+                code = OPEN_FAILURES[index]
+            elif mark == 1 and name == "" and index in LOGIN_FAILURES:
+                code = LOGIN_FAILURES[index]
+            elif mark == 1 and name == "" and index == SDK_MESSAGE and isinstance(value, str):
+                code = next((known for phrase, known in LOGIN_MESSAGES if phrase in value), "other_message")
+            if code and code not in codes:
+                codes.append(code)
+            if code and mark == 1 and name == "Login":
+                break  # A refusing server reply is the last callback of a refused login.
+        return "login_rejected" + "".join("_" + code for code in codes)
+
     def _login(self):
         s = self.settings
         if s.pfx_path and self._pfx_check is not None:
@@ -715,22 +763,7 @@ class SparkSession:
         accepted = (self._trader.Login(s.pfx_path, s.pfx_password, s.account, s.password)
                     if s.pfx_path else self._trader.Login(s.account, s.password))
         if accepted is False:
-            # The SDK may explain the refusal through a callback; report its code only.
-            deadline = _time.monotonic() + min(self._timeout, 3.0)
-            while _time.monotonic() < deadline:
-                try:
-                    mark, index, name, value = self._events.get(timeout=max(0.0, deadline - _time.monotonic()))
-                except queue.Empty:
-                    break
-                if mark == 1 and name == "Login":
-                    code = str(getattr(getattr(value, "LoginStatus", None), "MsgCode", ""))
-                    if code not in LOGIN_OK and re.fullmatch(r"[0-9]{4,5}", code):
-                        raise SparkError(f"login_rejected_{code}")
-                if mark == 0 and name == "" and index in OPEN_FAILURES:
-                    raise SparkError(f"login_rejected_{OPEN_FAILURES[index]}")
-                if mark == 1 and name == "" and index in LOGIN_FAILURES:
-                    raise SparkError(f"login_rejected_{LOGIN_FAILURES[index]}")
-            raise SparkError("login_rejected", "SDK refused the login call")
+            raise SparkError(self._refusal_code(), "SDK refused the login call")
 
         def failure(event):
             reason = self._connection_failure(event)
@@ -739,7 +772,7 @@ class SparkSession:
             mark, index, name, value = event
             if mark == 1 and name == "Login":
                 code = str(getattr(getattr(value, "LoginStatus", None), "MsgCode", ""))
-                return None if code in LOGIN_OK else f"login_failed_{code if re.fullmatch(r'[0-9]{4,5}', code) else 'unknown'}"
+                return None if code in LOGIN_OK else f"login_failed_{code if RTN_CODE.fullmatch(code) else 'unknown'}"
             if mark == 1 and name == "" and index in LOGIN_FAILURES:
                 return LOGIN_FAILURES[index]
             return None

@@ -5,6 +5,7 @@ from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace as NS
 
 import pytest
+from unittest.mock import patch
 
 from app.providers import yuanta_spark as ys
 from app.services.freshness import TAIPEI
@@ -415,6 +416,12 @@ def test_unpack_verifies_checksum_and_paths(tmp_path):
                              ("YuantaSparkAPI_linux-x64_Python/libx.so", b"so")])
     found = spark_unpack.unpack(str(good), digest, str(tmp_path / "out"))
     assert found.endswith("YuantaSparkAPI_linux-x64_Python")
+    assert not os.path.exists(os.path.join(found, "libYuantaCGCrypt.so"))
+    shipped = tmp_path / "shipped.zip"
+    digest = make_zip(shipped, [("pkg/YuantaSparkAPI.dll", b"dll"), ("pkg/libCGCGCrypt.so", b"crypto")])
+    found = spark_unpack.unpack(str(shipped), digest, str(tmp_path / "out4"))
+    alias = os.path.join(found, "libYuantaCGCrypt.so")
+    assert open(alias, "rb").read() == b"crypto" and not os.path.islink(alias)
     with pytest.raises(ValueError, match="checksum"):
         spark_unpack.unpack(str(good), "0" * 64, str(tmp_path / "out2"))
     evil = tmp_path / "evil.zip"
@@ -722,12 +729,35 @@ def test_login_refusal_reports_callback_code_and_pfx_check(pfx):
         self.emit(1, 9, "", "憑證異常")
         return False
 
+    def refuse_with_text(self, *args):
+        self.emit(1, 100000, "", "Login 執行異常，取得憑證失敗")
+        self.emit(1, 100000, "", "S00001234567 王小明 unknown text")
+        self.emit(1, 100000, "Login", NS(LoginStatus=NS(MsgCode="-0003")))
+        self.emit(1, 100000, "", "Login 執行異常，認證資料無法取得")  # After the reply: not read.
+        return False
+
     sdk.YuantaSparkAPITrader = lambda log_dir: type("T", (FakeTrader,), {"Login": refuse})(sdk, log_dir)
     session = session_for(pfx, sdk)
     with pytest.raises(ys.SparkError) as caught:
         with session:
             pass
     assert caught.value.code == "login_rejected_certificate_error" and session.connected_once
+    sdk = make_sdk()
+    sdk.YuantaSparkAPITrader = lambda log_dir: type("T", (FakeTrader,), {"Login": refuse_with_text})(sdk, log_dir)
+    session = session_for(pfx, sdk)
+    with pytest.raises(ys.SparkError) as caught:
+        with session:
+            pass
+    assert caught.value.code == "login_rejected_cert_read_failed_other_message_-0003"
+    assert "S0000" not in str(caught.value) and "王" not in str(caught.value)
+
+    flooded = ys.SparkSession(ys.SparkSettings.from_env(env(pfx)), sdk=make_sdk(), list_type=Lists(), timeout=1)
+    for _ in range(50):
+        flooded._events.put((1, 100000, "", "unknown"))
+    ticks = iter([0.0, 0.0, 10.0])
+    with patch.object(ys._time, "monotonic", lambda: next(ticks, 10.0)):
+        assert flooded._refusal_code() == "login_rejected_other_message"
+    assert flooded._events.qsize() == 49  # Stopped at the deadline, not when the queue ran dry.
     settings = ys.SparkSettings.from_env(env(pfx))
     checked = ys.SparkSession(settings, sdk=make_sdk(), list_type=Lists(), timeout=1,
                               pfx_check=lambda path, password: "pfx_expired")

@@ -49,3 +49,7 @@ SDK 由 workflow 直接從元大官方網址下載 `YuantaSparkAPI_linux-x64_Pyt
 1. 連線檢查通過後，影子比對 SPARK 日 K 與現有交易所日線（收盤價、成交量單位、日期）。
 2. 比對一致後，新增獨立的 `sparkdaily:*` 資料來源補追蹤清單與缺口股票，不覆蓋 FinMind／交易所資料。
 3. 交易功能另開 PR：預設關閉、明確開關、先在 UAT 驗證、單筆與每日上限、完整交易紀錄、不由排程自動下單。
+
+## Linux 套件的憑證函式庫檔名
+
+SDK（DLL v2.2026.1203.0）用 `[DllImport("YuantaCGCrypt")]` 載入憑證函式庫，.NET 在 Linux 上會找 `libYuantaCGCrypt.so`。官方 linux-x64 套件只附 `libCGCGCrypt.so`，載入失敗時 Login 讀不到 pfx，直接回 False。`scripts/spark_unpack.py` 解壓後會複製一份 `libYuantaCGCrypt.so`，`load_sdk` 在 Linux 上缺這個檔會回 `sdk_crypto_missing`。元大更新套件時要確認這個問題是否已修正。
