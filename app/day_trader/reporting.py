@@ -109,6 +109,7 @@ def _is_session(day):
     return hit[1]
 
 
+_GAP_DATES={}   # Exchange dates found missing (market calendar dates only).
 DAILY_WINDOW = 120   # Sessions kept for daily conditions (MA60 + volatility).
 
 
@@ -127,7 +128,9 @@ def _gap(rows, target_date):
             open_=_is_session(day)
         except (RuntimeError,ValueError,TypeError):
             return 'calendar_unknown'
-        if open_ and day.isoformat() not in have:return 'gap'
+        if open_ and day.isoformat() not in have:
+            _GAP_DATES[day.isoformat()]=_GAP_DATES.get(day.isoformat(),0)+1
+            return 'gap'
         day+=timedelta(days=1)
     return None
 
@@ -247,6 +250,7 @@ def refresh_cached(user, target_date=None, *, snapshots=None, deadline=None):
     from app.services.multifactor import rated_many, ANNUAL
     from app.services.freshness import local_now, market_usable
     symbols=[s for s in watches(user) if s.endswith(('.TW','.TWO'))][:30]
+    _GAP_DATES.clear()
     cached=quotes_for(symbols)
     rebuilt=0
     official=None
@@ -304,6 +308,8 @@ def refresh_cached(user, target_date=None, *, snapshots=None, deadline=None):
                      'intraday_verified':intraday_ok,'intraday_score':intraday_score,
                      'signal':(quote.get('rating') or {}).get('grade','資料不足')})
         dates.append(quote['date'])
+    # Public: up to five market dates (no symbols) that broke a daily history.
+    reasons['gap_dates']=dict(sorted(_GAP_DATES.items())[:5])
     report=rank_four_modes(rows)
     report.update(as_of=target_date or (min(dates) if dates else None),
                   generated_at=local_now().isoformat(),scope='personal_watchlist',
