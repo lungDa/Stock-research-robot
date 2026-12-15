@@ -124,7 +124,9 @@ def _calendar_read(key, default=None):
     import time
     from app.db import get
     hit=_CALENDAR_DOCS.get(key)
-    if hit is None or time.monotonic()-hit[0]>3600:
+    # A missing document is re-read after a minute, so a calendar stored later
+    # is picked up well before the 600 s fail-fast window ends.
+    if hit is None or time.monotonic()-hit[0]>(3600 if hit[1] is not None else 60):
         hit=_CALENDAR_DOCS[key]=(time.monotonic(),get(key,None))
     return default if hit[1] is None else hit[1]
 

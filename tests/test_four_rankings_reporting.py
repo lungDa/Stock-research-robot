@@ -370,3 +370,19 @@ def test_calendar_documents_are_read_once_per_report(monkeypatch):
     assert len(reads) <= 2
     assert reporting._is_session(date(2026, 10, 23)) is False
     reporting._SESSIONS.clear(); reporting._CALENDAR_DOCS.clear()
+
+
+def test_missing_calendar_is_reread_after_a_minute(monkeypatch):
+    import time as clock
+    from app.day_trader import reporting
+    from app import db
+    now = [1000.0]
+    monkeypatch.setattr(clock, 'monotonic', lambda: now[0])
+    reporting._CALENDAR_DOCS.clear()
+    assert reporting._calendar_read('recommendations:calendar:2026', {}) == {}
+    db.put('recommendations:calendar:2026', {'year': 2026})
+    now[0] += 30
+    assert reporting._calendar_read('recommendations:calendar:2026', {}) == {}
+    now[0] += 31
+    assert reporting._calendar_read('recommendations:calendar:2026', {}) == {'year': 2026}
+    reporting._CALENDAR_DOCS.clear()
