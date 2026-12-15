@@ -46,8 +46,46 @@ def _target_day_quotes(quotes, symbols, user, target_date, snapshots, deadline):
     if not wanted:return quotes,0
     items,_=collect(wanted,snapshots,target_date,user,deadline)
     for data,_rows in items:
+        if data.get('adjustment_status')!='verified':
+            data=_with_month_history(data,target_date)
         by_symbol[data['symbol']]=data
     return [by_symbol[s] for s in symbols if s in by_symbol],len(items)
+
+
+def _with_month_history(data, target_date):
+    """Rebuild daily technicals from the official monthly caches.
+
+    Uses rows up to target_date. When the monthly cache ends at the session
+    just before target_date, the target-day official close (already in data)
+    is appended; any other gap leaves the quote unchanged (no MA)."""
+    from datetime import date
+    from app.db import get_many
+    from jobs.refresh_history import months
+    from app.providers.taiwan_official import build_result
+    from app.providers.corporate_actions import attach
+    from app.services.market_recommendations import target_day
+    symbol=data['symbol'];code,market=symbol.rsplit('.',1)
+    try:
+        day=date.fromisoformat(target_date)
+        keys=[f'official:month:{market}:{code}:{first:%Y%m}' for first in months(day)]
+        records=get_many(keys)
+        if any(not records.get(k) for k in keys):return data
+        rows={r['date']:r for k in keys for r in records[k].get('data',[]) if r.get('date','')<=target_date}
+        if not rows:return data
+        last=max(rows)
+        close=data.get('price')
+        if last==target_date:
+            if rows[last].get('close')!=close:return data
+        elif last==str(target_day(day,'morning')):
+            rows[target_date]={'date':target_date,'close':close,'volume':None}
+        else:
+            return data
+        rebuilt=build_result(symbol,sorted(rows.values(),key=lambda r:r['date']),data,[])
+    except (ValueError,TypeError,KeyError,RuntimeError):
+        return data
+    candidate={**data,**{k:rebuilt[k] for k in ('ma20','ma60','history')},'technical_history_incomplete':False}
+    from app.db import get
+    return attach(candidate,get)
 
 
 def refresh_cached(user, target_date=None, *, snapshots=None, deadline=None):

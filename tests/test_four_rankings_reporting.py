@@ -131,3 +131,54 @@ def test_no_rebuild_when_cached_quotes_match_target(monkeypatch):
     monkeypatch.setattr(mr,'collect',lambda *a:(_ for _ in ()).throw(AssertionError('should not collect')))
     quotes=[{'symbol':'2330.TW','date':'2026-12-14'}]
     assert reporting._target_day_quotes(quotes,['2330.TW'],'alice','2026-12-14',{},0)==(quotes,0)
+
+
+def _month_rows(start_day, count):
+    from datetime import date, timedelta
+    day = date.fromisoformat(start_day)
+    rows = []
+    while len(rows) < count:
+        if day.weekday() < 5:
+            rows.append({'date': day.isoformat(), 'close': 100.0 + len(rows) % 3, 'volume': 1000.0})
+        day += timedelta(days=1)
+    return rows
+
+
+def _patch_months(monkeypatch, rows, previous='2026-12-11'):
+    from app import db
+    from app.services import market_recommendations as mr
+    from app.providers import corporate_actions as ca
+    months = {}
+    for r in rows:
+        months.setdefault(r['date'][:7].replace('-', ''), []).append(r)
+    monkeypatch.setattr(db, 'get_many', lambda keys: {
+        k: {'at': 0, 'data': months.get(k.rsplit(':', 1)[1], [])} for k in keys})
+    from datetime import date
+    monkeypatch.setattr(mr, 'target_day', lambda day, slot: date.fromisoformat(previous))
+    monkeypatch.setattr(ca, 'attach', lambda data, read=None: {**data, 'adjustment_status': 'verified'})
+
+
+def test_month_history_appends_target_close_after_previous_session(monkeypatch):
+    from app.day_trader import reporting
+    rows = [r for r in _month_rows('2026-09-01', 90) if r['date'] <= '2026-12-11']
+    _patch_months(monkeypatch, rows)
+    out = reporting._with_month_history({'symbol': '2330.TW', 'date': '2026-12-14', 'price': 105.0}, '2026-12-14')
+    assert out['adjustment_status'] == 'verified'
+    assert out['history'][-1] == {'date': '2026-12-14', 'close': 105.0, 'volume': None}
+    assert out['ma20'] is not None and out['ma60'] is not None
+
+
+def test_month_history_with_gap_before_target_is_left_unchanged(monkeypatch):
+    from app.day_trader import reporting
+    rows = [r for r in _month_rows('2026-09-01', 90) if r['date'] <= '2026-12-10']
+    _patch_months(monkeypatch, rows)
+    data = {'symbol': '2330.TW', 'date': '2026-12-14', 'price': 105.0}
+    assert reporting._with_month_history(data, '2026-12-14') is data
+
+
+def test_month_history_rejects_target_close_mismatch(monkeypatch):
+    from app.day_trader import reporting
+    rows = [r for r in _month_rows('2026-09-01', 90) if r['date'] <= '2026-12-14']
+    _patch_months(monkeypatch, rows)
+    data = {'symbol': '2330.TW', 'date': '2026-12-14', 'price': 999.0}
+    assert reporting._with_month_history(data, '2026-12-14') is data
