@@ -228,8 +228,58 @@ RANGE_REASONS = {  # Fixed phrases only: shown on the card and logged, never ups
     'short': 'FinMind 資料不足一年', 'not_latest': 'FinMind 尚未更新到前一交易日'}
 
 
+LOG = logging.getLogger('uvicorn.error')  # The handler Render shows; app loggers have none.
+MIS_URL = 'https://mis.twse.com.tw/stock/api/getStockInfo.jsp'
+MIS_PRICE = re.compile(r'[0-9]{1,6}(?:\.[0-9]{1,4})?')
+
+
+def _mis_price(value):
+    text = str(value or '').strip()
+    return _price(text) if MIS_PRICE.fullmatch(text) else None
+
+
+def live_quote(code, market):
+    """Intraday last price from TWSE MIS (about 5 s delayed), or None. Display only, never used for checks."""
+    from app.providers.bounded_http import fetch_json
+    prefix = 'tse' if market == 'TW' else 'otc'
+    try:
+        payload = fetch_json(MIS_URL, {'ex_ch': f'{prefix}_{code}.tw', 'json': '1', 'delay': '0'},
+                             max_bytes=32768, seconds=3, socket_timeout=(1.5, 1.5))
+        rows = payload.get('msgArray') if isinstance(payload, dict) else None
+        row = rows[0] if isinstance(rows, list) and rows and isinstance(rows[0], dict) else None
+        if not row or str(row.get('c')) != code:
+            LOG.info('trade_live code=%s reason=empty', code)
+            return None
+        last = _mis_price(row.get('z'))
+        basis = 'last'
+        if last is None:  # No trade in the latest tick: show the best bid instead.
+            last = _mis_price(str(row.get('b') or '').split('_')[0])
+            basis = 'bid'
+        day, clock = str(row.get('d', '')), str(row.get('t', ''))
+        if last is None or not re.fullmatch(r'[0-9]{8}', day) or not re.fullmatch(r'[0-9]{2}:[0-9]{2}:[0-9]{2}', clock):
+            LOG.info('trade_live code=%s reason=no_price', code)
+            return None
+        now = local_now()
+        # Only today's session, during trading hours, counts as live; anything else is old data.
+        if (day != now.strftime('%Y%m%d') or not '09:00:00' <= clock <= '13:35:00'
+                or not '09:00:00' <= now.strftime('%H:%M:%S') <= '13:35:00' or not _is_session(now.date())):
+            LOG.info('trade_live code=%s reason=stale', code)
+            return None
+        tick = datetime.strptime(day + clock, '%Y%m%d%H:%M:%S')
+        age = (now.replace(tzinfo=None) - tick).total_seconds()
+        if not -60 <= age <= 300:  # Must be from the last five minutes, allowing a minute of clock skew.
+            LOG.info('trade_live code=%s reason=stale_tick', code)
+            return None
+        high, low = _mis_price(row.get('h')), _mis_price(row.get('l'))
+        return {'price': f'{last:.2f}', 'basis': basis, 'time': f'{day[:4]}-{day[4:6]}-{day[6:]} {clock}',
+                'high': f'{high:.2f}' if high else None, 'low': f'{low:.2f}' if low else None}
+    except Exception as exc:
+        LOG.info('trade_live code=%s reason=http type=%s', code, type(exc).__name__)
+        return None
+
+
 def _range_result(code, reason, status=None):
-    logging.getLogger(__name__).warning('trade_year_range code=%s reason=%s status=%s', code, reason, status)
+    LOG.info('trade_year_range code=%s reason=%s status=%s', code, reason, status)
     return {'state': 'unavailable', 'reason': reason, 'retry_at': time.time() + RANGE_RETRY}
 
 
@@ -348,7 +398,9 @@ def quote(code: str, authorization: str = Header(default='')):
     _, previous = sessions(local_now())
     span = year_range(reference.symbol, previous)
     ok = span.get('state') == 'ok'
-    return {'year_range': {k: span[k] for k in ('high', 'high_date', 'low', 'low_date', 'from', 'to')} if ok else None,
+    market = 'TWO' if str(data.get('symbol', '')).endswith('.TWO') else 'TW'
+    live = live_quote(reference.symbol, market)
+    return {'live': live, 'version': os.getenv('RENDER_GIT_COMMIT', '')[:7],'year_range': {k: span[k] for k in ('high', 'high_date', 'low', 'low_date', 'from', 'to')} if ok else None,
             'year_range_note': None if ok else RANGE_REASONS.get(span.get('reason'), '暫無資料'),
             'code': reference.symbol, 'name': data.get('name', ''), 'price': data.get('price'),
             'date': data.get('date'), 'realtime': False, 'reference_close': f'{reference.close:.2f}',
@@ -497,10 +549,12 @@ async function loadQuote(){const seq=++quoteSeq,c=$("code").value.trim();
  if(!session){$("quote").textContent="驗證中，請稍候";return}
  if(!/^[0-9]{4,6}[A-Za-z]?$/.test(c)){$("quote").textContent="輸入代號後顯示股價";return}
  try{const q=await api("/trade/quote/"+encodeURIComponent(c));if(seq!==quoteSeq)return;$("quote").textContent="";
-  const n=document.createElement("div");n.textContent=q.name+"（"+q.code+"）";const p=document.createElement("div");p.className="price";p.textContent=Number(q.price).toFixed(2);
-  const m=document.createElement("div");m.textContent="行情日 "+q.date+"（非即時）｜參考價 "+q.reference_close+"｜漲停 "+q.band[1]+"｜跌停 "+q.band[0];const y=document.createElement("div");
+  const n=document.createElement("div");n.textContent=q.name+"（"+q.code+"）";const p=document.createElement("div");p.className="price";p.textContent=q.live?q.live.price:Number(q.price).toFixed(2);
+  const m=document.createElement("div");
+  m.textContent=(q.live?("即時 "+q.live.time+(q.live.basis==="bid"?"（委買價）":"")+(q.live.high?"｜今日高 "+q.live.high+" 低 "+q.live.low:"")):("收盤 "+q.date+"（目前無即時價）"))+"｜參考價 "+q.reference_close+"｜漲停 "+q.band[1]+"｜跌停 "+q.band[0];const y=document.createElement("div");
   y.textContent=q.year_range?("近1年（未還原權息）最高 "+q.year_range.high+"（"+q.year_range.high_date+"）｜最低 "+q.year_range.low+"（"+q.year_range.low_date+"）"):"近1年高低價暫無資料（"+(q.year_range_note||"原因不明")+"）";
-  $("quote").append(n,p,m,y)}
+  const v=document.createElement("div");v.style.cssText="font-size:11px;color:#9aa1ad;margin-top:4px";v.textContent="版本 "+(q.version||"-");
+  $("quote").append(n,p,m,y,v)}
  catch(e){if(seq===quoteSeq)$("quote").textContent=e.message}}
 $("preview").addEventListener("click",async()=>{err("");resetPreview();const seq=previewSeq;
  try{const d=await api("/trade/preview",{method:"POST",body:JSON.stringify({symbol:$("code").value.trim(),buy_price:$("buy").value.trim(),
