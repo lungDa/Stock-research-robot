@@ -113,9 +113,13 @@ _GAP_DATES={}   # Exchange dates found missing (market calendar dates only).
 DAILY_WINDOW = 120   # Sessions kept for daily conditions (MA60 + volatility).
 
 
-def _gap(rows, target_date):
+def _gap(rows, target_date, traded=None):
     """None when every exchange session from the first row to target_date has
-    a row, else a fixed code: not_at_target, gap or calendar_unknown."""
+    a row, else a fixed code: not_at_target, gap or calendar_unknown.
+
+    traded: dates on which at least one stock of the report has a daily row.
+    A calendar session nobody traded (typhoon closure: the exchange calendar
+    lists only planned holidays) is not counted as a gap."""
     from datetime import date, timedelta
     if not rows or rows[-1].get('date')!=target_date:return 'not_at_target'
     have={r.get('date') for r in rows}
@@ -128,15 +132,15 @@ def _gap(rows, target_date):
             open_=_is_session(day)
         except (RuntimeError,ValueError,TypeError):
             return 'calendar_unknown'
-        if open_ and day.isoformat() not in have:
+        if open_ and (traded is None or day.isoformat() in traded) and day.isoformat() not in have:
             _GAP_DATES[day.isoformat()]=_GAP_DATES.get(day.isoformat(),0)+1
             return 'gap'
         day+=timedelta(days=1)
     return None
 
 
-def _continuous(rows, target_date):
-    return _gap(rows, target_date) is None
+def _continuous(rows, target_date, traded=None):
+    return _gap(rows, target_date, traded) is None
 
 
 def _window(data):
@@ -146,18 +150,18 @@ def _window(data):
     return rows[-DAILY_WINDOW:]
 
 
-def _daily_problem(data, target_date):
+def _daily_problem(data, target_date, traded=None):
     """None when daily conditions are usable, else a fixed reason code."""
     if data.get('adjustment_status')!='verified':return 'not_verified'
     if data.get('ma60') is None:return 'no_ma60'
     rows=_window(data)
     if len(rows)<60:return 'short_history'
-    return _gap(rows,target_date)
+    return _gap(rows,target_date,traded)
 
 
-def _daily_ready(data, target_date):
+def _daily_ready(data, target_date, traded=None):
     """Verified adjustment, 60 sessions and no missing session in the window."""
-    return _daily_problem(data,target_date) is None
+    return _daily_problem(data,target_date,traded) is None
 
 
 def _without_daily(data):
@@ -174,6 +178,7 @@ def _without_daily(data):
 def _checked_daily(quotes, symbols=None):
     """Keep daily technicals only on a verified, gap-free 60-session history
     (dated by each quote), rebuilding from monthly caches when possible."""
+    traded={r['date'] for data in quotes for r in _window(data)}
     out=[]
     for data in quotes:
         symbol=data.get('symbol','')
@@ -182,10 +187,10 @@ def _checked_daily(quotes, symbols=None):
             if data.get('history'):
                 # Rating re-runs corporate_actions.attach on 'history': keep it to the checked window.
                 data={**data,'history':_window(data)}
-            problem=_daily_problem(data,day)
+            problem=_daily_problem(data,day,traded)
             if problem:
-                rebuilt=_with_month_history(data,day)
-                if _daily_ready(rebuilt,day):
+                rebuilt=_with_month_history(data,day,traded)
+                if _daily_ready(rebuilt,day,traded):
                     data=rebuilt
                 else:
                     data={**_without_daily(data),'daily_problem':problem}
@@ -193,7 +198,7 @@ def _checked_daily(quotes, symbols=None):
     return out
 
 
-def _with_month_history(data, target_date):
+def _with_month_history(data, target_date, traded=None):
     """Rebuild daily technicals from the official monthly caches.
 
     Uses rows up to target_date. When the monthly cache ends at the session
@@ -221,7 +226,7 @@ def _with_month_history(data, target_date):
         else:
             return data
         ordered=sorted(rows.values(),key=lambda r:r['date'])[-DAILY_WINDOW:]
-        if not _continuous(ordered,target_date):return data
+        if not _continuous(ordered,target_date,traded):return data
         rebuilt=build_result(symbol,ordered,data,[])
     except (ValueError,TypeError,KeyError,RuntimeError):
         return data

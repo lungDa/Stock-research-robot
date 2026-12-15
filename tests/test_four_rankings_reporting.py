@@ -129,7 +129,7 @@ def test_no_rebuild_when_cached_quotes_match_target(monkeypatch):
     from app.day_trader import reporting
     from app.services import market_recommendations as mr
     monkeypatch.setattr(mr,'collect',lambda *a:(_ for _ in ()).throw(AssertionError('should not collect')))
-    monkeypatch.setattr(reporting,'_with_month_history',lambda data,day:data)
+    monkeypatch.setattr(reporting,'_with_month_history',lambda data,day,traded=None:data)
     quotes=[{'symbol':'2330.TW','date':'2026-12-14','ma20':1.0,'ma60':1.0}]
     out,rebuilt=reporting._target_day_quotes(quotes,['2330.TW'],'alice','2026-12-14',{},0)
     # Kept (no collect), but without daily conditions: no verified gap-free history.
@@ -201,7 +201,7 @@ def test_same_date_quote_differing_from_official_is_rebuilt(monkeypatch):
     from app.services import market_recommendations as mr
     calls = []
     monkeypatch.setattr(mr, 'collect', lambda symbols, *a: calls.append(list(symbols)) or ([], {}))
-    monkeypatch.setattr(reporting, '_with_month_history', lambda data, day: data)
+    monkeypatch.setattr(reporting, '_with_month_history', lambda data, day, traded=None: data)
     quotes = [{'symbol': '2330.TW', 'date': '2026-12-14', 'price': 99.0, 'adjustment_status': 'verified'}]
     snaps = {'TW': {'2330': {'date': '2026-12-14', 'close': 100.0}}}
     out, _ = reporting._target_day_quotes(quotes, ['2330.TW'], 'alice', '2026-12-14', snaps, 0)
@@ -231,7 +231,7 @@ def test_verified_quote_with_history_gap_loses_daily_conditions(monkeypatch):
     from app.services import market_recommendations as mr
     monkeypatch.setattr(mr, 'is_session', lambda day: day.weekday() < 5)
     reporting._SESSIONS.clear()
-    monkeypatch.setattr(reporting, '_with_month_history', lambda data, day: data)
+    monkeypatch.setattr(reporting, '_with_month_history', lambda data, day, traded=None: data)
     full = [{'date': r['date'], 'close': r['close']} for r in _month_rows('2026-09-01', 90) if r['date'] <= '2026-12-14']
     good = {'symbol': '2330.TW', 'date': '2026-12-14', 'price': 1.0, 'adjustment_status': 'verified',
             'ma20': 1.0, 'ma60': 1.0, 'history': full}
@@ -266,3 +266,20 @@ def test_stripped_quote_keeps_original_cause_code():
     assert out['daily_block'] == 'corporate_feed_not_covering'
     assert reporting._without_daily({'adjustment_status': 'verified'})['daily_block'] == 'history_gap'
     assert reporting._without_daily({'adjustment_status': 'missing', 'adjustment_reason': 'x SECRET'})['daily_block'] == 'other'
+
+
+def test_calendar_session_nobody_traded_is_not_a_gap(monkeypatch):
+    """Typhoon closures (e.g. 2026-10-23) are not in the exchange calendar."""
+    from app.day_trader import reporting
+    from app.services import market_recommendations as mr
+    monkeypatch.setattr(mr, 'is_session', lambda day: day.weekday() < 5)
+    reporting._SESSIONS.clear()
+    monkeypatch.setattr(reporting, '_with_month_history', lambda data, day, traded=None: data)
+    closed = [{'date': r['date'], 'close': 1.0} for r in _month_rows('2026-09-01', 90)
+              if r['date'] <= '2026-12-14' and r['date'] != '2026-10-23']
+    a = {'symbol': '2330.TW', 'date': '2026-12-14', 'price': 1.0, 'adjustment_status': 'verified',
+         'ma20': 1.0, 'ma60': 1.0, 'history': closed}
+    b = {**a, 'symbol': '2317.TW'}
+    out, _ = reporting._target_day_quotes([a, b], ['2330.TW', '2317.TW'], 'alice', '2026-12-14', {}, 0)
+    assert [q['ma60'] for q in out] == [1.0, 1.0]
+    reporting._SESSIONS.clear()
