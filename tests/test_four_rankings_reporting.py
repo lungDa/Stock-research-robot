@@ -157,7 +157,7 @@ def _patch_months(monkeypatch, rows, previous='2026-12-11'):
     monkeypatch.setattr(db, 'get_many', lambda keys: {
         k: {'at': 0, 'data': months.get(k.rsplit(':', 1)[1], [])} for k in keys})
     from datetime import date
-    monkeypatch.setattr(mr, 'is_session', lambda day: day.weekday() < 5)
+    monkeypatch.setattr('app.day_trader.reporting.is_session', lambda day: day.weekday() < 5)
     from app.day_trader import reporting
     reporting._SESSIONS.clear(); reporting._PREVIOUS.clear()
     monkeypatch.setattr(ca, 'attach', lambda data, read=None: {**data, 'adjustment_status': 'verified'})
@@ -230,7 +230,7 @@ def test_public_reason_codes_never_echo_raw_text(monkeypatch):
 def test_verified_quote_with_history_gap_loses_daily_conditions(monkeypatch):
     from app.day_trader import reporting
     from app.services import market_recommendations as mr
-    monkeypatch.setattr(mr, 'is_session', lambda day: day.weekday() < 5)
+    monkeypatch.setattr('app.day_trader.reporting.is_session', lambda day: day.weekday() < 5)
     reporting._SESSIONS.clear()
     monkeypatch.setattr(reporting, '_with_month_history', lambda data, day: data)
     full = [{'date': r['date'], 'close': r['close']} for r in _month_rows('2026-09-01', 90) if r['date'] <= '2026-12-14']
@@ -272,7 +272,7 @@ def test_stripped_quote_keeps_original_cause_code():
 def test_single_stock_gap_is_still_a_gap(monkeypatch):
     from app.day_trader import reporting
     from app.services import market_recommendations as mr
-    monkeypatch.setattr(mr, 'is_session', lambda day: day.weekday() < 5)
+    monkeypatch.setattr('app.day_trader.reporting.is_session', lambda day: day.weekday() < 5)
     reporting._SESSIONS.clear()
     monkeypatch.setattr(reporting, '_with_month_history', lambda data, day: data)
     rows = [{'date': r['date'], 'close': 1.0} for r in _month_rows('2026-09-01', 90)
@@ -290,7 +290,7 @@ def test_typhoon_closures_are_not_sessions_for_the_daily_check(monkeypatch):
     from datetime import date
     from app.day_trader import reporting
     from app.services import market_recommendations as mr
-    monkeypatch.setattr(mr, 'is_session', lambda day: day.weekday() < 5)
+    monkeypatch.setattr('app.day_trader.reporting.is_session', lambda day: day.weekday() < 5)
     reporting._SESSIONS.clear()
     assert reporting._is_session(date(2026, 10, 23)) is False
     assert reporting._is_session(date(2026, 7, 10)) is False
@@ -306,7 +306,7 @@ def test_month_rebuild_after_typhoon_closure_uses_session_before_it(monkeypatch)
     from app.services import market_recommendations as mr
     rows = [r for r in _month_rows('2026-04-01', 80) if r['date'] <= '2026-07-09']
     _patch_months(monkeypatch, rows)
-    monkeypatch.setattr(mr, 'is_session', lambda day: day.weekday() < 5)
+    monkeypatch.setattr('app.day_trader.reporting.is_session', lambda day: day.weekday() < 5)
     reporting._SESSIONS.clear(); reporting._PREVIOUS.clear()
     out = reporting._with_month_history({'symbol': '2330.TW', 'date': '2026-07-13', 'price': 105.0}, '2026-07-13')
     assert out['adjustment_status'] == 'verified'
@@ -320,7 +320,7 @@ def test_calendar_network_error_degrades_to_calendar_unknown(monkeypatch):
     from app.services import market_recommendations as mr
     def boom(day):
         raise requests.Timeout('calendar')
-    monkeypatch.setattr(mr, 'is_session', boom)
+    monkeypatch.setattr('app.day_trader.reporting.is_session', boom)
     reporting._SESSIONS.clear(); reporting._PREVIOUS.clear()
     monkeypatch.setattr(reporting, '_CALENDAR_DOWN', [0.0])
     monkeypatch.setattr('app.db.get_many', lambda keys: {k: {'at': 0, 'data': [{'date': '2026-12-10', 'close': 1.0}]} for k in keys})
@@ -341,7 +341,7 @@ def test_persistent_calendar_failure_is_tried_once(monkeypatch):
     def boom(day):
         calls.append(day)
         raise TimeoutError('calendar')
-    monkeypatch.setattr(mr, 'is_session', boom)
+    monkeypatch.setattr('app.day_trader.reporting.is_session', boom)
     monkeypatch.setattr(reporting, '_CALENDAR_DOWN', [0.0])
     monkeypatch.setattr(reporting, '_with_month_history', lambda data, day: data)
     reporting._SESSIONS.clear(); reporting._PREVIOUS.clear()
@@ -351,3 +351,22 @@ def test_persistent_calendar_failure_is_tried_once(monkeypatch):
     out = reporting._checked_daily(quotes)
     assert len(calls) == 1 and all(q['ma60'] is None for q in out)
     reporting._SESSIONS.clear(); reporting._PREVIOUS.clear()
+
+
+def test_calendar_documents_are_read_once_per_report(monkeypatch):
+    from datetime import date, timedelta
+    from app.day_trader import reporting
+    from app import db
+    reads = []
+    real = db.get
+    monkeypatch.setattr(db, 'get', lambda key, default=None: reads.append(key) or real(key, default))
+    db.put('recommendations:calendar:2026', {'year': 2026, 'closed': ['2026-01-01'], 'opened': []})
+    reporting._SESSIONS.clear(); reporting._CALENDAR_DOCS.clear()
+    monkeypatch.setattr(reporting, '_CALENDAR_DOWN', [0.0])
+    day = date(2026, 9, 1)
+    while day <= date(2026, 12, 14):
+        reporting._is_session(day)
+        day += timedelta(days=1)
+    assert len(reads) <= 2
+    assert reporting._is_session(date(2026, 10, 23)) is False
+    reporting._SESSIONS.clear(); reporting._CALENDAR_DOCS.clear()

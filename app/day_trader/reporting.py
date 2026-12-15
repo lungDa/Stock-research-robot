@@ -116,9 +116,30 @@ def _previous_session(day):
     return hit[1]
 
 
+_CALENDAR_DOCS={}   # {key: (read_at, document)}: overrides and yearly calendars
+
+
+def _calendar_read(key, default=None):
+    """One database read per calendar document per hour (never the network)."""
+    import time
+    from app.db import get
+    hit=_CALENDAR_DOCS.get(key)
+    if hit is None or time.monotonic()-hit[0]>3600:
+        hit=_CALENDAR_DOCS[key]=(time.monotonic(),get(key,None))
+    return default if hit[1] is None else hit[1]
+
+
+def is_session(day):
+    """Stored exchange calendar (jobs.recommend refreshes it before this
+    report through target_day); unknown when the stored year is missing."""
+    from app.services.trading_calendar import session
+    state=session(day,_calendar_read)
+    if state is None:raise RuntimeError('calendar unknown')
+    return state
+
+
 def _is_session(day):
     import time
-    from app.services.market_recommendations import is_session
     if day.isoformat() in UNPLANNED_CLOSURES:
         return False
     hit=_SESSIONS.get(day)
