@@ -27,7 +27,7 @@ def worker(monkeypatch):
     monkeypatch.setattr(recommend, "target_day", lambda day, slot: day)
     monkeypatch.setattr(recommend, "local_now", lambda: NOW)
     monkeypatch.setattr(reporting, "preferences", lambda user: {"enabled": True})
-    monkeypatch.setattr(reporting, "refresh_cached", lambda *a: {"rankings": {"sample": ["one"]}})
+    monkeypatch.setattr(reporting, "refresh_cached", lambda *a, **k: {"rankings": {"sample": ["one"]}})
     monkeypatch.setattr(reporting, "summary", lambda *a: "four-mode report")
     monkeypatch.setattr(refresh_universe, "build", lambda: None)
     monkeypatch.setattr(universe, "load", lambda: ["2330.TW", "6488.TWO"])
@@ -63,7 +63,7 @@ def test_four_build_failure_does_not_block_top10_and_recovery_does_not_resend(
     store, pushes = worker
     original = getattr(reporting, failed_stage)
 
-    def bad(*a):
+    def bad(*a, **k):
         raise ValueError("private simulated ranking failure")
 
     monkeypatch.setattr(reporting, failed_stage, bad)
@@ -83,7 +83,7 @@ def test_four_build_failure_does_not_block_top10_and_recovery_does_not_resend(
 
 
 def test_partial_build_returns_nonzero_for_cli_but_preserves_top10(worker, monkeypatch, capsys):
-    def bad(*a):
+    def bad(*a, **k):
         raise RuntimeError("simulation")
     monkeypatch.setattr(reporting, "refresh_cached", bad)
     assert recommend.main(["--slot", "evening", "--send"]) == 1

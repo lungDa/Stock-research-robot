@@ -38,25 +38,30 @@ def rank_four_modes(rows, *, top_n=10):
         t=_score(row.get("technical_score"))
         fundamental_ok=row.get("fundamental_complete") is True and f is not None
         technical_ok=row.get("technical_complete") is True and t is not None
+        intraday=_score(row.get("intraday_score")) if row.get("intraday_verified") is True else None
         if row.get("data_stale") is True:continue
         for mode,(wf,wt) in WEIGHTS.items():
             # Swing holds for days to weeks, so verified daily technical
-            # conditions are enough. Intraday requires verified minute data.
+            # conditions are enough. Intraday uses only the score built from
+            # verified 1-minute bars of the session (intraday_score).
             # Long-term requires complete fundamentals; combined requires both.
             eligible=(fundamental_ok and technical_ok) if mode=="combined" else (
                 fundamental_ok if mode=="long_term" else
                 technical_ok if mode=="swing" else
-                technical_ok and row.get('intraday_verified') is True)
+                intraday is not None)
             if not eligible:continue
             if mode=="long_term":
                 score=f if not technical_ok else wf*f+wt*t
-            elif mode in ("swing","intraday"):
+            elif mode=="swing":
                 score=t if not fundamental_ok else wf*f+wt*t
+            elif mode=="intraday":
+                score=intraday if not fundamental_ok else wf*f+wt*intraday
             else:
                 score=wf*f+wt*t
             result[mode].append({"symbol":symbol,"name":row.get("name",symbol),
                 "score":round(score,2),"fundamental_score":f if fundamental_ok else None,
                 "technical_score":t if technical_ok else None,
+                **({"intraday_score":intraday} if mode=="intraday" else {}),
                 "signal":row.get("signal","NO_SIGNAL"),
                 "research_only":True,"tradable":False})
     for mode in result:
@@ -64,4 +69,4 @@ def rank_four_modes(rows, *, top_n=10):
         result[mode]=result[mode][:top_n]
     return {"rankings":result,"labels":LABELS,"top_n":top_n,
             "research_only":True,"execution_enabled":False,
-            "note":"綜合需完整基本面與日線條件；長期以基本面為主；波段以已驗證日線條件為主；當沖須已核驗分鐘資料。研究排名並非投資建議。"}
+            "note":"綜合需完整基本面與日線條件；長期以基本面為主；波段以已驗證日線條件為主；當沖以已核驗的前一交易時段1分K條件為主。研究排名並非投資建議。"}

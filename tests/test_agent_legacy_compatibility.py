@@ -58,7 +58,7 @@ def test_legacy_ranking_after_shadow(monkeypatch,slot,hour,minute):
         return [(q,rows)],{"universe":2,"stock_quotes":2}
     monkeypatch.setattr(j,"collect",collect)
     monkeypatch.setattr(reporting,"preferences",lambda u:{"enabled":u=="Ualice"})
-    monkeypatch.setattr(reporting,"refresh_cached",lambda u,d:{"rankings":{"long_term":[{"symbol":"2330.TW"}]}})
+    monkeypatch.setattr(reporting,"refresh_cached",lambda u,d,**k:{"rankings":{"long_term":[{"symbol":"2330.TW"}]}})
     monkeypatch.setattr(reporting,"summary",lambda r:"fixture four modes")
     calls=[]
     monkeypatch.setattr(j,"quota",lambda:100)

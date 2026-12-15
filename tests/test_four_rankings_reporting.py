@@ -37,7 +37,7 @@ def test_cache_refresh_partial_data_and_tenant_scope(monkeypatch):
     assert not any(refresh_cached('alice','2000-01-01')['rankings'].values())
 
 
-def test_four_only_subscriber_generates_report_without_market_fetch(monkeypatch):
+def test_four_only_subscriber_generates_report_from_target_day_snapshots(monkeypatch):
     from jobs import recommend
     from app.day_trader import reporting
     from app.services.freshness import local_now
@@ -48,8 +48,15 @@ def test_four_only_subscriber_generates_report_without_market_fetch(monkeypatch)
     monkeypatch.setattr(recommend,'can_use_personal',lambda u:True)
     monkeypatch.setattr(recommend,'preferences',lambda u:{'enabled':False})
     monkeypatch.setattr(reporting,'preferences',lambda u:{'enabled':True})
-    monkeypatch.setattr(reporting,'refresh_cached',lambda u,d:{'as_of':d,'rankings':{'long_term':[{'symbol':'2330.TW'}]}})
+    fetched=[]
+    monkeypatch.setattr(recommend,'ranking_snapshots',lambda target:fetched.append(target) or {'TW':{},'TWO':{}})
+    seen={}
+    def refresh(u,d,**k):
+        seen.update(k)
+        return {'as_of':d,'rankings':{'long_term':[{'symbol':'2330.TW'}]}}
+    monkeypatch.setattr(reporting,'refresh_cached',refresh)
     result=recommend.run('morning',dry_run=True)
+    assert fetched==[day] and seen['snapshots']=={'TW':{},'TWO':{}}
     assert result['four_reports']==1
     assert result['reports']==[]
     assert result['four_mode_rows']=={'combined':0,'long_term':1,'swing':0,'intraday':0}
@@ -101,3 +108,281 @@ def test_swing_skips_symbol_with_unevaluated_daily_condition(monkeypatch):
     assert [r['symbol'] for r in report['rankings']['swing']]==['2330.TW']
     assert report['rankings']['swing'][0]['technical_score']==50
     assert report['skipped']['missing_daily_conditions']==1
+
+
+def test_stale_cached_stock_is_replaced_by_target_day_snapshot_row(monkeypatch):
+    from app.day_trader import reporting
+    from app.services import market_recommendations as mr
+    calls=[]
+    def collect(symbols,snapshots,target,user,deadline):
+        calls.append(list(symbols))
+        return [({'symbol':'2330.TW','date':target,'kind':'STOCK'},{})],{}
+    monkeypatch.setattr(mr,'collect',collect)
+    quotes=[{'symbol':'2330.TW','date':'2026-12-15'},{'symbol':'2412.TW','date':'2026-12-14'}]
+    out,rebuilt=reporting._target_day_quotes(quotes,['2330.TW','2412.TW','0050.TW'],'alice','2026-12-14',{},0)
+    assert calls==[['2330.TW','0050.TW']] and rebuilt==1
+    assert [q['symbol'] for q in out]==['2330.TW','2412.TW']
+    assert out[0]['date']=='2026-12-14'
+
+
+def test_no_rebuild_when_cached_quotes_match_target(monkeypatch):
+    from app.day_trader import reporting
+    from app.services import market_recommendations as mr
+    monkeypatch.setattr(mr,'collect',lambda *a:(_ for _ in ()).throw(AssertionError('should not collect')))
+    monkeypatch.setattr(reporting,'_with_month_history',lambda data,day:data)
+    quotes=[{'symbol':'2330.TW','date':'2026-12-14','ma20':1.0,'ma60':1.0}]
+    out,rebuilt=reporting._target_day_quotes(quotes,['2330.TW'],'alice','2026-12-14',{},0)
+    # Kept (no collect), but without daily conditions: no verified gap-free history.
+    assert rebuilt==0 and out[0]['symbol']=='2330.TW' and out[0]['ma60'] is None
+
+
+def _month_rows(start_day, count):
+    from datetime import date, timedelta
+    day = date.fromisoformat(start_day)
+    rows = []
+    while len(rows) < count:
+        if day.weekday() < 5:
+            rows.append({'date': day.isoformat(), 'close': 100.0 + len(rows) % 3, 'volume': 1000.0})
+        day += timedelta(days=1)
+    return rows
+
+
+def _patch_months(monkeypatch, rows, previous='2026-12-11'):
+    from app import db
+    from app.services import market_recommendations as mr
+    from app.providers import corporate_actions as ca
+    months = {}
+    for r in rows:
+        months.setdefault(r['date'][:7].replace('-', ''), []).append(r)
+    monkeypatch.setattr(db, 'get_many', lambda keys: {
+        k: {'at': 0, 'data': months.get(k.rsplit(':', 1)[1], [])} for k in keys})
+    from datetime import date
+    monkeypatch.setattr('app.day_trader.reporting.is_session', lambda day: day.weekday() < 5)
+    from app.day_trader import reporting
+    reporting._SESSIONS.clear(); reporting._PREVIOUS.clear()
+    monkeypatch.setattr(ca, 'attach', lambda data, read=None: {**data, 'adjustment_status': 'verified'})
+
+
+def test_month_history_appends_target_close_after_previous_session(monkeypatch):
+    from app.day_trader import reporting
+    rows = [r for r in _month_rows('2026-09-01', 90) if r['date'] <= '2026-12-11']
+    _patch_months(monkeypatch, rows)
+    out = reporting._with_month_history({'symbol': '2330.TW', 'date': '2026-12-14', 'price': 105.0}, '2026-12-14')
+    assert out['adjustment_status'] == 'verified'
+    assert out['history'][-1] == {'date': '2026-12-14', 'close': 105.0, 'volume': None}
+    assert out['ma20'] is not None and out['ma60'] is not None
+
+
+def test_month_history_with_gap_before_target_is_left_unchanged(monkeypatch):
+    from app.day_trader import reporting
+    rows = [r for r in _month_rows('2026-09-01', 90) if r['date'] <= '2026-12-10']
+    _patch_months(monkeypatch, rows)
+    data = {'symbol': '2330.TW', 'date': '2026-12-14', 'price': 105.0}
+    assert reporting._with_month_history(data, '2026-12-14') is data
+
+
+def test_month_history_rejects_target_close_mismatch(monkeypatch):
+    from app.day_trader import reporting
+    rows = [r for r in _month_rows('2026-09-01', 90) if r['date'] <= '2026-12-14']
+    _patch_months(monkeypatch, rows)
+    data = {'symbol': '2330.TW', 'date': '2026-12-14', 'price': 999.0}
+    assert reporting._with_month_history(data, '2026-12-14') is data
+
+
+def test_month_history_with_missing_middle_session_is_left_unchanged(monkeypatch):
+    from app.day_trader import reporting
+    rows = [r for r in _month_rows('2026-09-01', 90) if r['date'] <= '2026-12-11' and r['date'] != '2026-11-20']
+    _patch_months(monkeypatch, rows)
+    data = {'symbol': '2330.TW', 'date': '2026-12-14', 'price': 105.0}
+    assert reporting._with_month_history(data, '2026-12-14') is data
+
+
+def test_same_date_quote_differing_from_official_is_rebuilt(monkeypatch):
+    from app.day_trader import reporting
+    from app.services import market_recommendations as mr
+    calls = []
+    monkeypatch.setattr(mr, 'collect', lambda symbols, *a: calls.append(list(symbols)) or ([], {}))
+    monkeypatch.setattr(reporting, '_with_month_history', lambda data, day: data)
+    quotes = [{'symbol': '2330.TW', 'date': '2026-12-14', 'price': 99.0, 'adjustment_status': 'verified'}]
+    snaps = {'TW': {'2330': {'date': '2026-12-14', 'close': 100.0}}}
+    out, _ = reporting._target_day_quotes(quotes, ['2330.TW'], 'alice', '2026-12-14', snaps, 0)
+    assert calls == [['2330.TW']] and out == []
+
+
+def test_public_reason_codes_never_echo_raw_text(monkeypatch):
+    from app.day_trader import reporting
+    quotes = [{'symbol': '2330.TW', 'date': '2026-12-14', 'price': 100.0, 'adjustment_status': 'missing',
+               'adjustment_reason': "could not convert string to float: 'SECRET'",
+               'rating': {'checks': [{'metric': 'price_ma20', 'passed': None, 'weight': 1},
+                                     {'metric': 'SECRET_metric', 'passed': None, 'weight': 1}]}}]
+    monkeypatch.setattr('app.services.watchlist.watches', lambda u: ['2330.TW'])
+    monkeypatch.setattr('app.services.research.quotes_for', lambda symbols: quotes)
+    monkeypatch.setattr('app.services.multifactor.rated_many', lambda items, user: items)
+    monkeypatch.setattr('app.services.freshness.market_usable', lambda q, *a: True)
+    monkeypatch.setattr('app.db.get_many', lambda keys: {})
+    monkeypatch.setattr(reporting, 'put', lambda *a: None)
+    monkeypatch.setattr(reporting, '_checked_daily', lambda quotes, gaps=None: quotes)
+    reasons = reporting.refresh_cached('alice', '2026-12-14')['missing_reasons']
+    assert 'SECRET' not in str(reasons)
+    assert reasons['adjustment'] == {'other': 1}
+
+
+def test_verified_quote_with_history_gap_loses_daily_conditions(monkeypatch):
+    from app.day_trader import reporting
+    from app.services import market_recommendations as mr
+    monkeypatch.setattr('app.day_trader.reporting.is_session', lambda day: day.weekday() < 5)
+    reporting._SESSIONS.clear()
+    monkeypatch.setattr(reporting, '_with_month_history', lambda data, day: data)
+    full = [{'date': r['date'], 'close': r['close']} for r in _month_rows('2026-09-01', 90) if r['date'] <= '2026-12-14']
+    good = {'symbol': '2330.TW', 'date': '2026-12-14', 'price': 1.0, 'adjustment_status': 'verified',
+            'ma20': 1.0, 'ma60': 1.0, 'history': full}
+    gap = {**good, 'symbol': '2317.TW', 'history': [r for r in full if r['date'] != '2026-11-20']}
+    out, _ = reporting._target_day_quotes([good, gap], ['2330.TW', '2317.TW'], 'alice', '2026-12-14', {}, 0)
+    assert out[0]['ma60'] == 1.0 and out[1]['ma60'] is None
+    reporting._SESSIONS.clear()
+
+
+def test_stripped_daily_conditions_stay_stripped_through_rating_enrich(monkeypatch):
+    """Rating runs enrich() -> corporate_actions.attach() again; a gapped
+    history must not get its MA back there."""
+    from app.day_trader import reporting
+    from app.providers import corporate_actions as ca
+    from app.services.analysis import enrich
+    full = [{'date': r['date'], 'close': 100.0, 'volume': 1.0} for r in _month_rows('2026-09-01', 90)
+            if r['date'] <= '2026-12-14' and r['date'] != '2026-11-20']
+    data = {'symbol': '2330.TW', 'date': '2026-12-14', 'price': 100.0, 'kind': 'STOCK', 'history': full,
+            'adjustment_status': 'verified', 'ma20': 100.0, 'ma60': 100.0, 'volatility': 1.0}
+    stripped = reporting._without_daily(data)
+    monkeypatch.setattr(ca, 'feed_state', lambda read, symbol, feed: {
+        'status': 'ok', 'coverage_windows': [{'start': '2000-01-01', 'end': '2100-01-01'}], 'events': []})
+    assert ca.attach({k: v for k, v in data.items() if k != 'adjustment_status'}, lambda k, d=None: d)['adjustment_status'] == 'verified'
+    again = ca.attach(stripped, lambda k, d=None: d)
+    assert again['adjustment_status'] == 'missing' and again['ma60'] is None
+    assert enrich(stripped, lambda k, d=None: d).get('ma60') is None
+
+
+def test_stripped_quote_keeps_original_cause_code():
+    from app.day_trader import reporting
+    out = reporting._without_daily({'adjustment_status': 'missing', 'adjustment_reason': '公司行動資料尚未涵蓋整段日線'})
+    assert out['daily_block'] == 'corporate_feed_not_covering'
+    assert reporting._without_daily({'adjustment_status': 'verified'})['daily_block'] == 'history_gap'
+    assert reporting._without_daily({'adjustment_status': 'missing', 'adjustment_reason': 'x SECRET'})['daily_block'] == 'other'
+
+
+def test_single_stock_gap_is_still_a_gap(monkeypatch):
+    from app.day_trader import reporting
+    from app.services import market_recommendations as mr
+    monkeypatch.setattr('app.day_trader.reporting.is_session', lambda day: day.weekday() < 5)
+    reporting._SESSIONS.clear()
+    monkeypatch.setattr(reporting, '_with_month_history', lambda data, day: data)
+    rows = [{'date': r['date'], 'close': 1.0} for r in _month_rows('2026-09-01', 90)
+            if r['date'] <= '2026-12-14' and r['date'] != '2026-11-20']
+    a = {'symbol': '2330.TW', 'date': '2026-12-14', 'price': 1.0, 'adjustment_status': 'verified',
+         'ma20': 1.0, 'ma60': 1.0, 'history': rows}
+    gaps = {}
+    out, _ = reporting._target_day_quotes([a], ['2330.TW'], 'alice', '2026-12-14', {}, 0, gaps=gaps)
+    assert out[0]['ma60'] is None and out[0]['daily_problem'] == 'gap'
+    assert gaps == {'2026-11-20': 1}
+    reporting._SESSIONS.clear()
+
+
+def test_typhoon_closures_are_not_sessions_for_the_daily_check(monkeypatch):
+    from datetime import date
+    from app.day_trader import reporting
+    from app.services import market_recommendations as mr
+    monkeypatch.setattr('app.day_trader.reporting.is_session', lambda day: day.weekday() < 5)
+    reporting._SESSIONS.clear()
+    assert reporting._is_session(date(2026, 10, 23)) is False
+    assert reporting._is_session(date(2026, 7, 10)) is False
+    assert reporting._is_session(date(2026, 10, 22)) is True
+    rows = [{'date': r['date'], 'close': 1.0} for r in _month_rows('2026-09-01', 90)
+            if r['date'] <= '2026-12-14' and r['date'] != '2026-10-23']
+    assert reporting._continuous(rows, '2026-12-14')
+    reporting._SESSIONS.clear()
+
+
+def test_month_rebuild_after_typhoon_closure_uses_session_before_it(monkeypatch):
+    from app.day_trader import reporting
+    from app.services import market_recommendations as mr
+    rows = [r for r in _month_rows('2026-04-01', 80) if r['date'] <= '2026-07-09']
+    _patch_months(monkeypatch, rows)
+    monkeypatch.setattr('app.day_trader.reporting.is_session', lambda day: day.weekday() < 5)
+    reporting._SESSIONS.clear(); reporting._PREVIOUS.clear()
+    out = reporting._with_month_history({'symbol': '2330.TW', 'date': '2026-07-13', 'price': 105.0}, '2026-07-13')
+    assert out['adjustment_status'] == 'verified'
+    assert out['history'][-1]['date'] == '2026-07-13'
+    reporting._SESSIONS.clear(); reporting._PREVIOUS.clear()
+
+
+def test_calendar_network_error_degrades_to_calendar_unknown(monkeypatch):
+    import requests
+    from app.day_trader import reporting
+    from app.services import market_recommendations as mr
+    def boom(day):
+        raise requests.Timeout('calendar')
+    monkeypatch.setattr('app.day_trader.reporting.is_session', boom)
+    reporting._SESSIONS.clear(); reporting._PREVIOUS.clear()
+    monkeypatch.setattr(reporting, '_CALENDAR_DOWN', [0.0])
+    monkeypatch.setattr('app.db.get_many', lambda keys: {k: {'at': 0, 'data': [{'date': '2026-12-10', 'close': 1.0}]} for k in keys})
+    rows = [{'date': '2026-12-11', 'close': 1.0}, {'date': '2026-12-14', 'close': 1.0}]
+    assert reporting._gap(rows, '2026-12-14') == ('calendar_unknown', '2026-12-11')
+    data = {'symbol': '2330.TW', 'date': '2026-12-14', 'price': 1.0}
+    assert reporting._with_month_history(data, '2026-12-14') is data
+    out = reporting._checked_daily([{**data, 'adjustment_status': 'verified', 'ma60': 1.0, 'history': rows * 1}])
+    assert out[0]['daily_problem'] in ('short_history', 'calendar_unknown') and out[0]['ma60'] is None
+    reporting._SESSIONS.clear(); reporting._PREVIOUS.clear()
+
+
+def test_persistent_calendar_failure_is_tried_once(monkeypatch):
+    from app.day_trader import reporting
+    from app.services import market_recommendations as mr
+    from tests.test_four_rankings_reporting import _month_rows
+    calls = []
+    def boom(day):
+        calls.append(day)
+        raise TimeoutError('calendar')
+    monkeypatch.setattr('app.day_trader.reporting.is_session', boom)
+    monkeypatch.setattr(reporting, '_CALENDAR_DOWN', [0.0])
+    monkeypatch.setattr(reporting, '_with_month_history', lambda data, day: data)
+    reporting._SESSIONS.clear(); reporting._PREVIOUS.clear()
+    rows = [{'date': r['date'], 'close': 1.0} for r in _month_rows('2026-07-01', 120) if r['date'] <= '2026-12-14']
+    quotes = [{'symbol': f'{1000 + i}.TW', 'date': '2026-12-14', 'price': 1.0, 'adjustment_status': 'verified',
+               'ma60': 1.0, 'history': rows} for i in range(30)]
+    out = reporting._checked_daily(quotes)
+    assert len(calls) == 1 and all(q['ma60'] is None for q in out)
+    reporting._SESSIONS.clear(); reporting._PREVIOUS.clear()
+
+
+def test_calendar_documents_are_read_once_per_report(monkeypatch):
+    from datetime import date, timedelta
+    from app.day_trader import reporting
+    from app import db
+    reads = []
+    real = db.get
+    monkeypatch.setattr(db, 'get', lambda key, default=None: reads.append(key) or real(key, default))
+    db.put('recommendations:calendar:2026', {'year': 2026, 'closed': ['2026-01-01'], 'opened': []})
+    reporting._SESSIONS.clear(); reporting._CALENDAR_DOCS.clear()
+    monkeypatch.setattr(reporting, '_CALENDAR_DOWN', [0.0])
+    day = date(2026, 9, 1)
+    while day <= date(2026, 12, 14):
+        reporting._is_session(day)
+        day += timedelta(days=1)
+    assert len(reads) <= 2
+    assert reporting._is_session(date(2026, 10, 23)) is False
+    reporting._SESSIONS.clear(); reporting._CALENDAR_DOCS.clear()
+
+
+def test_missing_calendar_is_reread_after_a_minute(monkeypatch):
+    import time as clock
+    from app.day_trader import reporting
+    from app import db
+    now = [1000.0]
+    monkeypatch.setattr(clock, 'monotonic', lambda: now[0])
+    reporting._CALENDAR_DOCS.clear()
+    assert reporting._calendar_read('recommendations:calendar:2099', {}) == {}
+    db.put('recommendations:calendar:2099', {'year': 2099})
+    now[0] += 30
+    assert reporting._calendar_read('recommendations:calendar:2099', {}) == {}
+    now[0] += 31
+    assert reporting._calendar_read('recommendations:calendar:2099', {}) == {'year': 2099}
+    reporting._CALENDAR_DOCS.clear()

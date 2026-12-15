@@ -182,7 +182,10 @@ def test_job_start_guards():
     assert result['error'] == 'daily_login_cap' and not sessions
     seen = []
     run_job(at(10, 0), reserve=lambda key, cap: seen.append((key, cap)) or True)
-    assert seen == [('spark:live:login:2026-12-15', sl.LOGINS_PER_DAY)]
+    assert seen == [('spark:live:login:2026-12-15', sl.LOGINS_PER_DAY),
+                    ('spark:account:login:2026-12-15', sl.ACCOUNT_LOGINS_PER_DAY)]
+    result, _, sessions = run_job(at(10, 0), reserve=lambda key, cap: key.startswith('spark:live:'))
+    assert result['error'] == 'account_login_cap' and not sessions
 
 
 def test_job_stops_after_repeated_write_failures():
