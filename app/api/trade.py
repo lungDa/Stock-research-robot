@@ -226,7 +226,7 @@ RANGE_REASONS = {  # Fixed phrases only: shown on the card and logged, never ups
     'no_token': '伺服器未設定 FinMind', 'cooldown': 'FinMind 額度暫停中', 'budget': '今日 FinMind 額度已用完',
     'busy': '查詢中，請稍後重開', 'http': 'FinMind 連線失敗', 'status': 'FinMind 拒絕查詢',
     'short': 'FinMind 資料不足一年', 'not_latest': 'FinMind 尚未更新到前一交易日',
-    'official_pending': '改用證交所/櫃買資料計算中，約1到2分鐘後重開卡片',
+    'official_pending': '改用證交所/櫃買資料計算中，約1到3分鐘後重開卡片',
     'official_failed': '證交所/櫃買資料暫時取不到',
     'official_busy': '正在計算另一檔，請1到2分鐘後重開卡片再查一次'}
 
@@ -330,7 +330,7 @@ def year_range(code, until, market='TW'):
     return start_official_range(code, until, key, market)
 
 
-OFFICIAL_SECONDS = 240
+OFFICIAL_SECONDS = 800  # 13 months x 2 tries x (3 s spacing + 25 s budget) fits.
 
 
 def _months(start, until):
@@ -383,13 +383,26 @@ def _month_rows(payload, first, start, until):
     return list(rows.values())
 
 
+def _official_request(url, params):
+    """TPEx often answers slowly from Render: longer timeouts and one retry on a timeout."""
+    import requests
+    from app.providers.bounded_http import ResourceLimitError
+    from app.providers.taiwan_official import _request
+    for attempt in (1, 2):
+        try:
+            return _request(url, params, seconds=25, socket_timeout=(5, 20))
+        except (requests.Timeout, requests.ConnectionError, ResourceLimitError) as exc:
+            # Retry slowness only: a size-limit refusal is final.
+            if attempt == 2 or (isinstance(exc, ResourceLimitError) and '時間預算' not in str(exc)):
+                raise
+
+
 def official_range_rows(code, market, start, until, request=None):
     """Daily highs and lows from the official monthly pages (TWSE STOCK_DAY / TPEx tradingStock).
 
     Every month must parse, or the whole range is refused. Finished months are cached for good.
     """
-    from app.providers.taiwan_official import _request
-    request = request or _request
+    request = request or _official_request
     out = []
     current = until.replace(day=1)
     for first in _months(start, until):

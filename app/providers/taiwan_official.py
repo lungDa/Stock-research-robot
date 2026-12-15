@@ -57,7 +57,7 @@ def trading_date(value):
     return date(y, m, d).isoformat()
 
 
-def _request(url, params=None):
+def _request(url, params=None, *, seconds=6, socket_timeout=(2, 2)):
     from app.providers.bounded_http import fetch_json
     host = urlparse(url).hostname
     if host not in ALLOWED_HOSTS:
@@ -68,7 +68,7 @@ def _request(url, params=None):
         _last_request[host] = time.monotonic()
     is_snapshot = 'STOCK_DAY_ALL' in url or 'daily_close_quotes' in url
     return fetch_json(url, params, max_bytes=1048576 if is_snapshot else 131072,
-                      seconds=6, array=is_snapshot)
+                      seconds=seconds, array=is_snapshot, socket_timeout=socket_timeout)
 
 
 def cached(key, ttl, loader):
