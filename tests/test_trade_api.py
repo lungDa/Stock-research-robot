@@ -1,7 +1,7 @@
 import threading
 from decimal import Decimal
 import time
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
@@ -283,7 +283,7 @@ def test_year_range_unavailable(client, monkeypatch):
     monkeypatch.delenv('FINMIND_TOKEN', raising=False)
     q = client.get('/trade/quote/2330', headers=headers).json()
     # No FinMind: the official fallback runs (inline here) and finds nothing.
-    assert q['year_range'] is None and q['year_range_note'] == '改用證交所/櫃買資料計算中，約1到3分鐘後重開卡片'
+    assert q['year_range'] is None and q['year_range_note'] == '第一次查這檔，正在用證交所/櫃買資料計算，算好會自動顯示'
     q = client.get('/trade/quote/2330', headers=headers).json()
     assert q['year_range_note'] == '證交所/櫃買資料暫時取不到'
     assert client.get('/trade/quote/2330', headers=headers).status_code == 200
@@ -639,3 +639,43 @@ def test_official_request_retries_time_budget_not_size(monkeypatch):
     with pytest.raises(ResourceLimitError):
         trade._official_request('https://www.tpex.org.tw/x', {})
     assert len(calls) == 1
+
+
+def test_cached_months_answer_immediately(client, monkeypatch):
+    until = date(2026, 12, 14)
+    for first in trade._months(until - timedelta(days=364), until)[:-1]:
+        put(f'trade:month-hl:TW:2330:{first:%Y%m}', [[first.replace(day=2).isoformat(), '10', '9']] * 1)
+    rows = [(f'2026-{m:02d}-{d:02d}', Decimal('10'), Decimal('9')) for m in range(1, 13) for d in range(1, 12)
+            if date(2026, m, d) <= until] + [('2026-12-14', Decimal('11'), Decimal('9'))]
+    monkeypatch.setattr(trade, 'official_range_rows', lambda *a, **k: rows)
+    span = trade.start_official_range('2330', until, 'trade:range:2330:2026-12-14', 'TW')
+    assert span['state'] == 'ok' and span['to'] == '2026-12-14'
+    assert trade.acquire_lease(trade.WORKER_KEY, 5)  # Lease released after the inline answer.
+
+
+def test_uncached_months_stay_pending(client, monkeypatch):
+    monkeypatch.setattr(trade, 'INLINE_WAIT', 0.01)
+    monkeypatch.setattr(trade, '_spawn', lambda *a: None)  # Worker still running in the background.
+    span = trade.start_official_range('2330', date(2026, 12, 14), 'trade:range:2330:2026-12-14', 'TW')
+    assert span == {'state': 'unavailable', 'reason': 'official_pending'}
+
+
+def test_card_polls_while_pending(client, monkeypatch):
+    monkeypatch.delenv('FINMIND_TOKEN', raising=False)
+    monkeypatch.setattr(trade, '_spawn', lambda *a: None)
+    headers = login(client, monkeypatch)
+    q = client.get('/trade/quote/2330', headers=headers).json()
+    assert q['year_range_pending'] is True
+    form = client.get('/trade/form').text
+    assert 'loadQuote(true)' in form and 'MAX_POLLS=56' in form
+
+
+def test_worker_releases_lease_when_store_fails(client, monkeypatch):
+    owner = trade.acquire_lease(trade.WORKER_KEY, 60)
+
+    def broken(*a, **k):
+        raise RuntimeError('store down')
+    monkeypatch.setattr(trade, 'put', broken)
+    with pytest.raises(RuntimeError):
+        trade._official_worker('2330', 'TW', date(2026, 12, 14), 'trade:range:2330:2026-12-14', owner)
+    assert trade.acquire_lease(trade.WORKER_KEY, 5)
