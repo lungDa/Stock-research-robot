@@ -143,7 +143,7 @@ def _gap(rows, target_date):
     while day<=end:
         try:
             open_=_is_session(day)
-        except (RuntimeError,ValueError,TypeError):
+        except Exception:   # Calendar missing or its refresh failed (network).
             return 'calendar_unknown',day.isoformat()
         if open_ and day.isoformat() not in have:
             return 'gap',day.isoformat()
@@ -243,7 +243,7 @@ def _with_month_history(data, target_date):
         ordered=sorted(rows.values(),key=lambda r:r['date'])[-DAILY_WINDOW:]
         if not _continuous(ordered,target_date):return data
         rebuilt=build_result(symbol,ordered,data,[])
-    except (ValueError,TypeError,KeyError,RuntimeError):
+    except Exception:   # Includes calendar/network errors: keep the quote unchanged.
         return data
     candidate={**data,**{k:rebuilt[k] for k in ('ma20','ma60','history')},'technical_history_incomplete':False}
     from app.db import get

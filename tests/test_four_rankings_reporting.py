@@ -312,3 +312,21 @@ def test_month_rebuild_after_typhoon_closure_uses_session_before_it(monkeypatch)
     assert out['adjustment_status'] == 'verified'
     assert out['history'][-1]['date'] == '2026-07-13'
     reporting._SESSIONS.clear(); reporting._PREVIOUS.clear()
+
+
+def test_calendar_network_error_degrades_to_calendar_unknown(monkeypatch):
+    import requests
+    from app.day_trader import reporting
+    from app.services import market_recommendations as mr
+    def boom(day):
+        raise requests.Timeout('calendar')
+    monkeypatch.setattr(mr, 'is_session', boom)
+    reporting._SESSIONS.clear(); reporting._PREVIOUS.clear()
+    monkeypatch.setattr('app.db.get_many', lambda keys: {k: {'at': 0, 'data': [{'date': '2026-12-10', 'close': 1.0}]} for k in keys})
+    rows = [{'date': '2026-12-11', 'close': 1.0}, {'date': '2026-12-14', 'close': 1.0}]
+    assert reporting._gap(rows, '2026-12-14') == ('calendar_unknown', '2026-12-11')
+    data = {'symbol': '2330.TW', 'date': '2026-12-14', 'price': 1.0}
+    assert reporting._with_month_history(data, '2026-12-14') is data
+    out = reporting._checked_daily([{**data, 'adjustment_status': 'verified', 'ma60': 1.0, 'history': rows * 1}])
+    assert out[0]['daily_problem'] in ('short_history', 'calendar_unknown') and out[0]['ma60'] is None
+    reporting._SESSIONS.clear(); reporting._PREVIOUS.clear()
