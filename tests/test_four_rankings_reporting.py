@@ -379,10 +379,10 @@ def test_missing_calendar_is_reread_after_a_minute(monkeypatch):
     now = [1000.0]
     monkeypatch.setattr(clock, 'monotonic', lambda: now[0])
     reporting._CALENDAR_DOCS.clear()
-    assert reporting._calendar_read('recommendations:calendar:2026', {}) == {}
-    db.put('recommendations:calendar:2026', {'year': 2026})
+    assert reporting._calendar_read('recommendations:calendar:2099', {}) == {}
+    db.put('recommendations:calendar:2099', {'year': 2099})
     now[0] += 30
-    assert reporting._calendar_read('recommendations:calendar:2026', {}) == {}
+    assert reporting._calendar_read('recommendations:calendar:2099', {}) == {}
     now[0] += 31
-    assert reporting._calendar_read('recommendations:calendar:2026', {}) == {'year': 2026}
+    assert reporting._calendar_read('recommendations:calendar:2099', {}) == {'year': 2099}
     reporting._CALENDAR_DOCS.clear()
