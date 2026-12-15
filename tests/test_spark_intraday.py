@@ -232,3 +232,21 @@ def test_vwap_float_noise_neither_passes_a_real_gap_nor_rejects_a_flat_session()
         b.update(open=9.01, high=9.01, low=9.01, close=9.01, volume_raw=7)
     summary = minute.summarize(flat, '2026-12-15')
     assert minute.complete(summary, '2026-12-15')
+
+
+def test_check_says_not_needed_once_login_budget_is_spent(monkeypatch):
+    monkeypatch.setattr(job, 'wanted_symbols', lambda: ['2330.TW'])
+    c = ctx({}, [])
+    c['used'] = lambda key: 2 if key.startswith('spark:intraday:') else 0
+    assert job.check(c) == {'needed': False, 'symbols': 1, 'missing': 1, 'state': 'login_budget_spent'}
+    c['used'] = lambda key: 7 if key.startswith('spark:account:') else 0
+    assert job.check(c)['needed'] is False
+    c['used'] = lambda key: 1
+    assert job.check(c)['needed'] is True
+
+
+def test_budget_used_reads_without_reserving():
+    from app.db import budget_used, reserve_budget
+    assert budget_used('spark:test:x') == 0
+    assert reserve_budget('spark:test:x', 2)
+    assert budget_used('spark:test:x') == 1 and budget_used('spark:test:x') == 1

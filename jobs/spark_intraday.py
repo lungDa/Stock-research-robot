@@ -69,11 +69,11 @@ def missing(symbols, day, get_many):
 
 
 def _context():
-    from app.db import get_many, put_many, reserve_budget, init_db
+    from app.db import get_many, put_many, reserve_budget, budget_used, init_db
     from app.services.market_recommendations import is_session
     from app.services.freshness import local_now
     init_db()
-    return {'get_many': get_many, 'put_many': put_many, 'reserve': reserve_budget,
+    return {'get_many': get_many, 'put_many': put_many, 'reserve': reserve_budget, 'used': budget_used,
             'is_session': is_session, 'now': local_now}
 
 
@@ -84,7 +84,15 @@ def check(ctx=None):
         return {'needed': False, 'state': 'closed'}
     symbols = wanted_symbols()
     todo = missing(symbols, day.isoformat(), ctx['get_many'])
-    return {'needed': bool(todo), 'symbols': len(symbols), 'missing': len(todo)}
+    # Read-only budget look: no SDK download/login attempt once today's logins
+    # are spent (run() still reserves atomically before logging in).
+    from app.services import spark_live as sl
+    spent = (ctx['used'](f'spark:intraday:login:{day.isoformat()}') >= LOGINS_PER_DAY
+             or ctx['used'](sl.account_login_key(day.isoformat())) >= sl.ACCOUNT_LOGINS_PER_DAY)
+    result = {'needed': bool(todo) and not spent, 'symbols': len(symbols), 'missing': len(todo)}
+    if todo and spent:
+        result['state'] = 'login_budget_spent'
+    return result
 
 
 def run(env=None, *, ctx=None, session_factory=None, symbols=None, clock=time.monotonic):

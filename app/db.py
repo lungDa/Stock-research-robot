@@ -329,6 +329,14 @@ def put_many_leased(documents, key, owner, seconds=180):
     return True
 
 
+def budget_used(key):
+    """Read-only: how much of a reserve_budget() key is used (0 when absent)."""
+    from sqlalchemy import select
+    with Session() as s:
+        used=s.execute(select(ProviderBudget.used).where(ProviderBudget.key==key)).scalar()
+    return int(used or 0)
+
+
 def reserve_budget(key, cap):
     """Two statements, independent of the size of the daily quota."""
     import time
