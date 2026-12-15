@@ -220,6 +220,7 @@ def test_public_reason_codes_never_echo_raw_text(monkeypatch):
     monkeypatch.setattr('app.services.freshness.market_usable', lambda q, *a: True)
     monkeypatch.setattr('app.db.get_many', lambda keys: {})
     monkeypatch.setattr(reporting, 'put', lambda *a: None)
+    monkeypatch.setattr(reporting, '_checked_daily', lambda quotes: quotes)
     reasons = reporting.refresh_cached('alice', '2026-12-14')['missing_reasons']
     assert 'SECRET' not in str(reasons)
     assert reasons['adjustment'] == {'other': 1}
@@ -238,3 +239,22 @@ def test_verified_quote_with_history_gap_loses_daily_conditions(monkeypatch):
     out, _ = reporting._target_day_quotes([good, gap], ['2330.TW', '2317.TW'], 'alice', '2026-12-14', {}, 0)
     assert out[0]['ma60'] == 1.0 and out[1]['ma60'] is None
     reporting._SESSIONS.clear()
+
+
+def test_stripped_daily_conditions_stay_stripped_through_rating_enrich(monkeypatch):
+    """Rating runs enrich() -> corporate_actions.attach() again; a gapped
+    history must not get its MA back there."""
+    from app.day_trader import reporting
+    from app.providers import corporate_actions as ca
+    from app.services.analysis import enrich
+    full = [{'date': r['date'], 'close': 100.0, 'volume': 1.0} for r in _month_rows('2026-09-01', 90)
+            if r['date'] <= '2026-12-14' and r['date'] != '2026-11-20']
+    data = {'symbol': '2330.TW', 'date': '2026-12-14', 'price': 100.0, 'kind': 'STOCK', 'history': full,
+            'adjustment_status': 'verified', 'ma20': 100.0, 'ma60': 100.0, 'volatility': 1.0}
+    stripped = reporting._without_daily(data)
+    monkeypatch.setattr(ca, 'feed_state', lambda read, symbol, feed: {
+        'status': 'ok', 'coverage_windows': [{'start': '2000-01-01', 'end': '2100-01-01'}], 'events': []})
+    assert ca.attach({k: v for k, v in data.items() if k != 'adjustment_status'}, lambda k, d=None: d)['adjustment_status'] == 'verified'
+    again = ca.attach(stripped, lambda k, d=None: d)
+    assert again['adjustment_status'] == 'missing' and again['ma60'] is None
+    assert enrich(stripped, lambda k, d=None: d).get('ma60') is None

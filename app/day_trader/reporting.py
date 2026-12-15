@@ -80,17 +80,21 @@ def _target_day_quotes(quotes, symbols, user, target_date, snapshots, deadline, 
         items,_=collect(wanted,snapshots,target_date,user,deadline)
         for data,_rows in items:
             by_symbol[data['symbol']]=data
-    for symbol,data in list(by_symbol.items()):
-        if data.get('date')!=target_date or not symbol.endswith(('.TW','.TWO')) or stale(symbol):
-            continue
-        if not _daily_ready(data,target_date):
-            data=_with_month_history(data,target_date)
-            # Daily conditions only from a verified, gap-free 60-session history.
-            by_symbol[symbol]=data if _daily_ready(data,target_date) else _without_daily(data)
-    return [by_symbol[s] for s in symbols if s in by_symbol and not stale(s)],len(items)
+    kept=[by_symbol[s] for s in symbols if s in by_symbol and not stale(s)]
+    return _checked_daily(kept),len(items)
 
 
 _SESSIONS={}   # {date: (checked_at, is_session)}: one calendar read per day per hour.
+_PREVIOUS={}   # {date: (checked_at, previous session ISO date)}
+
+
+def _previous_session(day):
+    import time
+    from app.services.market_recommendations import target_day
+    hit=_PREVIOUS.get(day)
+    if hit is None or time.monotonic()-hit[0]>3600:
+        hit=_PREVIOUS[day]=(time.monotonic(),str(target_day(day,'morning')))
+    return hit[1]
 
 
 def _is_session(day):
@@ -126,8 +130,25 @@ def _daily_ready(data, target_date):
 
 
 def _without_daily(data):
-    return {**data,'adjustment_status':'missing','adjustment_reason':'歷史日線有缺口，等待月份回補',
+    # technical_history_incomplete keeps corporate_actions.attach (run again by
+    # enrich() during rating) from rebuilding MA from the same gapped history.
+    return {**data,'technical_history_incomplete':True,'adjustment_status':'missing',
+            'adjustment_reason':'歷史日線有缺口，等待月份回補',
             'ma20':None,'ma60':None,'volatility':None}
+
+
+def _checked_daily(quotes, symbols=None):
+    """Keep daily technicals only on a verified, gap-free 60-session history
+    (dated by each quote), rebuilding from monthly caches when possible."""
+    out=[]
+    for data in quotes:
+        symbol=data.get('symbol','')
+        day=data.get('date')
+        if symbol.endswith(('.TW','.TWO')) and isinstance(day,str) and not _daily_ready(data,day):
+            data=_with_month_history(data,day)
+            data=data if _daily_ready(data,day) else _without_daily(data)
+        out.append(data)
+    return out
 
 
 def _with_month_history(data, target_date):
@@ -141,7 +162,6 @@ def _with_month_history(data, target_date):
     from jobs.refresh_history import months
     from app.providers.taiwan_official import build_result
     from app.providers.corporate_actions import attach
-    from app.services.market_recommendations import target_day
     symbol=data['symbol'];code,market=symbol.rsplit('.',1)
     try:
         day=date.fromisoformat(target_date)
@@ -154,7 +174,7 @@ def _with_month_history(data, target_date):
         close=data.get('price')
         if last==target_date:
             if rows[last].get('close')!=close:return data
-        elif last==str(target_day(day,'morning')):
+        elif last==_previous_session(day):
             rows[target_date]={'date':target_date,'close':close,'volume':None}
         else:
             return data
@@ -195,6 +215,9 @@ def refresh_cached(user, target_date=None, *, snapshots=None, deadline=None):
         official=official_closes(symbols,snapshots,target_date)
         cached,rebuilt=_target_day_quotes(cached,symbols,user,target_date,snapshots,
                                           deadline if deadline is not None else time.monotonic()+120,official)
+    else:
+        # Manual refresh (no snapshots): same daily-history checks, by each quote's date.
+        cached=_checked_daily(cached)
     quotes=rated_many(cached,user)
     rows=[]
     skipped={'missing_quote':len(symbols)-len(quotes),'stale_quote':0,'rebuilt_from_snapshot':rebuilt,

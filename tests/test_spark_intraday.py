@@ -89,7 +89,8 @@ def test_run_stores_only_complete_summaries_and_prints_no_symbols(monkeypatch):
     result = job.run({}, ctx=ctx(stored, reserved), session_factory=FakeSession,
                      symbols=['2330.TW', '6488.TWO'])
     assert result['state'] == 'ok' and result['stored'] == 1 and result['incomplete'] == 1
-    assert list(stored) == ['intraday:minute:2026-12-15:2330.TW']
+    assert set(stored) == {'intraday:minute:2026-12-15:2330.TW', 'spark:intraday:failed:2026-12-15'}
+    assert stored['spark:intraday:failed:2026-12-15'] == {'symbols': ['6488.TWO']}
     assert reserved == [('spark:intraday:login:2026-12-15', 2), ('spark:account:login:2026-12-15', 7)]
     assert result['last_bar_times'] == {'13:30': 1, '10:40': 1}
     assert 'TW' not in str({k: v for k, v in result.items() if k != 'session'})

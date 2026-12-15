@@ -100,8 +100,8 @@ def run(env=None, *, ctx=None, session_factory=None, symbols=None, clock=time.mo
         return {**result, 'state': 'closed'}
     wanted = wanted_symbols() if symbols is None else symbols
     all_missing = missing(wanted, day.isoformat(), ctx['get_many'])
-    # Symbols whose query failed in an earlier run today go last, so one bad
-    # symbol cannot use up the login budget for the others.
+    # Symbols already tried today (query failed or bars incomplete) go last,
+    # so they cannot use up the login budget for symbols not tried yet.
     failed_key = f'spark:intraday:failed:{day.isoformat()}'
     failed = set((ctx['get_many']([failed_key]).get(failed_key) or {}).get('symbols', []))
     todo = sorted(all_missing, key=lambda s: s in failed)[:MAX_SYMBOLS]
@@ -144,6 +144,8 @@ def run(env=None, *, ctx=None, session_factory=None, symbols=None, clock=time.mo
                     summary = minute.summarize(bars, day.isoformat())
                     if summary is None:
                         result['incomplete'] += 1
+                        failed.add(symbol)
+                        ctx['put_many']({failed_key: {'symbols': sorted(failed)}})
                         continue
                     summary['fetched_at'] = time.time()
                     ctx['put_many']({minute.summary_key(day.isoformat(), symbol): summary})
