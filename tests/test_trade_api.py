@@ -482,35 +482,28 @@ def test_year_range_log_has_no_upstream_text(client, monkeypatch, caplog):
     assert 'INJECTED' not in caplog.text and 'status=2026-12-12' in caplog.text
 
 
-def test_live_quote_parsing(client, monkeypatch):
-    import app.providers.bounded_http as http
+def test_live_quote_reads_spark_store(client, monkeypatch):
+    from datetime import timezone
+    from app.services import spark_live as sl
     monkeypatch.setattr(trade, 'live_quote', LIVE)
-    row = {'c': '2330', 'z': '1045.0000', 'b': '1040.0000_1035.0000_', 'd': '20261215', 't': '09:58:05',
-           'h': '1050.0000', 'l': '1030.0000'}
-    monkeypatch.setattr(http, 'fetch_json', lambda *a, **k: {'msgArray': [row]})
-    assert trade.live_quote('2330', 'TW') == {'price': '1045.00', 'basis': 'last', 'time': '2026-12-15 09:58:05',
-                                             'high': '1050.00', 'low': '1030.00'}
-    monkeypatch.setattr(http, 'fetch_json', lambda *a, **k: {'msgArray': [{**row, 'z': '-'}]})
-    assert trade.live_quote('2330', 'TW')['basis'] == 'bid'
-    monkeypatch.setattr(http, 'fetch_json', lambda *a, **k: {'msgArray': [{**row, 'c': '2317'}]})
-    assert trade.live_quote('2330', 'TW') is None
+    now = datetime(2026, 12, 15, 10, 0, tzinfo=sl.TAIPEI)
+    client.clock['now'] = now
+    put(sl.QUOTE_PREFIX + '2330.TW', {'fetched_epoch': now.timestamp() - 5, 'quote_time': '2026-12-15T09:59:58+08:00',
+                                       'last': '1045.00', 'bid': '1040.00', 'high': '1050.00', 'low': '1030.00'})
+    assert trade.live_quote('2330', 'TW') == {'price': '1045.00', 'basis': 'last', 'time': '2026-12-15 09:59:58',
+                                             'high': '1050.00', 'low': '1030.00', 'source': 'spark'}
+    assert '2330.TW' in get(sl.WANT_KEY)
+    client.clock['now'] = datetime(2026, 12, 15, 10, 1, tzinfo=sl.TAIPEI)
+    assert trade.live_quote('2330', 'TW') is None  # Fetched over 30 s ago.
 
-    def boom(*a, **k):
-        raise RuntimeError('blocked')
-    monkeypatch.setattr(http, 'fetch_json', boom)
-    assert trade.live_quote('2330', 'TW') is None
-    monkeypatch.setattr(http, 'fetch_json', lambda *a, **k: {'msgArray': [{**row, 't': '09:30:00'}]})
-    assert trade.live_quote('2330', 'TW') is None  # 30 minutes old.
-    monkeypatch.setattr(http, 'fetch_json', lambda *a, **k: {'msgArray': [{**row, 't': '11:30:00'}]})
-    assert trade.live_quote('2330', 'TW') is None  # In the future.
-    # Yesterday's data or after-hours ticks are not live.
-    monkeypatch.setattr(http, 'fetch_json', lambda *a, **k: {'msgArray': [{**row, 'd': '20261214'}]})
-    assert trade.live_quote('2330', 'TW') is None
-    client.clock['now'] = datetime(2026, 12, 15, 14, 30)
-    monkeypatch.setattr(http, 'fetch_json', lambda *a, **k: {'msgArray': [{**row, 't': '14:30:00'}]})
-    assert trade.live_quote('2330', 'TW') is None
-    monkeypatch.setattr(http, 'fetch_json', lambda *a, **k: {'msgArray': [{**row, 't': '13:30:00'}]})
-    assert trade.live_quote('2330', 'TW') is None  # Same-day closing tick seen after hours is not live.
+
+def test_quote_reports_live_state(client, monkeypatch):
+    headers = login(client, monkeypatch)
+    q = client.get('/trade/quote/2330', headers=headers).json()
+    assert q['live'] is None and q['live_state'] == 'off' and q['live_note'] == '即時行情尚未設定'
+    client.clock['now'] = datetime(2026, 12, 15, 15, 0)
+    q = client.get('/trade/quote/2330', headers=headers).json()
+    assert q['live_state'] == 'closed' and q['live_note'] is None
 
 
 def test_quote_shows_live_and_version(client, monkeypatch):
@@ -679,3 +672,15 @@ def test_worker_releases_lease_when_store_fails(client, monkeypatch):
     with pytest.raises(RuntimeError):
         trade._official_worker('2330', 'TW', date(2026, 12, 14), 'trade:range:2330:2026-12-14', owner)
     assert trade.acquire_lease(trade.WORKER_KEY, 5)
+
+
+def test_light_live_endpoint(client, monkeypatch):
+    headers = login(client, monkeypatch)
+    seen = []
+    monkeypatch.setattr(trade, 'live_quote', lambda code, market: seen.append((code, market)) or None)
+    r = client.get('/trade/live/2330?market=TWO', headers=headers)
+    assert r.status_code == 200 and r.json()['live_state'] == 'off' and seen == [('2330', 'TWO')]
+    assert client.get('/trade/live/2330?market=US', headers=headers).status_code == 400
+    assert client.get('/trade/live/23%2030', headers=headers).status_code == 400
+    assert client.get('/trade/live/2330').status_code == 401
+    assert client.get('/trade/quote/2330', headers=headers).json()['market'] == 'TW'
