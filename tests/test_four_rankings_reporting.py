@@ -155,6 +155,7 @@ def _patch_months(monkeypatch, rows, previous='2026-12-11'):
         k: {'at': 0, 'data': months.get(k.rsplit(':', 1)[1], [])} for k in keys})
     from datetime import date
     monkeypatch.setattr(mr, 'target_day', lambda day, slot: date.fromisoformat(previous))
+    monkeypatch.setattr(mr, 'is_session', lambda day: day.weekday() < 5)
     monkeypatch.setattr(ca, 'attach', lambda data, read=None: {**data, 'adjustment_status': 'verified'})
 
 
@@ -182,3 +183,40 @@ def test_month_history_rejects_target_close_mismatch(monkeypatch):
     _patch_months(monkeypatch, rows)
     data = {'symbol': '2330.TW', 'date': '2026-12-14', 'price': 999.0}
     assert reporting._with_month_history(data, '2026-12-14') is data
+
+
+def test_month_history_with_missing_middle_session_is_left_unchanged(monkeypatch):
+    from app.day_trader import reporting
+    rows = [r for r in _month_rows('2026-09-01', 90) if r['date'] <= '2026-12-11' and r['date'] != '2026-11-20']
+    _patch_months(monkeypatch, rows)
+    data = {'symbol': '2330.TW', 'date': '2026-12-14', 'price': 105.0}
+    assert reporting._with_month_history(data, '2026-12-14') is data
+
+
+def test_same_date_quote_differing_from_official_is_rebuilt(monkeypatch):
+    from app.day_trader import reporting
+    from app.services import market_recommendations as mr
+    calls = []
+    monkeypatch.setattr(mr, 'collect', lambda symbols, *a: calls.append(list(symbols)) or ([], {}))
+    monkeypatch.setattr(reporting, '_with_month_history', lambda data, day: data)
+    quotes = [{'symbol': '2330.TW', 'date': '2026-12-14', 'price': 99.0, 'adjustment_status': 'verified'}]
+    snaps = {'TW': {'2330': {'date': '2026-12-14', 'close': 100.0}}}
+    out, _ = reporting._target_day_quotes(quotes, ['2330.TW'], 'alice', '2026-12-14', snaps, 0)
+    assert calls == [['2330.TW']] and out == []
+
+
+def test_public_reason_codes_never_echo_raw_text(monkeypatch):
+    from app.day_trader import reporting
+    quotes = [{'symbol': '2330.TW', 'date': '2026-12-14', 'price': 100.0, 'adjustment_status': 'missing',
+               'adjustment_reason': "could not convert string to float: 'SECRET'",
+               'rating': {'checks': [{'metric': 'price_ma20', 'passed': None, 'weight': 1},
+                                     {'metric': 'SECRET_metric', 'passed': None, 'weight': 1}]}}]
+    monkeypatch.setattr('app.services.watchlist.watches', lambda u: ['2330.TW'])
+    monkeypatch.setattr('app.services.research.quotes_for', lambda symbols: quotes)
+    monkeypatch.setattr('app.services.multifactor.rated_many', lambda items, user: items)
+    monkeypatch.setattr('app.services.freshness.market_usable', lambda q, *a: True)
+    monkeypatch.setattr('app.db.get_many', lambda keys: {})
+    monkeypatch.setattr(reporting, 'put', lambda *a: None)
+    reasons = reporting.refresh_cached('alice', '2026-12-14')['missing_reasons']
+    assert 'SECRET' not in str(reasons)
+    assert reasons['adjustment'] == {'other': 1}

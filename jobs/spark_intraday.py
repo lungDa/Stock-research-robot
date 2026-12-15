@@ -29,12 +29,16 @@ LOGINS_PER_DAY = 2
 MAX_RUN_SECONDS = 15 * 60
 
 
-def session_date(now, *, is_session, previous_session):
-    """Latest session whose 1-minute bars are complete at ``now`` (Taipei)."""
+def session_date(now, *, is_session, previous_session=None):
+    """Today's session once its 1-minute bars are final, else None.
+
+    Only the same afternoon/evening is fetched: a morning run never logs in
+    for the previous session, so the daily login budget stays for today.
+    previous_session is kept for call compatibility and not used."""
     today = now.date()
     if is_session(today) and now.time() >= TAIPEI_READY:
         return today
-    return previous_session(today)
+    return None
 
 
 def wanted_symbols(read_members=None, read_watches=None, read_prefs=None):
@@ -55,27 +59,29 @@ def wanted_symbols(read_members=None, read_watches=None, read_prefs=None):
 
 
 def missing(symbols, day, get_many):
+    """Symbols with no stored summary, or one that fails the structural checks."""
     keys = {minute.summary_key(day, s): s for s in symbols}
     found = {}
     items = list(keys)
     for offset in range(0, len(items), 80):
         found.update(get_many(items[offset:offset + 80]))
-    return [keys[k] for k in items if not found.get(k)]
+    return [keys[k] for k in items if not minute.complete(found.get(k), day)]
 
 
 def _context():
     from app.db import get_many, put_many, reserve_budget, init_db
-    from app.services.market_recommendations import is_session, target_day
+    from app.services.market_recommendations import is_session
     from app.services.freshness import local_now
     init_db()
     return {'get_many': get_many, 'put_many': put_many, 'reserve': reserve_budget,
-            'is_session': is_session, 'previous': lambda d: target_day(d, 'morning'),
-            'now': local_now}
+            'is_session': is_session, 'now': local_now}
 
 
 def check(ctx=None):
     ctx = ctx or _context()
-    day = session_date(ctx['now'](), is_session=ctx['is_session'], previous_session=ctx['previous'])
+    day = session_date(ctx['now'](), is_session=ctx['is_session'])
+    if day is None:
+        return {'needed': False, 'state': 'closed'}
     symbols = wanted_symbols()
     todo = missing(symbols, day.isoformat(), ctx['get_many'])
     return {'needed': bool(todo), 'symbols': len(symbols), 'missing': len(todo)}
@@ -89,15 +95,22 @@ def run(env=None, *, ctx=None, session_factory=None, symbols=None, clock=time.mo
     result = {'state': 'failed', 'symbols': 0, 'stored': 0, 'incomplete': 0, 'rejected_bars': 0}
     if env.get('GITHUB_RUN_ATTEMPT', '1') != '1':
         return {**result, 'state': 'refused', 'error': 'rerun_not_allowed'}
-    day = session_date(ctx['now'](), is_session=ctx['is_session'], previous_session=ctx['previous'])
+    day = session_date(ctx['now'](), is_session=ctx['is_session'])
+    if day is None:
+        return {**result, 'state': 'closed'}
     wanted = wanted_symbols() if symbols is None else symbols
-    todo = missing(wanted, day.isoformat(), ctx['get_many'])
-    result.update(symbols=len(wanted), missing=len(todo), session=day.isoformat())
+    all_missing = missing(wanted, day.isoformat(), ctx['get_many'])
+    todo = all_missing[:MAX_SYMBOLS]   # Cap after skipping finished symbols.
+    result.update(symbols=len(wanted), missing=len(all_missing), session=day.isoformat(), last_bar_times={})
     if not todo:
         return {**result, 'state': 'up_to_date'}
-    # Each run is one SPARK login, and the account has a daily login cap.
-    if not ctx['reserve'](f'spark:intraday:login:{ctx["now"]().date().isoformat()}', LOGINS_PER_DAY):
+    # Each run is one SPARK login. This job's own cap, then the account-wide
+    # budget shared with the live-quote watcher (spark_live).
+    from app.services import spark_live as sl
+    if not ctx['reserve'](f'spark:intraday:login:{day.isoformat()}', LOGINS_PER_DAY):
         return {**result, 'state': 'refused', 'error': 'daily_login_cap'}
+    if not ctx['reserve'](sl.account_login_key(day.isoformat()), sl.ACCOUNT_LOGINS_PER_DAY):
+        return {**result, 'state': 'refused', 'error': 'account_login_cap'}
     started = clock()
     log_dir = tempfile.mkdtemp(prefix='spark-log-')
     failures = []
@@ -114,6 +127,11 @@ def run(env=None, *, ctx=None, session_factory=None, symbols=None, clock=time.mo
                     # A failed query closes the SPARK session: let it end the run.
                     bars, rejected = session.kline(symbol, '1m', day, day)
                     result['rejected_bars'] += rejected
+                    # Time of day of the last bar (no symbol or price): shows how SPARK stamps the close.
+                    if bars:
+                        stamp = str(bars[-1].get('time', ''))[11:16]
+                        stamp = stamp if len(stamp) == 5 and stamp[2] == ':' and stamp.replace(':', '').isdigit() else 'other'
+                        result['last_bar_times'][stamp] = result['last_bar_times'].get(stamp, 0) + 1
                     summary = minute.summarize(bars, day.isoformat())
                     if summary is None:
                         result['incomplete'] += 1
@@ -121,7 +139,11 @@ def run(env=None, *, ctx=None, session_factory=None, symbols=None, clock=time.mo
                     summary['fetched_at'] = time.time()
                     ctx['put_many']({minute.summary_key(day.isoformat(), symbol): summary})
                     result['stored'] += 1
-        result['state'] = 'ok' if 'error' not in result else 'partial'
+        if not result['stored']:
+            result['state'] = 'failed'
+            result.setdefault('error', 'no_complete_session')
+        else:
+            result['state'] = 'ok' if 'error' not in result else 'partial'
     except ys.SparkError as exc:
         result['state'] = 'partial' if result['stored'] else 'failed'
         result['error'] = exc.code
@@ -150,7 +172,7 @@ def main(argv=None):
         if output:
             with open(output, 'a', encoding='utf-8') as handle:
                 handle.write(f"needed={'true' if result.get('needed') else 'false'}\n")
-        return 0
+        return 1 if 'error' in result else 0
     from jobs.spark_probe import silence_process
     result_fd = silence_process()
     try:
@@ -159,7 +181,7 @@ def main(argv=None):
         result = {'state': 'failed', 'error': type(exc).__name__}
     os.write(result_fd, (json.dumps(result, sort_keys=True) + '\n').encode())
     os.close(result_fd)
-    os._exit(0 if result.get('state') in ('ok', 'up_to_date') else 1)
+    os._exit(0 if result.get('state') in ('ok', 'up_to_date', 'closed') else 1)
 
 
 if __name__ == '__main__':

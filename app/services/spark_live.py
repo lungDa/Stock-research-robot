@@ -31,6 +31,9 @@ HEARTBEAT_STALE = 60
 CLOCK_SKEW = 60             # Render and the Actions runner clocks may differ a little.
 TICK_MAX_AGE = 300          # The quote itself must be from the last five minutes.
 LOGINS_PER_DAY = 5          # Hard cap checked by the watcher itself, before it logs in.
+# Account-wide SPARK logins per day, shared by every job that logs in
+# (spark_live up to 5, spark_intraday up to 2 after the close).
+ACCOUNT_LOGINS_PER_DAY = 7
 START_WAIT = 6 * 60         # After a dispatch, report "starting" this long, then "failed".
 DISPATCH_GAP = 10 * 60      # At most one dispatch per 10 minutes...
 DISPATCHES_PER_DAY = 4      # ...and four a day: each run is one SPARK login (the account has a daily login cap).
@@ -39,6 +42,10 @@ LAST_START = (13, 20)
 SESSION_OPEN = (9, 0)
 SESSION_END = (13, 35)
 LOG = logging.getLogger('uvicorn.error')  # Render shows only uvicorn's logger.
+
+
+def account_login_key(day_iso):
+    return f'spark:account:login:{day_iso}'
 
 
 def symbol(code, market):

@@ -43,15 +43,21 @@ def test_verification_needs_official_close_and_date():
     assert not minute.verified(s, '2026-12-15', None)
 
 
-def test_session_date_before_and_after_close():
-    prev = lambda d: d - timedelta(days=1)
+def test_session_date_only_same_day_after_close():
     open_day = lambda d: True
-    assert job.session_date(datetime(2026, 12, 15, 13, 0, tzinfo=TAIPEI), is_session=open_day,
-                            previous_session=prev) == date(2026, 12, 14)
-    assert job.session_date(datetime(2026, 12, 15, 13, 50, tzinfo=TAIPEI), is_session=open_day,
-                            previous_session=prev) == date(2026, 12, 15)
-    assert job.session_date(datetime(2026, 12, 15, 15, 0, tzinfo=TAIPEI), is_session=lambda d: False,
-                            previous_session=prev) == date(2026, 12, 14)
+    assert job.session_date(datetime(2026, 12, 15, 13, 0, tzinfo=TAIPEI), is_session=open_day) is None
+    assert job.session_date(datetime(2026, 12, 15, 13, 50, tzinfo=TAIPEI), is_session=open_day) == date(2026, 12, 15)
+    assert job.session_date(datetime(2026, 12, 15, 15, 0, tzinfo=TAIPEI), is_session=lambda d: False) is None
+
+
+def test_close_must_be_the_1330_auction_and_equal_official():
+    s = minute.summarize(bars(), '2026-12-15')
+    assert not minute.verified(s, '2026-12-15', 101.01)          # one tick off
+    assert minute.summarize(bars()[:-1], '2026-12-15') is None   # ends 13:29
+    no_midday = [b for b in bars() if not '12:55' <= b['time'][11:16] <= '13:00']
+    assert minute.summarize(no_midday, '2026-12-15') is None
+    assert not minute.complete({**s, 'last': '2026-12-15T13:29:00+08:00'}, '2026-12-15')
+    assert not minute.complete({**s, 'vwap': 999.0}, '2026-12-15')
 
 
 class FakeSession:
@@ -73,11 +79,23 @@ def ctx(stored, reserved):
     return {'get_many': lambda keys: {k: stored[k] for k in keys if k in stored},
             'put_many': lambda docs: stored.update(docs),
             'reserve': lambda key, cap: reserved.append((key, cap)) or True,
-            'is_session': lambda d: True, 'previous': lambda d: d - timedelta(days=1),
+            'is_session': lambda d: True,
             'now': lambda: datetime(2026, 12, 15, 14, 0, tzinfo=TAIPEI)}
 
 
 def test_run_stores_only_complete_summaries_and_prints_no_symbols(monkeypatch):
+    _fake_spark(monkeypatch)
+    stored, reserved = {}, []
+    result = job.run({}, ctx=ctx(stored, reserved), session_factory=FakeSession,
+                     symbols=['2330.TW', '6488.TWO'])
+    assert result['state'] == 'ok' and result['stored'] == 1 and result['incomplete'] == 1
+    assert list(stored) == ['intraday:minute:2026-12-15:2330.TW']
+    assert reserved == [('spark:intraday:login:2026-12-15', 2), ('spark:account:login:2026-12-15', 7)]
+    assert result['last_bar_times'] == {'13:30': 1, '10:40': 1}
+    assert 'TW' not in str({k: v for k, v in result.items() if k != 'session'})
+
+
+def _fake_spark(monkeypatch):
     from app.providers import yuanta_spark as ys
 
     @contextmanager
@@ -85,17 +103,43 @@ def test_run_stores_only_complete_summaries_and_prints_no_symbols(monkeypatch):
         yield '/tmp/none.pfx'
     monkeypatch.setattr(ys, 'pfx_from_env', pfx)
     monkeypatch.setattr(ys.SparkSettings, 'from_env', classmethod(lambda cls, env, pfx_path=None: object()))
-    stored, reserved = {}, []
-    result = job.run({}, ctx=ctx(stored, reserved), session_factory=FakeSession,
-                     symbols=['2330.TW', '6488.TWO'])
-    assert result['state'] == 'ok' and result['stored'] == 1 and result['incomplete'] == 1
-    assert list(stored) == ['intraday:minute:2026-12-15:2330.TW']
-    assert reserved == [('spark:intraday:login:2026-12-15', 2)]
-    assert 'TW' not in str({k: v for k, v in result.items() if k != 'session'})
+
+
+def test_run_with_no_complete_session_fails(monkeypatch):
+    _fake_spark(monkeypatch)
+    result = job.run({}, ctx=ctx({}, []), session_factory=FakeSession, symbols=['6488.TWO'])
+    assert result['state'] == 'failed' and result['error'] == 'no_complete_session'
+
+
+def test_cap_applies_after_skipping_finished_and_incomplete_summary_is_refetched(monkeypatch):
+    _fake_spark(monkeypatch)
+    monkeypatch.setattr(job, 'MAX_SYMBOLS', 1)
+    good = minute.summarize(bars(), '2026-12-15')
+    stored = {'intraday:minute:2026-12-15:1101.TW': good,
+              'intraday:minute:2026-12-15:2330.TW': {**good, 'last': '2026-12-15T13:29:00+08:00'}}
+    made = []
+    def factory(settings, log_dir=None):
+        made.append(FakeSession(settings))
+        return made[-1]
+    result = job.run({}, ctx=ctx(stored, []), session_factory=factory, symbols=['1101.TW', '2330.TW'])
+    assert result['missing'] == 1 and [c[0] for c in made[0].calls] == ['2330.TW']
+    assert minute.complete(stored['intraday:minute:2026-12-15:2330.TW'], '2026-12-15')
+
+
+def test_run_before_close_does_not_log_in():
+    c = ctx({}, [])
+    c['now'] = lambda: datetime(2026, 12, 15, 10, 0, tzinfo=TAIPEI)
+    assert job.run({}, ctx=c, symbols=['2330.TW'])['state'] == 'closed'
+
+
+def test_account_budget_refusal_stops_before_login():
+    c = ctx({}, [])
+    c['reserve'] = lambda key, cap: not key.startswith('spark:account:')
+    assert job.run({}, ctx=c, session_factory=None, symbols=['2330.TW'])['error'] == 'account_login_cap'
 
 
 def test_run_skips_login_when_up_to_date():
-    stored = {'intraday:minute:2026-12-15:2330.TW': {'bars': 270}}
+    stored = {'intraday:minute:2026-12-15:2330.TW': minute.summarize(bars(), '2026-12-15')}
     reserved = []
     result = job.run({}, ctx=ctx(stored, reserved), session_factory=None, symbols=['2330.TW'])
     assert result['state'] == 'up_to_date' and reserved == []
@@ -109,9 +153,11 @@ def test_report_ranks_intraday_only_with_verified_summary(monkeypatch):
     from app.day_trader import reporting
     from app import db
     s = minute.summarize(bars('2026-12-14'), '2026-12-14')
-    quotes = [{'symbol': '2330.TW', 'date': '2026-12-14', 'price': 101.0, 'rating': {'checks': []}},
-              {'symbol': '2317.TW', 'date': '2026-12-14', 'price': 99.0, 'rating': {'checks': []}}]
-    monkeypatch.setattr('app.services.watchlist.watches', lambda u: ['2330.TW', '2317.TW'])
+    official = {'source': '臺灣證券交易所 TWSE', 'price_basis': '未還原收盤價'}
+    quotes = [{'symbol': '2330.TW', 'date': '2026-12-14', 'price': 101.0, 'rating': {'checks': []}, **official},
+              {'symbol': '2317.TW', 'date': '2026-12-14', 'price': 99.0, 'rating': {'checks': []}, **official},
+              {'symbol': '2412.TW', 'date': '2026-12-14', 'price': 101.0, 'rating': {'checks': []}}]
+    monkeypatch.setattr('app.services.watchlist.watches', lambda u: ['2330.TW', '2317.TW', '2412.TW'])
     monkeypatch.setattr('app.services.research.quotes_for', lambda symbols: quotes)
     monkeypatch.setattr('app.services.multifactor.rated_many', lambda items, user: items)
     monkeypatch.setattr('app.services.freshness.market_usable', lambda q, *a: True)
@@ -119,5 +165,6 @@ def test_report_ranks_intraday_only_with_verified_summary(monkeypatch):
     monkeypatch.setattr(reporting, 'put', lambda *a: None)
     report = reporting.refresh_cached('alice', '2026-12-14')
     assert [r['symbol'] for r in report['rankings']['intraday']] == ['2330.TW']
-    assert report['skipped']['unverified_minute_bars'] == 1
+    # 2317: close differs; 2412: price has no official source.
+    assert report['skipped']['unverified_minute_bars'] == 2
     assert 'intraday' not in report['mode_status']

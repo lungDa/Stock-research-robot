@@ -22,6 +22,20 @@ def build_report(user, rows, as_of):
     return result
 
 
+# Fixed reason codes for the public job log; never the raw reason text.
+ADJUSTMENT_CODES={
+    '公司行動資料尚未涵蓋整段日線':'corporate_feed_not_covering',
+    '日線尚未涵蓋行情日':'history_not_at_target',
+    '歷史日線有缺口，等待月份回補':'history_gap',
+    '行情與日線收盤價不符':'close_mismatch',
+    '事件日期／前收盤價無法與日線核對':'event_unmatched',
+    '同日公司行動來源衝突，未重複套用係數':'event_conflict',
+    '還原後仍有未確認的大幅跳動':'residual_jump',
+    '沒有可還原的日線':'no_history',
+    '公司行動期間與前收盤已核對':'verified',
+}
+
+
 def _component(checks):
     """Use only complete, explicitly evaluated conditions; no missing-as-zero."""
     if not checks or any(type(c.get('passed')) is not bool for c in checks):
@@ -33,23 +47,57 @@ def _component(checks):
     return 100*sum(c['weight'] for c in checks if c['passed'])/sum(weights)
 
 
-def _target_day_quotes(quotes, symbols, user, target_date, snapshots, deadline):
-    """Replace cached quotes that are not dated target_date with the same
-    target-day market snapshot rows the Top 10 report ranks (stocks only).
+def official_closes(symbols, snapshots, target_date):
+    """Target-day official closes from the market snapshots, by symbol."""
+    from app.services.market_coverage import positive
+    closes={}
+    for symbol in symbols:
+        code,market=symbol.rsplit('.',1)
+        row=(snapshots or {}).get(market,{}).get(code)
+        if isinstance(row,dict) and row.get('date')==target_date and positive(row.get('close')):
+            closes[symbol]=row['close']
+    return closes
+
+
+def _target_day_quotes(quotes, symbols, user, target_date, snapshots, deadline, official=None):
+    """Use target-day official rows for the watchlist (stocks only).
 
     The cached quote moves to the next session during trading hours, so the
     11:30 report (previous session) and the 19:30 report (before the evening
-    refresh) would otherwise drop most of the watchlist as stale."""
+    refresh) would otherwise drop most of the watchlist as stale. A same-date
+    cached quote whose price differs from the official snapshot close is
+    rebuilt too. Quotes still missing daily technicals are rebuilt from the
+    official monthly caches."""
     from app.services.market_recommendations import collect
+    official=official_closes(symbols,snapshots,target_date) if official is None else official
     by_symbol={q['symbol']:q for q in quotes}
-    wanted=[s for s in symbols if (by_symbol.get(s) or {}).get('date')!=target_date]
-    if not wanted:return quotes,0
-    items,_=collect(wanted,snapshots,target_date,user,deadline)
-    for data,_rows in items:
-        if data.get('adjustment_status')!='verified':
-            data=_with_month_history(data,target_date)
-        by_symbol[data['symbol']]=data
-    return [by_symbol[s] for s in symbols if s in by_symbol],len(items)
+    def stale(s):
+        cached=by_symbol.get(s) or {}
+        return cached.get('date')!=target_date or (s in official and cached.get('price')!=official[s])
+    wanted=[s for s in symbols if stale(s)]
+    items=[]
+    if wanted:
+        items,_=collect(wanted,snapshots,target_date,user,deadline)
+        for data,_rows in items:
+            by_symbol[data['symbol']]=data
+    for symbol,data in list(by_symbol.items()):
+        if (data.get('date')==target_date and data.get('adjustment_status')!='verified'
+                and symbol.endswith(('.TW','.TWO')) and not stale(symbol)):
+            by_symbol[symbol]=_with_month_history(data,target_date)
+    return [by_symbol[s] for s in symbols if s in by_symbol and not stale(s)],len(items)
+
+
+def _continuous(rows, target_date):
+    """Every exchange session from the first row to target_date has a row."""
+    from datetime import date, timedelta
+    from app.services.market_recommendations import is_session
+    if not rows or rows[-1]['date']!=target_date:return False
+    have={r['date'] for r in rows}
+    day=date.fromisoformat(rows[0]['date']);end=date.fromisoformat(target_date)
+    while day<=end:
+        if is_session(day) and day.isoformat() not in have:return False
+        day+=timedelta(days=1)
+    return True
 
 
 def _with_month_history(data, target_date):
@@ -80,12 +128,23 @@ def _with_month_history(data, target_date):
             rows[target_date]={'date':target_date,'close':close,'volume':None}
         else:
             return data
-        rebuilt=build_result(symbol,sorted(rows.values(),key=lambda r:r['date']),data,[])
+        ordered=sorted(rows.values(),key=lambda r:r['date'])
+        if not _continuous(ordered[-60:],target_date):return data
+        rebuilt=build_result(symbol,ordered,data,[])
     except (ValueError,TypeError,KeyError,RuntimeError):
         return data
     candidate={**data,**{k:rebuilt[k] for k in ('ma20','ma60','history')},'technical_history_incomplete':False}
     from app.db import get
     return attach(candidate,get)
+
+
+def _official_close(quote, official):
+    """Official target-day close: the market snapshot, else an attributable cached close."""
+    if official is not None:
+        return official.get(quote['symbol'])
+    from app.services.market_coverage import cached_target_price
+    row=cached_target_price(quote['symbol'],quote.get('date'),quote)
+    return row['close'] if row else None
 
 
 def refresh_cached(user, target_date=None, *, snapshots=None, deadline=None):
@@ -101,9 +160,11 @@ def refresh_cached(user, target_date=None, *, snapshots=None, deadline=None):
     symbols=[s for s in watches(user) if s.endswith(('.TW','.TWO'))][:30]
     cached=quotes_for(symbols)
     rebuilt=0
+    official=None
     if target_date and snapshots is not None:
+        official=official_closes(symbols,snapshots,target_date)
         cached,rebuilt=_target_day_quotes(cached,symbols,user,target_date,snapshots,
-                                          deadline if deadline is not None else time.monotonic()+120)
+                                          deadline if deadline is not None else time.monotonic()+120,official)
     quotes=rated_many(cached,user)
     rows=[]
     skipped={'missing_quote':len(symbols)-len(quotes),'stale_quote':0,'rebuilt_from_snapshot':rebuilt,
@@ -113,6 +174,7 @@ def refresh_cached(user, target_date=None, *, snapshots=None, deadline=None):
     reasons={'adjustment':{},'missing_metric':{}}
     def bump(group,key):
         reasons[group][key]=reasons[group].get(key,0)+1
+    from app.services.multifactor import METRICS
     from app.db import get_many
     from app.day_trader import intraday as minute
     minute_keys=[minute.summary_key(q.get('date'),q['symbol']) for q in quotes]
@@ -128,14 +190,15 @@ def refresh_cached(user, target_date=None, *, snapshots=None, deadline=None):
         fundamental=_component([c for c in checks if c.get('metric') in ANNUAL|{'etf_yield','expense_pct'}])
         technical=_component([c for c in checks if c.get('metric') in {'price_ma20','ma20_ma60','volatility'}])
         if technical is None:
-            bump('adjustment',str(quote.get('adjustment_status'))+':'+str(quote.get('adjustment_reason') or '')[:40])
+            bump('adjustment',ADJUSTMENT_CODES.get(quote.get('adjustment_reason'),'other'))
         for c in checks:
-            if type(c.get('passed')) is not bool:bump('missing_metric',str(c.get('metric')))
+            if type(c.get('passed')) is not bool:
+                bump('missing_metric',c.get('metric') if c.get('metric') in METRICS else 'other')
         skipped['missing_fundamentals']+=int(fundamental is None)
         skipped['missing_daily_conditions']+=int(technical is None)
         session=minute_docs.get(minute.summary_key(quote['date'],quote['symbol']))
         minute_found+=int(bool(session))
-        intraday_ok=bool(session) and minute.verified(session,quote['date'],quote.get('price'))
+        intraday_ok=bool(session) and minute.verified(session,quote['date'],_official_close(quote,official))
         intraday_score=minute.score(session)[0] if intraday_ok else None
         skipped['missing_minute_bars']+=int(not session)
         skipped['unverified_minute_bars']+=int(bool(session) and not intraday_ok)

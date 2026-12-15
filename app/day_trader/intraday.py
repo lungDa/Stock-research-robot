@@ -15,9 +15,9 @@ SOURCE = 'yuanta_spark_1m'
 OPEN = time(9, 0)
 CLOSE = time(13, 30)
 MIDDAY = time(13, 0)
-LAST_BAR_FROM = time(13, 25)   # The closing auction prints at 13:30; allow a short gap.
+MIDDAY_FROM = time(12, 55)     # The 13:00 reference must come from a bar this late.
 MIN_BARS = 240                 # 270 one-minute bars in a full session.
-PRICE_TOLERANCE = 0.011        # Smallest Taiwan tick is 0.01.
+PRICE_TOLERANCE = 1e-6         # Float noise only: the close must equal the official close.
 
 # Each condition: (metric, label, weight). All weights are equal on purpose.
 CONDITIONS = (
@@ -51,7 +51,8 @@ def summarize(bars, session_date):
             return None
         picked.append((at, values, volume))
     picked.sort(key=lambda item: item[0])
-    if len(picked) < MIN_BARS or picked[-1][0].time() < LAST_BAR_FROM:
+    # The last bar must be the 13:30 closing auction.
+    if len(picked) < MIN_BARS or picked[-1][0].time() != CLOSE:
         return None
     if len({item[0] for item in picked}) != len(picked):
         return None
@@ -59,7 +60,7 @@ def summarize(bars, session_date):
     if volume <= 0:
         return None
     vwap = sum((v[1] + v[2] + v[3]) / 3 * vol for _, v, vol in picked) / volume
-    midday = [v[3] for at, v, _ in picked if at.time() <= MIDDAY]
+    midday = [v[3] for at, v, _ in picked if MIDDAY_FROM <= at.time() <= MIDDAY]
     if not midday:
         return None
     return {'source': SOURCE, 'date': session_date, 'bars': len(picked),
@@ -71,18 +72,36 @@ def summarize(bars, session_date):
 
 def verified(summary, session_date, official_close):
     """True when the summary is for session_date and ends on the official close."""
+    return complete(summary, session_date) and _finite(official_close) and isclose(
+        summary['close'], official_close, abs_tol=PRICE_TOLERANCE)
+
+
+def complete(summary, session_date):
+    """Structural checks of a stored summary (everything but the official close)."""
     if not isinstance(summary, dict) or summary.get('source') != SOURCE:
         return False
     if summary.get('date') != session_date or type(summary.get('bars')) is not int:
         return False
     if summary['bars'] < MIN_BARS:
         return False
+    try:
+        last = datetime.fromisoformat(summary['last'])
+        first = datetime.fromisoformat(summary['first'])
+    except (KeyError, TypeError, ValueError):
+        return False
+    if (last.date().isoformat() != session_date or last.time() != CLOSE
+            or first.date() != last.date() or not OPEN <= first.time() < MIDDAY):
+        return False
+    if type(summary.get('volume_raw')) is not int or summary['volume_raw'] <= 0:
+        return False
     keys = ('open', 'high', 'low', 'close', 'vwap', 'close_1300')
-    if not all(_finite(summary.get(k)) and summary[k] > 0 for k in keys) or not _finite(official_close):
+    if not all(_finite(summary.get(k)) and summary[k] > 0 for k in keys):
         return False
     if not summary['low'] <= min(summary['open'], summary['close']) <= max(summary['open'], summary['close']) <= summary['high']:
         return False
-    return isclose(summary['close'], official_close, abs_tol=PRICE_TOLERANCE)
+    if not summary['low'] <= summary['vwap'] <= summary['high'] or not summary['low'] <= summary['close_1300'] <= summary['high']:
+        return False
+    return True
 
 
 def score(summary):

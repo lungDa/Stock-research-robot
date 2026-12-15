@@ -52,6 +52,8 @@ def run(env=None, *, session_factory=ys.SparkSession, clock=time.time, sleep=tim
     # Every start is one SPARK login, and the account has a daily login cap: count before logging in.
     if not reserve(f'spark:live:login:{now.date().isoformat()}', sl.LOGINS_PER_DAY):
         return {**result, 'state': 'refused', 'error': 'daily_login_cap'}
+    if not reserve(sl.account_login_key(now.date().isoformat()), sl.ACCOUNT_LOGINS_PER_DAY):
+        return {**result, 'state': 'refused', 'error': 'account_login_cap'}
     started = clock()
     log_dir = tempfile.mkdtemp(prefix='spark-log-')
     failures = []

@@ -2,7 +2,9 @@ name: Yuanta SPARK intraday bars
 # After the Taiwan close, stores one session of 1-minute bars (summaries only)
 # for the four-mode report's 當沖 ranking. The first job only checks the
 # database; the SPARK job (one login) runs only when a summary is missing, and
-# the job itself caps logins at two per day. Read-only: places no orders.
+# the job itself caps logins at two per day plus an account-wide budget shared
+# with spark-live. It only fetches the same day's session, after 13:45 Taipei.
+# Read-only: places no orders.
 # Prints counts only, because this repository's Actions logs are public.
 on:
   schedule:
