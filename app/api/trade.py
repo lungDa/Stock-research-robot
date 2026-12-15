@@ -1,0 +1,460 @@
+"""LINE order card (LIFF form) and order intents. This router never sends an order.
+
+Flow: the LIFF page sends LINE's ID token -> /trade/session checks it with LINE
+and that it belongs to the one configured owner -> the page loads quotes and
+previews the order -> /trade/intents checks the order PIN and stores the
+intent as pending_review. A later, separate step executes intents.
+"""
+import asyncio
+import base64
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import time
+from datetime import date, datetime, timedelta
+from datetime import time as clock_time
+from zoneinfo import ZoneInfo
+from decimal import Decimal
+
+from fastapi import APIRouter, Header, HTTPException, Request
+from fastapi.responses import HTMLResponse
+
+from app.config import settings
+from app.db import acquire_lease, claim, get, put, release_lease, reserve_budget
+from app.services.freshness import local_now
+from app.services.trading_calendar import session as is_session
+from app.trading import order_intents as oi
+
+router = APIRouter(prefix='/trade')
+SESSION_SECONDS = 600
+CONFIRM_SECONDS = 300
+PIN_WINDOW = 900
+PIN_FAILURES = 5
+QUOTE_MAX_AGE_DAYS = 5
+ETF_CODE = re.compile(r'00[0-9]{2,4}[A-Z]?')
+STOCK_CODE = re.compile(r'[1-9][0-9]{3}')
+LIFF_ID = re.compile(r'[0-9]{6,12}-[A-Za-z0-9]{4,16}')
+MARKET_CLOSE = (13, 30)
+SESSIONS_PER_MINUTE = 6  # per source address
+SESSIONS_PER_MINUTE_ALL = 30  # protects LINE's verify endpoint
+
+
+def digest(value):
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+def config():
+    return {'liff_id': os.getenv('LIFF_ID', '').strip(),
+            'owner': os.getenv('TRADE_OWNER_LINE_ID', '').strip(),
+            'pin_hash': os.getenv('TRADE_PIN_HASH', '').strip(),
+            'max_notional': os.getenv('SPARK_MAX_NOTIONAL_PER_ORDER', '50000').strip()}
+
+
+def ready(cfg=None):
+    cfg = cfg or config()
+    return bool(LIFF_ID.fullmatch(cfg['liff_id']) and re.fullmatch(r'U[0-9a-f]{32}', cfg['owner']) and cfg['pin_hash']
+                and settings.login_channel_id)
+
+
+def ensure_ready():
+    if not ready():
+        raise HTTPException(503, 'LINE下單尚未設定')
+
+
+def verify_line_id_token(id_token):  # pragma: no cover - calls LINE
+    from app.api.line_login import line_json
+    return line_json('https://api.line.me/oauth2/v2.1/verify',
+                     {'id_token': id_token, 'client_id': settings.login_channel_id})
+
+
+def check_profile(profile, owner, now=None):
+    now = time.time() if now is None else now
+    if (not isinstance(profile, dict) or profile.get('iss') != 'https://access.line.me'
+            or str(profile.get('aud')) != settings.login_channel_id
+            or float(profile.get('exp', 0)) <= now or profile.get('sub') != owner):
+        raise HTTPException(403, '這個LINE帳號不能下單')
+
+
+def hash_pin(pin, salt=None, iterations=310_000):
+    salt = salt or secrets.token_bytes(16)
+    derived = hashlib.pbkdf2_hmac('sha256', pin.encode(), salt, iterations)
+    return f"pbkdf2_sha256${iterations}${base64.b64encode(salt).decode()}${base64.b64encode(derived).decode()}"
+
+
+def pin_matches(pin, stored):
+    try:
+        scheme, iterations, salt, expected = stored.split('$')
+        if scheme != 'pbkdf2_sha256':
+            return False
+        derived = hashlib.pbkdf2_hmac('sha256', pin.encode(), base64.b64decode(salt), int(iterations))
+        return hmac.compare_digest(derived, base64.b64decode(expected))
+    except (ValueError, TypeError):
+        return False
+
+
+async def body_json(request, limit=4096):
+    from app.api.line_login import body_json as read
+    if request.headers.get('content-type', '').split(';')[0].strip() != 'application/json':
+        raise HTTPException(415, '格式錯誤')
+    return await read(request, limit)
+
+
+def owner_from(authorization):
+    ensure_ready()
+    match = re.fullmatch(r'Bearer ([A-Za-z0-9_-]{32,128})', authorization or '')
+    if not match:
+        raise HTTPException(401, '請重新開啟下單卡片')
+    record = get('trade:session:' + digest(match.group(1)), {})
+    if record.get('expires', 0) < time.time() or record.get('owner') != config()['owner']:
+        raise HTTPException(401, '請重新開啟下單卡片')
+    return record['owner']
+
+
+def _is_session(day):
+    state = is_session(day, get)
+    if state is None:
+        raise HTTPException(503, '交易日曆未更新，暫時不能下單')
+    return state
+
+
+def sessions(now):
+    """(target session for a new order, the session before it), from the stored exchange calendar."""
+    day = now.date()
+    if (now.hour, now.minute) >= MARKET_CLOSE:
+        day += timedelta(days=1)
+    for _ in range(20):
+        if _is_session(day):
+            break
+        day += timedelta(days=1)
+    else:
+        raise HTTPException(503, '交易日曆無法確認')
+    previous = day - timedelta(days=1)
+    for _ in range(20):
+        if _is_session(previous):
+            return day, previous
+        previous -= timedelta(days=1)
+    raise HTTPException(503, '交易日曆無法確認')
+
+
+def lookup(code, now=None):
+    """Trusted reference for the form: the exact close of the session before the target session."""
+    from app.services.research import cached_quote
+    code = str(code or '').strip().upper()
+    if ETF_CODE.fullmatch(code):
+        kind = 'ETF'
+    elif STOCK_CODE.fullmatch(code):
+        kind = 'STOCK'
+    else:
+        raise HTTPException(400, '只支援上市櫃股票與ETF代號')
+    target, previous = sessions(now or local_now())
+    for suffix in ('.TW', '.TWO'):
+        data = cached_quote(code + suffix)
+        if data and data.get('price') is not None:
+            break
+    else:
+        raise HTTPException(404, '查無這檔股票的行情')
+    try:
+        quote_day = date.fromisoformat(str(data.get('date')))
+    except ValueError:
+        raise HTTPException(503, '行情日期無法確認')
+    if quote_day == previous:
+        close = data['price']
+    elif quote_day == target:
+        rows = [row for row in data.get('history') or [] if str(row.get('date')) == previous.isoformat()]
+        if not rows:
+            raise HTTPException(503, '找不到前一交易日收盤價')
+        close = rows[-1].get('close')
+    else:
+        raise HTTPException(503, '行情尚未更新到前一交易日，暫時不能下單')
+    try:
+        close = Decimal(str(close))
+    except ArithmeticError:
+        raise HTTPException(503, '前一交易日收盤價無效')
+    if not close.is_finite() or close <= 0:
+        raise HTTPException(503, '前一交易日收盤價無效')
+    return oi.Reference(code, kind, close, target), data
+
+
+FINMIND_DAILY_CAP = 100  # Shared daily FinMind budget; background jobs stop at a lower cap.
+
+
+def _price(value):
+    try:
+        number = Decimal(str(value))
+    except ArithmeticError:
+        return None
+    return number if number.is_finite() and number > 0 else None
+
+
+def year_range(code, until):
+    """Highest high and lowest low of the 365 days up to `until` (not adjusted for dividends).
+
+    One FinMind request per symbol per session, cached; None when unavailable. Never blocks the quote.
+    """
+    key = f'trade:range:{code}:{until.isoformat()}'
+    cached = get(key)
+    if cached and (cached.get('state') == 'ok' or cached.get('retry_at', 0) > time.time()):
+        return cached if cached.get('state') == 'ok' else None
+    token = os.getenv('FINMIND_TOKEN', '').strip()
+    if not token or time.time() < get('annual:source:finmind', {}).get('next_attempt', 0):
+        return None
+    start = until - timedelta(days=364)  # 365 calendar days including both ends.
+    result = {'state': 'unavailable', 'retry_at': time.time() + 3600}
+    lock = acquire_lease(key + ':lock', 15)
+    if not lock:
+        return None  # Another request is fetching it right now.
+    try:
+        cached = get(key)
+        if cached and (cached.get('state') == 'ok' or cached.get('retry_at', 0) > time.time()):
+            return cached if cached.get('state') == 'ok' else None
+        if not reserve_budget('finmind:' + local_now().date().isoformat(), FINMIND_DAILY_CAP):
+            return None
+        return _fetch_year_range(code, start, until, token, key, result)
+    finally:
+        release_lease(key + ':lock', lock)
+
+
+def _fetch_year_range(code, start, until, token, key, result):
+    from app.providers.annual_free import FINMIND
+    from app.providers.bounded_http import fetch_json
+    try:
+        payload = fetch_json(FINMIND, {'dataset': 'TaiwanStockPrice', 'data_id': code, 'start_date': str(start),
+                                       'end_date': str(until)},
+                             headers={'Authorization': 'Bearer ' + token}, max_bytes=262144, seconds=6)
+        rows = []
+        if isinstance(payload, dict) and payload.get('status') == 200 and isinstance(payload.get('data'), list):
+            for row in payload['data']:
+                if not isinstance(row, dict) or str(row.get('stock_id')) != code:
+                    continue
+                high, low = _price(row.get('max')), _price(row.get('min'))
+                day = str(row.get('date', ''))
+                if high and low and low <= high and str(start) <= day <= str(until):
+                    rows.append((day, high, low))
+        if len(rows) >= 120 and max(r[0] for r in rows) == str(until):  # Need most of the year and the latest session.
+            top = max(rows, key=lambda r: (r[1], r[0]))
+            bottom = min(rows, key=lambda r: (r[2], r[0]))
+            result = {'state': 'ok', 'from': min(r[0] for r in rows), 'to': str(until), 'sessions': len(rows),
+                      'high': f'{top[1]:.2f}', 'high_date': top[0], 'low': f'{bottom[2]:.2f}', 'low_date': bottom[0]}
+    except Exception:
+        pass  # Never log the request; the card just shows the range as unavailable.
+    put(key, result)
+    return result if result['state'] == 'ok' else None
+
+
+def session_close(day):
+    """Epoch seconds of 13:30 Taipei on the target session; triggers end there."""
+    return datetime.combine(date.fromisoformat(day), clock_time(*MARKET_CLOSE),
+                            tzinfo=ZoneInfo('Asia/Taipei')).timestamp()
+
+
+def _max_notional():
+    try:
+        value = Decimal(config()['max_notional'])
+    except ArithmeticError:
+        value = Decimal('0')
+    if not value.is_finite() or value <= 0:
+        raise HTTPException(503, '下單上限設定錯誤')
+    return value
+
+
+@router.post('/session')
+async def session(request: Request):
+    ensure_ready()
+    data = await body_json(request)
+    token = data.get('id_token')
+    if not isinstance(token, str) or not 20 <= len(token) <= 4096:
+        raise HTTPException(400, '格式錯誤')
+    minute = str(int(time.time() // 60))
+    host = request.client.host if request.client else 'unknown'
+    if not reserve_budget(f'trade:session-rate:{digest(host)}:{minute}', SESSIONS_PER_MINUTE) \
+            or not reserve_budget('trade:session-rate:all:' + minute, SESSIONS_PER_MINUTE_ALL):
+        raise HTTPException(429, '開啟太頻繁，請稍後再試')
+    try:
+        profile = await asyncio.to_thread(verify_line_id_token, token)
+    except Exception:
+        raise HTTPException(502, 'LINE驗證暫未完成，請重新開啟')  # Never log the token.
+    owner = config()['owner']
+    check_profile(profile, owner)
+    value = secrets.token_urlsafe(32)
+    put('trade:session:' + digest(value), {'owner': owner, 'expires': time.time() + SESSION_SECONDS})
+    return {'session': value, 'expires_in': SESSION_SECONDS}
+
+
+@router.get('/quote/{code}')
+def quote(code: str, authorization: str = Header(default='')):
+    owner_from(authorization)
+    reference, data = lookup(code)
+    down, up = oi.price_band(reference)
+    _, previous = sessions(local_now())
+    span = year_range(reference.symbol, previous)
+    return {'year_range': None if span is None else {k: span[k] for k in ('high', 'high_date', 'low', 'low_date', 'from', 'to')},
+            'code': reference.symbol, 'name': data.get('name', ''), 'price': data.get('price'),
+            'date': data.get('date'), 'realtime': False, 'reference_close': f'{reference.close:.2f}',
+            'band': [f'{down:.2f}', f'{up:.2f}']}
+
+
+FORM_FIELDS = ('symbol', 'buy_price', 'sell_price', 'quantity_mode', 'quantity')
+
+
+def _form_fields(data):
+    return {key: str(data.get(key, ''))[:32] for key in FORM_FIELDS}
+
+
+def _build(data):
+    reference, _ = lookup(data.get('symbol'))
+    try:
+        return oi.build(data, reference, max_notional=_max_notional())
+    except oi.IntentRejected as exc:
+        raise HTTPException(422, exc.code)
+
+
+@router.post('/preview')
+async def preview(request: Request, authorization: str = Header(default='')):
+    owner = owner_from(authorization)
+    data = await body_json(request)
+    intent = _build(data)
+    nonce = secrets.token_urlsafe(32)
+    put('trade:confirm:' + digest(nonce), {'owner': owner, 'form': _form_fields(data), 'intent': intent,
+                                           'fingerprint': oi.fingerprint(intent),
+                                           'expires': time.time() + CONFIRM_SECONDS})
+    return {'intent': intent, 'confirm': nonce, 'expires_in': CONFIRM_SECONDS}
+
+
+def reserve_pin_attempt(owner):
+    """Atomically take one of PIN_FAILURES slots for PIN_WINDOW seconds (a rolling window).
+
+    The slot is taken before the PIN is checked, so parallel guesses cannot pass
+    the limit. A correct PIN gives its slot back; a wrong one keeps it until it expires.
+    """
+    for i in range(PIN_FAILURES):
+        key = f'trade:pin-attempt:{digest(owner)}:{i}'
+        token = acquire_lease(key, PIN_WINDOW)
+        if token:
+            return key, token
+    return None
+
+
+@router.post('/intents')
+async def create_intent(request: Request, authorization: str = Header(default='')):
+    owner = owner_from(authorization)
+    data = await body_json(request)
+    nonce, pin = data.get('confirm'), data.get('pin')
+    if not isinstance(nonce, str) or not re.fullmatch(r'[A-Za-z0-9_-]{32,128}', nonce) \
+            or not isinstance(pin, str) or not re.fullmatch(r'[0-9]{6,12}', pin):
+        raise HTTPException(400, '格式錯誤')
+    slot = reserve_pin_attempt(owner)
+    if slot is None:
+        raise HTTPException(429, '下單密碼錯誤次數過多，請15分鐘後再試')
+    if not await asyncio.to_thread(pin_matches, pin, config()['pin_hash']):
+        raise HTTPException(403, '下單密碼錯誤')  # The slot stays taken for PIN_WINDOW.
+    release_lease(*slot)
+    record = get('trade:confirm:' + digest(nonce), {})
+    if record.get('owner') != owner or record.get('expires', 0) < time.time() \
+            or record.get('fingerprint') != oi.fingerprint(record.get('intent') or {}):
+        raise HTTPException(410, '確認已過期，請重新預覽')
+    # Rebuild from the same form with today's session and reference: a new session,
+    # a changed close or a changed cap all invalidate the confirmation.
+    try:
+        current = _build(record.get('form') or {})
+    except HTTPException:
+        raise HTTPException(410, '行情或交易日已變動，請重新預覽')
+    if oi.fingerprint(current) != record['fingerprint']:
+        raise HTTPException(410, '行情或交易日已變動，請重新預覽')
+    intent_id = digest(nonce)[:20]
+    stored = {'id': intent_id, 'owner': owner, 'status': 'pending_review', 'intent': record['intent'],
+              'fingerprint': record['fingerprint'], 'created_at': time.time(),
+              'valid_session': record['intent']['session'], 'expires_at': session_close(record['intent']['session'])}
+    if not claim('trade:intent:' + intent_id, stored):
+        existing = get('trade:intent:' + intent_id, {})
+        if existing.get('fingerprint') != record['fingerprint']:
+            raise HTTPException(409, '確認碼已使用')
+    return {'id': intent_id, 'status': 'pending_review'}
+
+
+@router.get('/form', response_class=HTMLResponse)
+def form():
+    ensure_ready()
+    nonce = secrets.token_urlsafe(18)
+    # ready() already limits LIFF_ID to [0-9A-Za-z-]; escaping '<' keeps the JSON inert in <script> anyway.
+    liff_id = json.dumps(config()['liff_id']).replace('<', '\\u003c')
+    page = FORM_HTML.replace('__LIFF_ID__', liff_id).replace('__NONCE__', nonce)
+    return HTMLResponse(page, headers={
+        'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer', 'X-Content-Type-Options': 'nosniff',
+        'Content-Security-Policy': f"default-src 'none'; script-src 'nonce-{nonce}' https://static.line-scdn.net; "
+                                   "connect-src 'self' https://*.line.me https://*.line-apps.com; "
+                                   "style-src 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; "
+                                   "base-uri 'none'; form-action 'none'"})
+
+
+FORM_HTML = r"""<!DOCTYPE html>
+<html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>下單</title>
+<style>
+body{font-family:system-ui,sans-serif;margin:0;padding:16px;background:#f6f7f9;color:#1d2330}
+.card{background:#fff;border-radius:14px;padding:16px;box-shadow:0 1px 4px rgba(0,0,0,.08);max-width:420px;margin:auto}
+label{display:block;font-size:13px;color:#5b6270;margin:12px 0 4px}
+input,select{width:100%;box-sizing:border-box;font-size:17px;padding:10px;border:1px solid #d4d8df;border-radius:10px}
+.row{display:flex;gap:8px}.row>*{flex:1}
+.quote{margin-top:8px;font-size:14px;color:#5b6270}.price{font-size:26px;font-weight:600;color:#1d2330}
+button{width:100%;margin-top:16px;font-size:17px;padding:12px;border:0;border-radius:10px;background:#06c755;color:#fff}
+button:disabled{background:#b8c0cc}.err{color:#c62828;font-size:14px;margin-top:8px;min-height:18px}
+.sum{background:#f1f8f4;border-radius:10px;padding:10px;font-size:14px;margin-top:12px;display:none}
+</style></head><body><div class="card">
+<label for="code">股票代號</label><input id="code" inputmode="numeric" maxlength="7" placeholder="例如 2330" autocomplete="off">
+<div class="quote" id="quote">輸入代號後顯示股價</div>
+<div class="row"><div><label for="buy">下限買入價</label><input id="buy" inputmode="decimal"></div>
+<div><label for="sell">上限賣出價</label><input id="sell" inputmode="decimal"></div></div>
+<div class="row"><div><label for="mode">數量單位</label><select id="mode"><option value="shares">股數</option><option value="amount">金額（元）</option></select></div>
+<div><label for="qty">數量</label><input id="qty" inputmode="numeric"></div></div>
+<button id="preview" disabled>預覽</button>
+<div class="sum" id="sum"></div>
+<div id="pinbox" style="display:none"><label for="pin">下單密碼</label><input id="pin" type="password" inputmode="numeric" maxlength="12" autocomplete="off">
+<button id="confirm">確認送出</button></div>
+<div class="err" id="err"></div>
+</div>
+<script nonce="__NONCE__" src="https://static.line-scdn.net/liff/edge/2/sdk.js"></script>
+<script nonce="__NONCE__">
+const LIFF_ID=__LIFF_ID__;let session="",confirmToken="";
+const $=id=>document.getElementById(id);
+const err=t=>{$("err").textContent=t||""};
+const CODES={sell_must_exceed_buy:"賣出價要高於買入價",sell_outside_band:"賣出價超出漲跌停範圍",off_tick_grid:"價格不符合升降單位",buy_outside_band:"買入價超出漲跌停範圍",
+ invalid_price:"價格格式錯誤",quantity_too_small:"數量太少，換算不到1股",invalid_quantity:"數量格式錯誤",invalid_amount:"金額格式錯誤",
+ over_notional_per_order:"超過單筆金額上限",invalid_symbol:"股票代號錯誤",unsupported_instrument:"不支援這類商品"};
+async function api(path,opt={}){opt.headers=Object.assign({"Content-Type":"application/json"},opt.headers||{});
+ if(session)opt.headers.Authorization="Bearer "+session;const r=await fetch(path,opt);let d={};try{d=await r.json()}catch(e){}
+ if(!r.ok)throw new Error(CODES[d.detail]||d.detail||"暫時無法處理");return d}
+async function start(){try{await liff.init({liffId:LIFF_ID});if(!liff.isLoggedIn()){liff.login();return}
+ const d=await api("/trade/session",{method:"POST",body:JSON.stringify({id_token:liff.getIDToken()})});session=d.session;$("preview").disabled=false;if($("code").value.trim())loadQuote()}
+ catch(e){err(e.message)}}
+let timer,quoteSeq=0,previewSeq=0;
+function resetPreview(){previewSeq++;confirmToken="";$("pin").value="";$("pinbox").style.display="none";$("sum").style.display="none"}
+for(const id of ["code","buy","sell","mode","qty"]){$(id).addEventListener("input",resetPreview);$(id).addEventListener("change",resetPreview)}
+$("code").addEventListener("input",()=>{clearTimeout(timer);quoteSeq++;timer=setTimeout(loadQuote,400)});
+async function loadQuote(){const seq=++quoteSeq,c=$("code").value.trim();
+ if(!session){$("quote").textContent="驗證中，請稍候";return}
+ if(!/^[0-9]{4,6}[A-Za-z]?$/.test(c)){$("quote").textContent="輸入代號後顯示股價";return}
+ try{const q=await api("/trade/quote/"+encodeURIComponent(c));if(seq!==quoteSeq)return;$("quote").textContent="";
+  const n=document.createElement("div");n.textContent=q.name+"（"+q.code+"）";const p=document.createElement("div");p.className="price";p.textContent=Number(q.price).toFixed(2);
+  const m=document.createElement("div");m.textContent="行情日 "+q.date+"（非即時）｜參考價 "+q.reference_close+"｜漲停 "+q.band[1]+"｜跌停 "+q.band[0];const y=document.createElement("div");
+  y.textContent=q.year_range?("近1年（未還原權息）最高 "+q.year_range.high+"（"+q.year_range.high_date+"）｜最低 "+q.year_range.low+"（"+q.year_range.low_date+"）"):"近1年高低價暫無資料";
+  $("quote").append(n,p,m,y)}
+ catch(e){if(seq===quoteSeq)$("quote").textContent=e.message}}
+$("preview").addEventListener("click",async()=>{err("");resetPreview();const seq=previewSeq;
+ try{const d=await api("/trade/preview",{method:"POST",body:JSON.stringify({symbol:$("code").value.trim(),buy_price:$("buy").value.trim(),
+  sell_price:$("sell").value.trim(),quantity_mode:$("mode").value,quantity:$("qty").value.trim()})});if(seq!==previewSeq)return;
+  confirmToken=d.confirm;const i=d.intent;
+  const legs=i.legs.map(l=>(l.board==="regular"?"一般盤 ":"盤中零股 ")+l.shares+" 股").join("、");
+  $("sum").textContent=`${i.symbol} 跌到 ${i.buy_price} 才送買單，買 ${i.shares} 股（約 ${Number(i.notional).toLocaleString()} 元，${legs}），買進成交後，漲到 ${i.sell_price} 才送賣單。僅限 ${i.session} 當日有效。`;
+  $("sum").style.display="block";$("pinbox").style.display="block"}catch(e){if(seq===previewSeq)err(e.message)}});
+const FIELDS=["code","buy","sell","mode","qty","preview","confirm"];
+function lock(on){for(const id of FIELDS)$(id).disabled=on}
+$("confirm").addEventListener("click",async()=>{err("");const token=confirmToken,pin=$("pin").value;$("pin").value="";
+ if(!token){err("請先預覽");return}lock(true);  // No edits or new previews until this answer is in.
+ try{const d=await api("/trade/intents",{method:"POST",body:JSON.stringify({confirm:token,pin:pin})});
+  confirmToken="";$("sum").textContent="已收到，待送出（編號 "+d.id+"）";$("pinbox").style.display="none"}
+ catch(e){err(e.message)}finally{lock(false)}});
+start();
+</script></body></html>"""

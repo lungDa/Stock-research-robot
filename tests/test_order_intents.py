@@ -1,0 +1,78 @@
+from datetime import date
+from decimal import Decimal
+
+import pytest
+
+from app.trading import order_intents as oi
+
+DAY = date(2026, 12, 15)
+REF = oi.Reference("2330", "STOCK", Decimal("950"), DAY)
+CAP = Decimal("3000000")
+
+
+def form(**kw):
+    base = {"symbol": "2330", "buy_price": "940", "sell_price": "990", "quantity_mode": "shares", "quantity": "1000"}
+    base.update(kw)
+    return base
+
+
+def rejected(code, f, ref=REF, cap=CAP):
+    with pytest.raises(oi.IntentRejected) as caught:
+        oi.build(f, ref, max_notional=cap)
+    assert caught.value.code == code
+
+
+def test_band_on_tick_grid():
+    assert oi.price_band(REF) == (Decimal("855"), Decimal("1045"))
+    assert oi.price_band(oi.Reference("0050", "ETF", Decimal("45.33"), DAY)) == (Decimal("40.80"), Decimal("49.86"))
+
+
+@pytest.mark.parametrize("shares,legs", [
+    (999, [{"board": "odd", "shares": 999}]),
+    (1000, [{"board": "regular", "shares": 1000}]),
+    (1001, [{"board": "regular", "shares": 1000}, {"board": "odd", "shares": 1}]),
+    (2350, [{"board": "regular", "shares": 2000}, {"board": "odd", "shares": 350}]),
+])
+def test_legs(shares, legs):
+    assert oi.legs(shares) == legs
+    intent = oi.build(form(quantity=str(shares)), REF, max_notional=CAP)
+    assert intent["legs"] == legs and sum(l["shares"] for l in intent["legs"]) == shares
+
+
+def test_amount_mode_rounds_down():
+    intent = oi.build(form(quantity_mode="amount", quantity="100000"), REF, max_notional=CAP)
+    assert intent["shares"] == 106 and intent["notional"] == "99640.00"
+    rejected("quantity_too_small", form(quantity_mode="amount", quantity="500"))
+
+
+@pytest.mark.parametrize("kw,code", [
+    (dict(symbol="2330.TW"), "invalid_symbol"),
+    (dict(symbol="2317"), "invalid_symbol"),
+    (dict(buy_price="990", sell_price="940"), "sell_must_exceed_buy"),
+    (dict(buy_price="940", sell_price="940"), "sell_must_exceed_buy"),
+    (dict(buy_price="940.5"), "off_tick_grid"),
+    (dict(sell_price="990.5"), "off_tick_grid"),
+    (dict(buy_price="850"), "buy_outside_band"),
+    (dict(sell_price="1050"), "sell_outside_band"),
+    (dict(buy_price="abc"), "invalid_price"),
+    (dict(buy_price="NaN"), "invalid_price"),
+    (dict(buy_price="-1"), "invalid_price"),
+    (dict(quantity="0"), "quantity_too_small"),
+    (dict(quantity="1.5"), "invalid_quantity"),
+    (dict(quantity="-5"), "invalid_quantity"),
+    (dict(quantity="99999999"), "invalid_quantity"),
+    (dict(quantity_mode="lots"), "invalid_quantity_mode"),
+    (dict(quantity_mode="amount", quantity="abc"), "invalid_amount"),
+])
+def test_rejections(kw, code):
+    rejected(code, form(**kw))
+
+
+def test_caps_and_fingerprint():
+    rejected("over_notional_per_order", form(quantity="4000"))
+    a = oi.build(form(), REF, max_notional=CAP)
+    b = oi.build(form(), REF, max_notional=CAP)
+    c = oi.build(form(quantity="2000"), REF, max_notional=CAP)
+    assert oi.fingerprint(a) == oi.fingerprint(b) != oi.fingerprint(c)
+    rejected("unsupported_instrument", form(), ref=oi.Reference("2330", "WARRANT", Decimal("950"), DAY))
+    rejected("invalid_form", None)
