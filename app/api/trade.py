@@ -10,6 +10,7 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 import secrets
@@ -220,59 +221,84 @@ def _price(value):
     return number if number.is_finite() and number > 0 else None
 
 
+RANGE_RETRY = 600
+RANGE_REASONS = {  # Fixed phrases only: shown on the card and logged, never upstream text.
+    'no_token': '伺服器未設定 FinMind', 'cooldown': 'FinMind 額度暫停中', 'budget': '今日 FinMind 額度已用完',
+    'busy': '查詢中，請稍後重開', 'http': 'FinMind 連線失敗', 'status': 'FinMind 拒絕查詢',
+    'short': 'FinMind 資料不足一年', 'not_latest': 'FinMind 尚未更新到前一交易日'}
+
+
+def _range_result(code, reason, status=None):
+    logging.getLogger(__name__).warning('trade_year_range code=%s reason=%s status=%s', code, reason, status)
+    return {'state': 'unavailable', 'reason': reason, 'retry_at': time.time() + RANGE_RETRY}
+
+
 def year_range(code, until):
     """Highest high and lowest low of the 365 days up to `until` (not adjusted for dividends).
 
-    One FinMind request per symbol per session, cached; None when unavailable. Never blocks the quote.
+    One FinMind request per symbol per session, cached. Returns the cached record:
+    state 'ok' with the range, or 'unavailable' with a fixed reason code. Never blocks the quote.
     """
     key = f'trade:range:{code}:{until.isoformat()}'
     cached = get(key)
     if cached and (cached.get('state') == 'ok' or cached.get('retry_at', 0) > time.time()):
-        return cached if cached.get('state') == 'ok' else None
+        return cached
     token = os.getenv('FINMIND_TOKEN', '').strip()
-    if not token or time.time() < get('annual:source:finmind', {}).get('next_attempt', 0):
-        return None
+    if not token:
+        return _range_result(code, 'no_token')
+    if time.time() < get('annual:source:finmind', {}).get('next_attempt', 0):
+        return _range_result(code, 'cooldown')
     start = until - timedelta(days=364)  # 365 calendar days including both ends.
-    result = {'state': 'unavailable', 'retry_at': time.time() + 3600}
     lock = acquire_lease(key + ':lock', 15)
     if not lock:
-        return None  # Another request is fetching it right now.
+        # Transient: another request holds the fetch. Not cached or logged; no_token and
+        # cooldown are not cached either, since they are cheap local checks.
+        return {'state': 'unavailable', 'reason': 'busy'}
     try:
         cached = get(key)
         if cached and (cached.get('state') == 'ok' or cached.get('retry_at', 0) > time.time()):
-            return cached if cached.get('state') == 'ok' else None
+            return cached
         if not reserve_budget('finmind:' + local_now().date().isoformat(), FINMIND_DAILY_CAP):
-            return None
-        return _fetch_year_range(code, start, until, token, key, result)
+            result = _range_result(code, 'budget')
+        else:
+            result = _fetch_year_range(code, start, until, token)
+        put(key, result)
+        return result
     finally:
         release_lease(key + ':lock', lock)
 
 
-def _fetch_year_range(code, start, until, token, key, result):
+def _fetch_year_range(code, start, until, token):
     from app.providers.annual_free import FINMIND
     from app.providers.bounded_http import fetch_json
     try:
         payload = fetch_json(FINMIND, {'dataset': 'TaiwanStockPrice', 'data_id': code, 'start_date': str(start),
                                        'end_date': str(until)},
                              headers={'Authorization': 'Bearer ' + token}, max_bytes=262144, seconds=6)
-        rows = []
-        if isinstance(payload, dict) and payload.get('status') == 200 and isinstance(payload.get('data'), list):
-            for row in payload['data']:
-                if not isinstance(row, dict) or str(row.get('stock_id')) != code:
-                    continue
-                high, low = _price(row.get('max')), _price(row.get('min'))
-                day = str(row.get('date', ''))
-                if high and low and low <= high and str(start) <= day <= str(until):
-                    rows.append((day, high, low))
-        if len(rows) >= 120 and max(r[0] for r in rows) == str(until):  # Need most of the year and the latest session.
-            top = max(rows, key=lambda r: (r[1], r[0]))
-            bottom = min(rows, key=lambda r: (r[2], r[0]))
-            result = {'state': 'ok', 'from': min(r[0] for r in rows), 'to': str(until), 'sessions': len(rows),
-                      'high': f'{top[1]:.2f}', 'high_date': top[0], 'low': f'{bottom[2]:.2f}', 'low_date': bottom[0]}
-    except Exception:
-        pass  # Never log the request; the card just shows the range as unavailable.
-    put(key, result)
-    return result if result['state'] == 'ok' else None
+    except Exception as exc:
+        return _range_result(code, 'http', type(exc).__name__)  # Exception type only, never its text.
+    status = payload.get('status') if isinstance(payload, dict) else None
+    if status != 200 or not isinstance(payload.get('data'), list):
+        return _range_result(code, 'status', status if isinstance(status, int) else None)
+    rows = []
+    for row in payload['data']:
+        if not isinstance(row, dict) or str(row.get('stock_id')) != code:
+            continue
+        high, low = _price(row.get('max')), _price(row.get('min'))
+        try:
+            day = date.fromisoformat(str(row.get('date', '')))
+        except ValueError:
+            continue
+        if high and low and low <= high and start <= day <= until:
+            rows.append((day.isoformat(), high, low))  # Canonical text only, safe to log.
+    if len(rows) < 120:  # Need most of the year.
+        return _range_result(code, 'short', len(rows))
+    if max(r[0] for r in rows) != str(until):
+        return _range_result(code, 'not_latest', max(r[0] for r in rows))
+    top = max(rows, key=lambda r: (r[1], r[0]))
+    bottom = min(rows, key=lambda r: (r[2], r[0]))
+    return {'state': 'ok', 'from': min(r[0] for r in rows), 'to': str(until), 'sessions': len(rows),
+            'high': f'{top[1]:.2f}', 'high_date': top[0], 'low': f'{bottom[2]:.2f}', 'low_date': bottom[0]}
 
 
 def session_close(day):
@@ -321,7 +347,9 @@ def quote(code: str, authorization: str = Header(default='')):
     down, up = oi.price_band(reference)
     _, previous = sessions(local_now())
     span = year_range(reference.symbol, previous)
-    return {'year_range': None if span is None else {k: span[k] for k in ('high', 'high_date', 'low', 'low_date', 'from', 'to')},
+    ok = span.get('state') == 'ok'
+    return {'year_range': {k: span[k] for k in ('high', 'high_date', 'low', 'low_date', 'from', 'to')} if ok else None,
+            'year_range_note': None if ok else RANGE_REASONS.get(span.get('reason'), '暫無資料'),
             'code': reference.symbol, 'name': data.get('name', ''), 'price': data.get('price'),
             'date': data.get('date'), 'realtime': False, 'reference_close': f'{reference.close:.2f}',
             'band': [f'{down:.2f}', f'{up:.2f}']}
@@ -471,7 +499,7 @@ async function loadQuote(){const seq=++quoteSeq,c=$("code").value.trim();
  try{const q=await api("/trade/quote/"+encodeURIComponent(c));if(seq!==quoteSeq)return;$("quote").textContent="";
   const n=document.createElement("div");n.textContent=q.name+"（"+q.code+"）";const p=document.createElement("div");p.className="price";p.textContent=Number(q.price).toFixed(2);
   const m=document.createElement("div");m.textContent="行情日 "+q.date+"（非即時）｜參考價 "+q.reference_close+"｜漲停 "+q.band[1]+"｜跌停 "+q.band[0];const y=document.createElement("div");
-  y.textContent=q.year_range?("近1年（未還原權息）最高 "+q.year_range.high+"（"+q.year_range.high_date+"）｜最低 "+q.year_range.low+"（"+q.year_range.low_date+"）"):"近1年高低價暫無資料";
+  y.textContent=q.year_range?("近1年（未還原權息）最高 "+q.year_range.high+"（"+q.year_range.high_date+"）｜最低 "+q.year_range.low+"（"+q.year_range.low_date+"）"):"近1年高低價暫無資料（"+(q.year_range_note||"原因不明")+"）";
   $("quote").append(n,p,m,y)}
  catch(e){if(seq===quoteSeq)$("quote").textContent=e.message}}
 $("preview").addEventListener("click",async()=>{err("");resetPreview();const seq=previewSeq;
