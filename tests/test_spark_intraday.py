@@ -222,3 +222,13 @@ def test_vwap_kept_at_full_precision_for_the_close_vwap_check():
     s = minute.summarize(session, '2026-12-15')
     assert s['vwap'] > 9.0
     assert {c['metric']: c['passed'] for c in minute.score(s)[1]}['close_vwap'] is False
+
+
+def test_vwap_float_noise_neither_passes_a_real_gap_nor_rejects_a_flat_session():
+    s = {'open': 9.0, 'low': 9.0, 'high': 9.01, 'close': 9.0, 'vwap': 9.000000247822262, 'close_1300': 9.0}
+    assert {c['metric']: c['passed'] for c in minute.score(s)[1]}['close_vwap'] is False
+    flat = bars()
+    for b in flat:
+        b.update(open=9.01, high=9.01, low=9.01, close=9.01, volume_raw=7)
+    summary = minute.summarize(flat, '2026-12-15')
+    assert minute.complete(summary, '2026-12-15')

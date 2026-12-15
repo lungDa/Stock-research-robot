@@ -18,6 +18,7 @@ CLOSE = time(13, 30)
 MIDDAY = time(13, 0)
 FIRST_BY = time(9, 1)          # First bar 09:00 (start-stamped) or 09:01 (end-stamped).
 MIN_BARS = 240                 # 270 one-minute bars in a full session.
+EPS = 1e-9                     # Float noise on prices of at most two decimals.
 PRICE_TOLERANCE = 1e-6         # Float noise only: the close must equal the official close.
 
 # Each condition: (metric, label, weight). All weights are equal on purpose.
@@ -102,7 +103,8 @@ def complete(summary, session_date):
         return False
     if not summary['low'] <= min(summary['open'], summary['close']) <= max(summary['open'], summary['close']) <= summary['high']:
         return False
-    if not summary['low'] <= summary['vwap'] <= summary['high'] or not summary['low'] <= summary['close_1300'] <= summary['high']:
+    if (not summary['low'] - EPS <= summary['vwap'] <= summary['high'] + EPS
+            or not summary['low'] <= summary['close_1300'] <= summary['high']):
         return False
     return True
 
@@ -117,14 +119,13 @@ def score(summary):
         'range_pct': span / summary['open'] * 100,
         'late_strength': close - summary['close_1300'],
     }
-    # Prices have at most two decimals: compare at 1e-6 so float noise on an
-    # exact threshold (e.g. 10 -> 10.2 is 2%) does not fail the condition.
-    values = {k: round(v, 6) for k, v in values.items()}
+    # Compare the raw differences with a float-noise tolerance (EPS), so an
+    # exact threshold (10 -> 10.2 is 2%) passes and a real gap never does.
     passed = {
-        'close_vwap': values['close_vwap'] >= 0,
-        'close_position': span > 0 and values['close_position'] >= 60,
-        'range_pct': values['range_pct'] >= 2,
-        'late_strength': values['late_strength'] >= 0,
+        'close_vwap': close - summary['vwap'] >= -EPS,
+        'close_position': span > 0 and (close - low) - 0.6 * span >= -EPS,
+        'range_pct': span - 0.02 * summary['open'] >= -EPS,
+        'late_strength': close - summary['close_1300'] >= -EPS,
     }
     checks = [{'metric': m, 'label': label, 'weight': w, 'value': round(values[m], 4), 'passed': passed[m]}
               for m, label, w in CONDITIONS]
