@@ -10,6 +10,8 @@ from app.api.server import app
 from app.config import settings
 from app.db import get, put
 
+LIVE = trade.live_quote
+
 OWNER = 'U' + 'a' * 32
 OTHER = 'U' + 'b' * 32
 PIN = '246810'
@@ -30,6 +32,7 @@ def client(monkeypatch):
                                       {'date': '2026-12-15', 'close': 960.0}]}}
     monkeypatch.setattr(research, 'cached_quote', lambda s: quotes.get(s))
     monkeypatch.setattr(research, 'research', lambda s, refresh=False: quotes.get(s) or (_ for _ in ()).throw(KeyError(s)))
+    monkeypatch.setattr(trade, 'live_quote', lambda code, market: None)
     clock = {'now': datetime(2026, 12, 15, 10, 0)}
     monkeypatch.setattr(trade, 'local_now', lambda: clock['now'])
     with TestClient(app) as c:
@@ -422,6 +425,46 @@ def test_year_range_log_has_no_upstream_text(client, monkeypatch, caplog):
     monkeypatch.setenv('FINMIND_TOKEN', 't')
     rows = year_rows(until=date(2026, 12, 12)) + [{'stock_id': '2330', 'date': '2026-12-13\nINJECTED', 'max': 1, 'min': 1}]
     monkeypatch.setattr(http, 'fetch_json', lambda *a, **k: {'status': 200, 'data': rows})
-    with caplog.at_level('WARNING'):
+    with caplog.at_level('INFO', logger='uvicorn.error'):
         assert trade.year_range('2330', date(2026, 12, 14))['reason'] == 'not_latest'
     assert 'INJECTED' not in caplog.text and 'status=2026-12-12' in caplog.text
+
+
+def test_live_quote_parsing(client, monkeypatch):
+    import app.providers.bounded_http as http
+    monkeypatch.setattr(trade, 'live_quote', LIVE)
+    row = {'c': '2330', 'z': '1045.0000', 'b': '1040.0000_1035.0000_', 'd': '20261215', 't': '09:58:05',
+           'h': '1050.0000', 'l': '1030.0000'}
+    monkeypatch.setattr(http, 'fetch_json', lambda *a, **k: {'msgArray': [row]})
+    assert trade.live_quote('2330', 'TW') == {'price': '1045.00', 'basis': 'last', 'time': '2026-12-15 09:58:05',
+                                             'high': '1050.00', 'low': '1030.00'}
+    monkeypatch.setattr(http, 'fetch_json', lambda *a, **k: {'msgArray': [{**row, 'z': '-'}]})
+    assert trade.live_quote('2330', 'TW')['basis'] == 'bid'
+    monkeypatch.setattr(http, 'fetch_json', lambda *a, **k: {'msgArray': [{**row, 'c': '2317'}]})
+    assert trade.live_quote('2330', 'TW') is None
+
+    def boom(*a, **k):
+        raise RuntimeError('blocked')
+    monkeypatch.setattr(http, 'fetch_json', boom)
+    assert trade.live_quote('2330', 'TW') is None
+    monkeypatch.setattr(http, 'fetch_json', lambda *a, **k: {'msgArray': [{**row, 't': '09:30:00'}]})
+    assert trade.live_quote('2330', 'TW') is None  # 30 minutes old.
+    monkeypatch.setattr(http, 'fetch_json', lambda *a, **k: {'msgArray': [{**row, 't': '11:30:00'}]})
+    assert trade.live_quote('2330', 'TW') is None  # In the future.
+    # Yesterday's data or after-hours ticks are not live.
+    monkeypatch.setattr(http, 'fetch_json', lambda *a, **k: {'msgArray': [{**row, 'd': '20261214'}]})
+    assert trade.live_quote('2330', 'TW') is None
+    client.clock['now'] = datetime(2026, 12, 15, 14, 30)
+    monkeypatch.setattr(http, 'fetch_json', lambda *a, **k: {'msgArray': [{**row, 't': '14:30:00'}]})
+    assert trade.live_quote('2330', 'TW') is None
+    monkeypatch.setattr(http, 'fetch_json', lambda *a, **k: {'msgArray': [{**row, 't': '13:30:00'}]})
+    assert trade.live_quote('2330', 'TW') is None  # Same-day closing tick seen after hours is not live.
+
+
+def test_quote_shows_live_and_version(client, monkeypatch):
+    monkeypatch.setenv('RENDER_GIT_COMMIT', 'abcdef1234')
+    monkeypatch.setattr(trade, 'live_quote', lambda code, market: {'price': '965.00', 'basis': 'last',
+                                                                   'time': '2026-12-15 10:00:00', 'high': None, 'low': None})
+    headers = login(client, monkeypatch)
+    q = client.get('/trade/quote/2330', headers=headers).json()
+    assert q['live']['price'] == '965.00' and q['version'] == 'abcdef1' and q['reference_close'] == '950.00'
