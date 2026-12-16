@@ -100,6 +100,8 @@ def run(env=None, *, clock=time.time, sleep=time.sleep, is_session=None, has_wor
         return {'state': 'relayed', 'waited': WAIT_MAX}
     if wait > 0:
         sleep(wait)
+    elif sl.watcher_alive(clock(), read(sl.HEARTBEAT_KEY, {})):
+        return {'state': 'already_running', 'waited': 0}  # Healthy: no restart slot used.
     else:
         # Started after 08:40 (a late order, or the previous watcher ended early): bounded restarts only,
         # so a watcher that keeps failing cannot loop on logins.

@@ -645,9 +645,11 @@ async def preview(request: Request, authorization: str = Header(default='')):
     if data.get('execution') != intent['execution']:
         raise HTTPException(409, '下單模式已變更，請關閉卡片重新開啟')
     nonce = secrets.token_urlsafe(32)
-    put('trade:confirm:' + digest(nonce), {'owner': owner, 'form': _form_fields(data), 'intent': intent,
-                                           'fingerprint': oi.fingerprint(intent),
-                                           'expires': time.time() + CONFIRM_SECONDS})
+    record = {'owner': owner, 'form': _form_fields(data), 'intent': intent, 'fingerprint': oi.fingerprint(intent),
+              'expires': time.time() + CONFIRM_SECONDS}
+    if intent['execution'] == 'live_v1':
+        record['mac'] = _confirm_mac(digest(nonce), record)  # A database writer cannot swap what was shown.
+    put('trade:confirm:' + digest(nonce), record)
     return {'intent': intent, 'confirm': nonce, 'expires_in': CONFIRM_SECONDS}
 
 
@@ -687,6 +689,9 @@ async def create_intent(request: Request, authorization: str = Header(default=''
     if record.get('owner') != owner or record.get('expires', 0) < time.time() \
             or record.get('fingerprint') != oi.fingerprint(record.get('intent') or {}):
         raise HTTPException(410, '確認已過期，請重新預覽')
+    if (record.get('intent') or {}).get('execution') == 'live_v1' and not hmac.compare_digest(
+            str(record.get('mac') or ''), _confirm_mac(digest(nonce), record)):
+        raise HTTPException(410, '確認已過期，請重新預覽')
     # Rebuild from the same form with today's session and reference: a new session,
     # a changed close or a changed cap all invalidate the confirmation.
     try:
@@ -724,18 +729,34 @@ async def create_intent(request: Request, authorization: str = Header(default=''
             'execution_status': 'scheduled' if live else 'saved_only', 'session': record['intent']['session']}
 
 
+def _confirm_mac(nonce_digest, record):
+    from app.trading import live_ledger
+    fields = {'n': nonce_digest, 'owner': record.get('owner'), 'form': record.get('form'),
+              'intent': record.get('intent'), 'fingerprint': record.get('fingerprint'),
+              'expires': repr(record.get('expires'))}
+    try:
+        key = live_ledger.current_key()
+    except RuntimeError:
+        raise HTTPException(503, '下單設定不完整')
+    return hmac.new(key.encode(), ('confirm' + live_ledger.canonical(fields)).encode(), hashlib.sha256).hexdigest()
+
+
 def _already_armed(intent_id, owner, record):
-    """The answer for a confirmation whose signed ledger row already exists, else None."""
-    if (record.get('intent') or {}).get('execution') != 'live_v1':
+    """The answer for a confirmation whose signed ledger row already exists, else None.
+
+    Read from the ledger row itself (signature checked), with its current state."""
+    if not os.environ.get('TRADE_SIGNING_KEY'):
         return None
     from app.trading import live_ledger
     row = live_ledger.get_intent(intent_id)
     if row is None:
         return None
-    if row.owner != owner or json.loads(row.payload) != record['intent']:
+    if row.owner != owner or not live_ledger.verify(live_ledger.current_key(), row):
         raise HTTPException(409, '確認碼已使用')
-    return {'id': intent_id, 'status': 'armed', 'sent_to_broker': False, 'execution_status': 'scheduled',
-            'session': record['intent']['session']}
+    payload = json.loads(row.payload)
+    scheduled = row.state in ('armed', 'active', 'holding')
+    return {'id': intent_id, 'status': row.state, 'sent_to_broker': False,
+            'execution_status': 'scheduled' if scheduled else 'ended', 'session': payload['session']}
 
 
 def wake_executor():
@@ -858,7 +879,7 @@ function lock(on){for(const id of FIELDS)$(id).disabled=on}
 $("confirm").addEventListener("click",async()=>{err("");const token=confirmToken,pin=$("pin").value;$("pin").value="";
  if(!token){err("請先預覽");return}lock(true);  // No edits or new previews until this answer is in.
  try{const d=await api("/trade/intents",{method:"POST",body:JSON.stringify({confirm:token,pin:pin})});
-  confirmToken="";$("sum").textContent=d.execution_status==="scheduled"?"已排定（編號 "+d.id.slice(0,8)+"）："+d.session+" 開盤後由系統送出買單（開盤前確認的在 09:00 送出；開盤沒掛上時最晚 13:20 前補掛，過了就不送），送出與成交都會用 LINE 通知。":"已儲存下單條件（編號 "+d.id+"）。不會自動送單，元大帳戶不會有這筆委託。";$("pinbox").style.display="none"}
+  confirmToken="";$("sum").textContent=d.execution_status==="scheduled"?"已排定（編號 "+d.id.slice(0,8)+"）："+d.session+" 開盤後由系統送出買單（開盤前確認的在 09:00 送出；開盤沒掛上時最晚 13:20 前補掛，過了就不送），送出與成交都會用 LINE 通知。":d.execution_status==="ended"?"這筆下單（編號 "+d.id.slice(0,8)+"）已結束或已取消，傳「查單」看狀態。":"已儲存下單條件（編號 "+d.id+"）。不會自動送單，元大帳戶不會有這筆委託。";$("pinbox").style.display="none"}
  catch(e){err(e.message)}finally{lock(false)}});
 start();
 </script></body></html>"""

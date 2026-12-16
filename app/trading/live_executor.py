@@ -29,6 +29,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 from dataclasses import dataclass
 from datetime import date, datetime, time as clock_time, timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
@@ -46,7 +47,13 @@ LAST_SEND = clock_time(13, 20)
 CLOSE_OUT = clock_time(13, 31)
 SETTLE_FROM = clock_time(13, 40)   # Reports read from here on may settle the day.
 SETTLE_BY = clock_time(14, 15)     # Still unsettled then: freeze, never guess.
+# An order the broker still shows as 20 (委託成功, i.e. not cancelled/failed) after the close
+# is final only when its fills stayed the same over this long after 13:40. The SDK has no
+# "ended at the close" status for a normal ROD order (GetOrderTradeReport spec: 0/5/10/20/24/25/30),
+# so waiting for a terminal status would freeze every day a sell does not fill.
+SETTLE_STABLE = timedelta(minutes=10)
 REPORT_EVERY = 20.0            # seconds between order/trade report reads
+ORDER_NO = re.compile(r"[0-9A-Za-z]{5,6}")  # Same rule as the provider's reply parser.
 LEASE_KEY = "trade:executor"
 LEASE_SECONDS = 120
 CONFIRMED = frozenset({"regular_qty_unit_lots"})  # Yuanta sample: APCode 0 OrderQty in lots.
@@ -252,6 +259,14 @@ class Executor:
             self.flush_notices()
             return
         self.hold_lease()
+        problem = ledger.manifest_problem()
+        if problem:  # A row was deleted or put back: trust nothing, send nothing, tell the owner once a day.
+            self.counters.halted += 1
+            if self.owner:
+                ledger.notify(f"manifest:{today.isoformat()}", self.owner,
+                              "下單紀錄被改動或缺少，系統已停止所有自動下單。請到元大 App 確認委託與庫存，並通知維護。")
+            self.flush_notices()
+            return
         if self._last_report is None or monotonic - self._last_report >= REPORT_EVERY:
             self.refresh(today, monotonic, local)
         window = OPEN <= local.time() < LAST_SEND
@@ -267,7 +282,7 @@ class Executor:
     def refresh(self, today, monotonic, local=None):
         self._report = self.broker.order_trade_report()
         self._last_report = monotonic
-        self.reconcile(today, settling=local is not None and local.time() >= SETTLE_FROM)
+        self.reconcile(today, settling=local is not None and local.time() >= SETTLE_FROM, local=local)
 
     # -- per intent --------------------------------------------------------
     def act(self, row, local, today, window):
@@ -533,7 +548,7 @@ class Executor:
             ledger.move_order(order, cancel_state=state)
 
     # -- reconciliation ------------------------------------------------------
-    def reconcile(self, today, settling=False):
+    def reconcile(self, today, settling=False, local=None):
         """Match today's orders to the broker report. Records which ones are complete and consistent."""
         report = self._report if isinstance(self._report, dict) else {}
         self._seen = {}
@@ -570,6 +585,9 @@ class Executor:
             number = str(item.get("OrderNo") or "").strip()
             if not number:
                 continue  # Not numbered yet: wait for a later report (unsettled until then).
+            if not ORDER_NO.fullmatch(number):
+                self.freeze(row, "report_order_no", "委託回報的委託書號格式不對")
+                continue
             problem = self.mismatch(order, item)
             filled = _int(item.get("OkQty"))
             status = _int(item.get("OrderStatus"))
@@ -605,12 +623,15 @@ class Executor:
             if ledger.move_order(order, **values):
                 self._seen[order.request_id] = consistent
                 if consistent and settling:
-                    # Final when the broker says so, when fully filled, or when two reports
-                    # read after the close agree.
-                    reads[order.request_id] = (filled, status)
+                    # Final when the broker says so, when fully filled, or when the fills of an
+                    # order shown as 20 stayed the same for SETTLE_STABLE after the close.
+                    first = self._settle_read.get(order.request_id)
+                    if first is None or first[:2] != (filled, status):
+                        first = (filled, status, local)
+                    reads[order.request_id] = first
                     self._settle_ok[order.request_id] = (
                         status in TERMINAL_STATUS or filled == order.shares
-                        or self._settle_read.get(order.request_id) == (filled, status))
+                        or (status == 20 and local - first[2] >= SETTLE_STABLE))
         if settling:
             self._settle_read = reads
 

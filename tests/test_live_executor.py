@@ -120,8 +120,8 @@ def run(executor, when, mono=None):
 
 
 def close(executor, day):
-    """After-close passes: two agreeing reports settle the day; at 14:15 anything unsettled freezes."""
-    for when in (at(day, 13, 40), at(day, 13, 40, 30), at(day, 14, 15)):
+    """After-close passes: fills unchanged for 10 minutes settle the day; at 14:15 anything unsettled freezes."""
+    for when in (at(day, 13, 40), at(day, 13, 50), at(day, 14, 15)):
         run(executor, when)
 
 
@@ -477,8 +477,11 @@ def test_deleted_or_replayed_order_rows_freeze():
         s.query(ledger.LiveOrder).delete()
     new_day(broker, DAY2)
     broker.store['StkStoreList'][0]['TradingQty'] = 5000
-    run(make(broker), at(DAY2, 9, 0, 5))
-    assert [r.side for r in broker.sent] == ['buy'] and ledger.get_intent('i' * 20).reason == 'ledger_changed'
+    notices = []
+    ex = make(broker, notices=notices)
+    run(ex, at(DAY2, 9, 0, 5))
+    assert [r.side for r in broker.sent] == ['buy'] and ex.counters.halted == 1
+    assert any('停止所有自動下單' in t for _, t, _ in notices)
 
 
 def test_replayed_settled_order_freezes():
@@ -499,8 +502,11 @@ def test_replayed_settled_order_freezes():
             setattr(row, name, value)
     new_day(broker, DAY2)
     broker.store['StkStoreList'][0]['TradingQty'] = 5000
-    run(make(broker), at(DAY2, 9, 0, 5))
-    assert [r.side for r in broker.sent] == ['buy'] and ledger.get_intent('i' * 20).reason == 'ledger_changed'
+    notices = []
+    ex = make(broker, notices=notices)
+    run(ex, at(DAY2, 9, 0, 5))
+    assert [r.side for r in broker.sent] == ['buy'] and ex.counters.halted == 1
+    assert any('停止所有自動下單' in t for _, t, _ in notices)
 
 
 def test_open_order_settles_only_after_two_agreeing_reports():
@@ -512,9 +518,16 @@ def test_open_order_settles_only_after_two_agreeing_reports():
     run(ex, at(DAY1, 13, 40))
     assert ledger.get_intent('i' * 20).reconciled_through == ''  # One report after the close is not enough.
     broker.fill(broker.sent[0], 2, 940.0)  # A late fill shows up.
-    run(ex, at(DAY1, 13, 40, 30))
+    run(ex, at(DAY1, 13, 49))
     assert ledger.get_intent('i' * 20).reconciled_through == ''  # Changed since the last read: wait again.
-    run(ex, at(DAY1, 13, 41))
+    run(ex, at(DAY1, 13, 58, 59))
+    assert ledger.get_intent('i' * 20).reconciled_through == ''  # Not 10 minutes unchanged yet.
+    broker.orders[0]['OrderStatus'] = 0  # Still in transit: never final by waiting.
+    run(ex, at(DAY1, 14, 0))
+    assert ledger.get_intent('i' * 20).reconciled_through == ''
+    broker.orders[0]['OrderStatus'] = 20
+    run(ex, at(DAY1, 14, 1))
+    run(ex, at(DAY1, 14, 11))
     row = ledger.get_intent('i' * 20)
     assert row.reconciled_through == DAY1.isoformat() and row.bought == 6
 
@@ -536,7 +549,7 @@ def test_terminal_status_settles_at_once_and_unsettled_freezes_late():
     run(ex2, at(DAY1, 9, 0, 5))
     broker2.orders.clear()  # Never in any report.
     run(ex2, at(DAY1, 13, 40))
-    run(ex2, at(DAY1, 13, 40, 30))
+    run(ex2, at(DAY1, 13, 55))
     assert ledger.get_intent('j' * 20).state == 'active'
     run(ex2, at(DAY1, 14, 15))
     assert ledger.get_intent('j' * 20).reason == 'order_unresolved'
@@ -573,10 +586,10 @@ def test_report_identity_rules():
     row = broker.orders[0]
     row['OrderNo'] = ''  # Not numbered yet: waits, does not settle and does not freeze early.
     run(ex, at(DAY1, 13, 40))
-    run(ex, at(DAY1, 13, 40, 30))
+    run(ex, at(DAY1, 13, 55))
     assert ledger.get_intent('i' * 20).state == 'active'
     row['OrderNo'], row['BasketNo'] = 'A0001', 'someoneelse'  # Our order number, another basket.
-    run(ex, at(DAY1, 13, 41))
+    run(ex, at(DAY1, 14, 0))
     assert ledger.get_intent('i' * 20).reason == 'report_basket'
 
 
@@ -598,3 +611,26 @@ def test_reserve_refuses_when_the_lease_was_lost():
     assert ledger.reserve_order(row, 'r2', 'buy', 'odd', DAY1.isoformat(), '2330', 10, Decimal('940'),
                                 states=('armed',)) == 'exists'
     assert ledger.order_ids(ledger.get_intent(row.id)) == ['r1']  # Rolled back with the failed insert.
+
+
+def test_replayed_or_deleted_intent_rows_halt_everything():
+    from app.db import Session
+    row = arm()
+    with Session() as s:
+        old = {c.name: getattr(s.get(ledger.LiveIntent, row.id), c.name) for c in ledger.LiveIntent.__table__.columns}
+    assert ledger.request_cancel(row.id, OWNER) == 'cancelled'
+    assert ledger.manifest_problem() == ''
+    with Session.begin() as s:  # Put the signed 'armed' copy back over the cancelled one.
+        current = s.get(ledger.LiveIntent, row.id)
+        for name, value in old.items():
+            setattr(current, name, value)
+    assert ledger.manifest_problem() == 'manifest_intents'
+    broker = Broker()
+    run(make(broker), at(DAY1, 9, 0, 5))
+    assert broker.sent == []
+    with Session.begin() as s:
+        s.query(ledger.LiveIntent).delete()
+    assert ledger.manifest_problem() == 'manifest_intents'
+    with Session.begin() as s:
+        s.query(ledger.LiveManifest).delete()
+    assert ledger.manifest_problem() == ''  # Nothing left at all: nothing to run either.

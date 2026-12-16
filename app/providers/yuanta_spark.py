@@ -1172,6 +1172,8 @@ class SparkSession:
                 raise so.OrderRejected("stale_price_band") from None
             if not (band.down.is_finite() and band.up.is_finite() and Decimal("0") < band.down < band.up):
                 raise so.OrderRejected("stale_price_band")
+        if request.action == "new" and guard is None:
+            raise PermissionError("a new order needs the caller's last check")
         if request.action == "new" and request.side == "buy":
             limits = so.OrderLimits.from_env(os.environ)
         fields, _ = so.validate(request, limits=limits, band=band, usage=usage, now=self._now(),

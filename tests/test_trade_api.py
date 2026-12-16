@@ -727,6 +727,9 @@ def test_live_mode_arms_a_signed_order_and_wakes_the_executor(client, monkeypatc
     put(key, {**get(key), 'expires': 0})
     late = client.post('/trade/intents', headers=headers, json={'confirm': body['confirm'], 'pin': PIN})
     assert late.status_code == 200 and late.json()['execution_status'] == 'scheduled' and len(spawned) == 1
+    assert live_ledger.request_cancel(r.json()['id'], OWNER) == 'cancelled'
+    ended = client.post('/trade/intents', headers=headers, json={'confirm': body['confirm'], 'pin': PIN}).json()
+    assert ended['status'] == 'cancelled' and ended['execution_status'] == 'ended'
     # A leg above the per-order share cap is refused at preview, before any confirmation.
     monkeypatch.setenv('SPARK_MAX_SHARES_PER_ORDER', '1000')
     r = client.post('/trade/preview', headers=headers, json=LIVE_FORM)
@@ -771,3 +774,25 @@ def test_line_order_list_and_cancel(client, monkeypatch):
     assert handle(OWNER, '取消 abcdef01') == '已取消，不會再送單。'
     assert live_ledger.get_intent('abcdef0123456789abcd').state == 'cancelled'
     assert handle(OWNER, '取消追蹤2330') != '已取消，不會再送單。'
+
+
+def test_swapped_live_confirmation_record_is_refused(client, monkeypatch):
+    from app.api import trade as trade_api
+    from app.db import get, put
+    from app.services import spark_live
+    from app.trading import live_ledger, order_intents as oi
+    monkeypatch.setenv('TRADE_LIVE_ORDERS', 'true')
+    monkeypatch.setenv('TRADE_SIGNING_KEY', 's' * 40)
+    monkeypatch.setenv('SPARK_MAX_SHARES_PER_ORDER', '2000')
+    monkeypatch.setenv('GITHUB_DISPATCH_TOKEN', 'token')
+    monkeypatch.setattr(spark_live, '_spawn', lambda *a: None)
+    headers = login(client, monkeypatch)
+    shown = client.post('/trade/preview', headers=headers, json=LIVE_FORM).json()
+    other = client.post('/trade/preview', headers=headers, json={**LIVE_FORM, 'quantity': '10'}).json()
+    # A database writer copies another internally consistent order into the shown confirmation.
+    key = 'trade:confirm:' + trade_api.digest(shown['confirm'])
+    swapped = get('trade:confirm:' + trade_api.digest(other['confirm']))
+    assert swapped['fingerprint'] == oi.fingerprint(swapped['intent'])
+    put(key, swapped)
+    r = client.post('/trade/intents', headers=headers, json={'confirm': shown['confirm'], 'pin': PIN})
+    assert r.status_code == 410 and live_ledger.live_intents() == []

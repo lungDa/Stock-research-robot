@@ -951,7 +951,7 @@ def test_place_stock_order_needs_both_switches_and_validates(pfx, monkeypatch):
     row.UpStopPrice, row.DownStopPrice = 1034.0, 846.0
     sdk.replies["GetWatchListAllSync"] = lambda *a: NS(Success=True, ErrorMessage="", objValue=NS(QueryWatchList=[row]))
     kwargs = dict(limits=so.OrderLimits(), usage=so.DayUsage(), instrument=so.Instrument("2330", "STOCK"),
-                  trading_day=True)
+                  trading_day=True, guard=lambda: True)
     settings = ys.SparkSettings.from_env(env(pfx))
     plain = ys.SparkSession(settings, sdk=sdk, list_type=Lists(), timeout=1, clock=lambda: NOW.replace(hour=10),
                             limiter=ys.RateLimiter({m: 0 for m in list(ys.QUERY_METHODS) + [ys.ORDER_METHOD]}))
@@ -985,7 +985,9 @@ def test_place_stock_order_needs_both_switches_and_validates(pfx, monkeypatch):
         # The caller's last check runs after the limiter wait: False sends nothing.
         before = len([c for c in trader.calls if c[0] == ys.ORDER_METHOD])
         with pytest.raises(so.OrderHalted):
-            session.place_stock_order(request, **kwargs, guard=lambda: False)
+            session.place_stock_order(request, **{**kwargs, "guard": lambda: False})
+        with pytest.raises(PermissionError):  # A new order without the caller's last check.
+            session.place_stock_order(request, **{k: v for k, v in kwargs.items() if k != "guard"})
         assert len([c for c in trader.calls if c[0] == ys.ORDER_METHOD]) == before
         # Buy limits come from this process's environment, not from the caller.
         monkeypatch.setenv("SPARK_MAX_SHARES_PER_ORDER", "5")
