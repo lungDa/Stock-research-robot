@@ -11,6 +11,7 @@ revision changes. LINE delivery rows are unique per user and revision.
 import hashlib
 import json
 import re
+import time
 import unicodedata
 import uuid
 from datetime import datetime, timezone
@@ -186,10 +187,28 @@ PLACEHOLDER_KEYS = {"material": ("Date", "SecuritiesCompanyCode", "發言日期"
                     "insider": ("Date", "SecuritiesCompanyCode", "姓名", "預定轉讓方式及股數-轉讓股數")}
 
 
-def _load(url):
-    """Whole-document JSON with a size cap: a truncated body fails to parse instead of looking empty."""
+LOAD_ATTEMPTS = 2
+RETRY_PAUSE = 3
+
+
+def _load(url, *, sleep=time.sleep):
+    """Whole-document JSON with a size cap: a truncated body fails to parse instead of looking empty.
+
+    The TPEx OpenAPI often needs more than two seconds to answer a GitHub runner, so the
+    socket waits longer than the shared default and one timeout or dropped connection is
+    retried once (a read timeout in the middle of the body arrives as ConnectionError). Any
+    other error is raised at once, including a body that is still arriving when the 20-second
+    budget runs out.
+    """
+    import requests
     from app.providers.bounded_http import fetch_json
-    return fetch_json(url, max_bytes=MAX_BYTES, seconds=20)
+    for attempt in range(1, LOAD_ATTEMPTS + 1):
+        try:
+            return fetch_json(url, max_bytes=MAX_BYTES, seconds=20, socket_timeout=(5, 15))
+        except (requests.Timeout, requests.ConnectionError):
+            if attempt == LOAD_ATTEMPTS:
+                raise
+            sleep(RETRY_PAUSE)
 
 
 def _is_placeholder(rows, kind):

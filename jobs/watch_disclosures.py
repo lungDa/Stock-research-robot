@@ -14,6 +14,10 @@ from app.services.accounts import can_use_personal
 from app.services.watchlist import subscribed, watches
 
 QUOTA_RESERVE = 25
+# The official feeds list the current day's filings, and GitHub may run this schedule only a
+# few times a day. A failed fetch turns the job red when the feed's last success is older than
+# this, because notices may then have been missed; a shorter gap is only a warning annotation.
+STALE_AFTER_HOURS = 3
 
 
 def recipients():
@@ -26,7 +30,7 @@ def run(*, dry_run=False, loader=None, push=None, quota=None):
         if not owned:
             return {"status": "busy"}
         audience = {} if dry_run else recipients()
-        feeds, errors, fresh = {}, 0, 0
+        feeds, errors, fresh, stale = {}, 0, 0, []
         for (kind, market) in disclosures.FEEDS:
             state = disclosures.feed_state(kind, market)
             try:
@@ -35,7 +39,14 @@ def run(*, dry_run=False, loader=None, push=None, quota=None):
                 errors += 1
                 if not dry_run:
                     disclosures.save_state(kind, market, last_error_at=time.time(), last_error=type(exc).__name__)
-                feeds[f"{kind}:{market}"] = {"status": "error", "error": type(exc).__name__}
+                age = time.time() - float(state.get("last_success_at") or 0)
+                feeds[f"{kind}:{market}"] = {"status": "error", "error": type(exc).__name__,
+                                             "hours_since_success": round(age / 3600, 1) if age < 1e8 else None}
+                if age > STALE_AFTER_HOURS * 3600:
+                    stale.append(f"{kind}:{market}")
+                else:
+                    print(f"::warning::{kind}:{market} fetch failed ({type(exc).__name__}); last success under "
+                          f"{STALE_AFTER_HOURS} h ago")
                 continue
             if dry_run:  # preview: read only, nothing stored or queued
                 feeds[f"{kind}:{market}"] = {"status": "preview", "events": len(events), "complete": complete}
@@ -61,7 +72,7 @@ def run(*, dry_run=False, loader=None, push=None, quota=None):
                 push, (quota() if quota else 1000) - QUOTA_RESERVE,
                 allowed=lambda user, symbol: symbol in audience.get(user, ()))
         result = {"status": "partial" if errors or delivery.get("failed") else "finished",
-                  "feeds": feeds, "new_or_revised": fresh, **delivery}
+                  "feeds": feeds, "stale": stale, "new_or_revised": fresh, **delivery}
         print(result)
         return result
 
@@ -73,7 +84,9 @@ def main(argv):
         # Never let a traceback (with bound values) reach the public log.
         print({"status": "error", "error": type(exc).__name__})
         raise SystemExit(1) from None
-    if outcome.get("status") == "partial":
+    # A slow feed that succeeded recently is only a warning; a feed whose last success is old
+    # enough that notices may be missing, or a LINE push that failed, fails the run.
+    if outcome.get("stale") or outcome.get("failed"):
         raise SystemExit(1)
 
 

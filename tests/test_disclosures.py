@@ -1,5 +1,7 @@
 from app.services.line_cards import visible_text
 """Material news and insider transfer filings: parsing, dedupe, baseline and LINE delivery."""
+import time
+
 import pytest
 
 from app.services import disclosures as d
@@ -200,3 +202,87 @@ def test_correction_after_a_quota_stop_replaces_the_unsent_original():
     pages = []
     r = d.send_pending(lambda u, t, k: pages.append(t), 100)
     assert r["sent"] == 1 and len(pages) == 1 and "（更正）" in visible_text(pages[0])
+
+
+def test_load_retries_one_timeout_then_raises_on_the_second(monkeypatch):
+    import requests
+    from app.providers import bounded_http
+    calls, pauses = [], []
+
+    def slow_then_ok(url, **kw):
+        calls.append(kw["socket_timeout"])
+        if len(calls) == 1:
+            raise requests.ReadTimeout("slow")
+        return [MATERIAL_TWO]
+
+    monkeypatch.setattr(bounded_http, "fetch_json", slow_then_ok)
+    assert d._load(d.FEEDS[("material", "TWO")], sleep=pauses.append) == [MATERIAL_TWO]
+    assert len(calls) == 2 and calls[0] == (5, 15) and pauses == [d.RETRY_PAUSE]
+
+    calls.clear()
+    monkeypatch.setattr(bounded_http, "fetch_json",
+                        lambda url, **kw: calls.append(1) or (_ for _ in ()).throw(requests.ReadTimeout("down")))
+    with pytest.raises(requests.ReadTimeout):
+        d._load(d.FEEDS[("insider", "TWO")], sleep=lambda s: None)
+    assert len(calls) == d.LOAD_ATTEMPTS
+
+
+def test_load_does_not_retry_a_bad_answer(monkeypatch):
+    from app.providers import bounded_http
+    calls = []
+    monkeypatch.setattr(bounded_http, "fetch_json",
+                        lambda url, **kw: calls.append(1) or (_ for _ in ()).throw(ValueError("bad json")))
+    with pytest.raises(ValueError):
+        d._load(d.FEEDS[("material", "TW")], sleep=lambda s: None)
+    assert calls == [1]
+
+
+
+
+def test_slow_feed_is_a_warning_until_its_last_success_is_too_old(monkeypatch, capsys):
+    import requests
+    monkeypatch.setattr(job, "recipients", lambda: {})
+    good = loader_for({("material", "TW"): [MATERIAL_TW]})
+    outage = {"on": False}
+
+    def flaky(url):
+        if url == d.FEEDS[("insider", "TWO")] and outage["on"]:
+            raise requests.ReadTimeout("slow")
+        return good(url)
+
+    real_run = job.run
+
+    def run_once():
+        return real_run(loader=flaky, push=lambda *a: None, quota=lambda: 200)
+
+    assert run_once()["status"] == "finished"  # every feed succeeds once
+    capsys.readouterr()
+    outage["on"] = True
+    recent = run_once()
+    assert recent["status"] == "partial" and recent["stale"] == []
+    assert recent["feeds"]["insider:TWO"]["error"] == "ReadTimeout"
+    assert "::warning::insider:TWO fetch failed (ReadTimeout)" in capsys.readouterr().out
+    monkeypatch.setattr(job, "run", lambda **k: recent)
+    job.main([])  # recent success: reported, not a failed run
+
+    d.save_state("insider", "TWO", last_success_at=time.time() - (job.STALE_AFTER_HOURS * 3600 + 60))
+    old = run_once()
+    assert old["stale"] == ["insider:TWO"]
+    monkeypatch.setattr(job, "run", lambda **k: old)
+    with pytest.raises(SystemExit):
+        job.main([])
+
+
+def test_a_feed_that_never_succeeded_fails_the_run(monkeypatch):
+    import requests
+    monkeypatch.setattr(job, "recipients", lambda: {})
+    def down(url):
+        raise requests.ConnectionError("down")
+    r = job.run(loader=down, push=lambda *a: None, quota=lambda: 200)
+    assert sorted(r["stale"]) == sorted(f"{k}:{m}" for k, m in d.FEEDS)
+
+
+def test_failed_line_push_still_fails_the_run(monkeypatch):
+    monkeypatch.setattr(job, "run", lambda **k: {"status": "partial", "stale": [], "failed": 1})
+    with pytest.raises(SystemExit):
+        job.main([])
