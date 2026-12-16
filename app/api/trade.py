@@ -666,7 +666,8 @@ async def create_intent(request: Request, authorization: str = Header(default=''
         existing = get('trade:intent:' + intent_id, {})
         if existing.get('fingerprint') != record['fingerprint']:
             raise HTTPException(409, '確認碼已使用')
-    return {'id': intent_id, 'status': 'pending_review'}
+    # Nothing executes intents yet (no SPARK order step): say so, so no client reads this as an order.
+    return {'id': intent_id, 'status': 'pending_review', 'sent_to_broker': False}
 
 
 @router.get('/form', response_class=HTMLResponse)
@@ -696,8 +697,10 @@ input,select{width:100%;box-sizing:border-box;font-size:17px;padding:10px;border
 .quote{margin-top:8px;font-size:14px;color:#5b6270}.price{font-size:26px;font-weight:600;color:#1d2330}
 button{width:100%;margin-top:16px;font-size:17px;padding:12px;border:0;border-radius:10px;background:#06c755;color:#fff}
 button:disabled{background:#b8c0cc}.err{color:#c62828;font-size:14px;margin-top:8px;min-height:18px}
+.note{background:#fff4e5;color:#8a4b00;border-radius:10px;padding:10px;font-size:14px;margin-bottom:4px}
 .sum{background:#f1f8f4;border-radius:10px;padding:10px;font-size:14px;margin-top:12px;display:none}
 </style></head><body><div class="card">
+<div class="note" id="note">測試階段：這張卡片只儲存下單條件，還沒接上元大自動送單，元大帳戶不會出現委託或成交。</div>
 <label for="code">股票代號</label><input id="code" inputmode="numeric" maxlength="7" placeholder="例如 2330" autocomplete="off">
 <div class="quote" id="quote">輸入代號後顯示股價</div>
 <div class="row"><div><label for="buy">下限買入價</label><input id="buy" inputmode="decimal"></div>
@@ -708,7 +711,7 @@ button:disabled{background:#b8c0cc}.err{color:#c62828;font-size:14px;margin-top:
 <button id="preview" disabled>預覽</button>
 <div class="sum" id="sum"></div>
 <div id="pinbox" style="display:none"><label for="pin">下單密碼</label><input id="pin" type="password" inputmode="numeric" maxlength="12" autocomplete="off">
-<button id="confirm">確認送出</button></div>
+<button id="confirm">確認儲存（不會送單）</button></div>
 <div class="err" id="err"></div>
 </div>
 <script nonce="__NONCE__" src="https://static.line-scdn.net/liff/edge/2/sdk.js"></script>
@@ -772,7 +775,7 @@ function lock(on){for(const id of FIELDS)$(id).disabled=on}
 $("confirm").addEventListener("click",async()=>{err("");const token=confirmToken,pin=$("pin").value;$("pin").value="";
  if(!token){err("請先預覽");return}lock(true);  // No edits or new previews until this answer is in.
  try{const d=await api("/trade/intents",{method:"POST",body:JSON.stringify({confirm:token,pin:pin})});
-  confirmToken="";$("sum").textContent="已收到，待送出（編號 "+d.id+"）";$("pinbox").style.display="none"}
+  confirmToken="";$("sum").textContent="已儲存下單條件（編號 "+d.id+"）。尚未送到元大，帳戶不會有這筆委託。";$("pinbox").style.display="none"}
  catch(e){err(e.message)}finally{lock(false)}});
 start();
 </script></body></html>"""

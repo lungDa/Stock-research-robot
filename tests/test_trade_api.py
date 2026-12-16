@@ -100,6 +100,7 @@ def test_preview_and_intent_flow(client, monkeypatch):
     assert body['intent']['legs'] == [{'board': 'regular', 'shares': 2000}, {'board': 'odd', 'shares': 350}]
     r = client.post('/trade/intents', headers=headers, json={'confirm': body['confirm'], 'pin': PIN})
     assert r.status_code == 200 and r.json()['status'] == 'pending_review'
+    assert r.json()['sent_to_broker'] is False  # Nothing sends intents to Yuanta yet.
     stored = get('trade:intent:' + r.json()['id'])
     assert stored['intent']['shares'] == 2350 and stored['owner'] == OWNER
     again = client.post('/trade/intents', headers=headers, json={'confirm': body['confirm'], 'pin': PIN})
@@ -230,6 +231,9 @@ def test_form_page_headers(client):
     assert r.text.count(f'nonce="{nonce}"') == 2 and '__NONCE__' not in r.text
     # Every form field resets the preview and PIN, and stale responses are dropped.
     assert 'resetPreview' in r.text and 'seq!==previewSeq' in r.text and 'seq!==quoteSeq' in r.text
+    # No order step exists yet: the page must not read as if an order was placed.
+    assert '還沒接上元大自動送單' in r.text and '確認儲存（不會送單）' in r.text and '確認送出' not in r.text
+    assert '待送出' not in r.text and '尚未送到元大' in r.text
 
 
 def test_bad_liff_id_keeps_form_closed(client, monkeypatch):
