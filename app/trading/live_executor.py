@@ -214,18 +214,25 @@ class Executor:
             self._bands[cache_key] = so.PriceBand(symbol=symbol, day=today, down=down, up=up)
         return self._bands[cache_key]
 
-    def usage(self, today):
-        """Today's buy usage, from authenticated rows only (a changed row stops sending)."""
-        rows = ledger.orders_on(today.isoformat())
-        if any(not ledger.intact(o) for o in rows):
-            raise Halt("ledger_changed")
-        orders = [o for o in rows if o.side == "buy" and o.state != "rejected"]
-        return so.DayUsage(orders=len(orders),
-                           notional=sum((Decimal(o.price) * o.shares for o in orders), Decimal("0")))
+    @staticmethod
+    def verified():
+        """(intents by id, orders) from one manifest-checked read; Halt when anything is off."""
+        problem, intents, orders = ledger.snapshot()
+        if problem:
+            raise Halt("ledger_" + problem)
+        return intents, orders
 
-    def usage_before(self, order, today):
+    def usage(self, today, orders=None):
+        """Today's buy usage, from one authenticated snapshot (a hidden or changed row stops sending)."""
+        rows = self.verified()[1] if orders is None else orders
+        day = today.isoformat()
+        buys = [o for o in rows if o.trade_date == day and o.side == "buy" and o.state != "rejected"]
+        return so.DayUsage(orders=len(buys),
+                           notional=sum((Decimal(o.price) * o.shares for o in buys), Decimal("0")))
+
+    def usage_before(self, order, today, orders=None):
         """Today's buy usage not counting this (just reserved) order."""
-        usage = self.usage(today)
+        usage = self.usage(today, orders)
         return so.DayUsage(orders=max(0, usage.orders - 1),
                            notional=max(Decimal("0"), usage.notional - Decimal(order.price) * order.shares))
 
@@ -351,7 +358,7 @@ class Executor:
     def sell(self, row, intent, local):
         today = local.date()
         today_iso = today.isoformat()
-        orders = ledger.orders_for(row.id)
+        orders = [o for o in self.verified()[1] if o.intent_id == row.id]  # Authenticated, one read.
         if any(o.side == "sell" and o.trade_date == today_iso for o in orders):
             return  # At most one sell per leg per day; already placed today.
         bought, cost, sold = position(orders)
@@ -475,20 +482,29 @@ class Executor:
                 self.hold_lease()
             except Halt:
                 return False
-            latest = ledger.get_intent(row.id)
+            try:
+                intents, orders = self.verified()  # Every row re-authenticated, in one read.
+            except Halt:
+                return False
+            latest = intents.get(row.id)
             when = datetime.now(TAIPEI).time() if self.clock is None else self.clock().astimezone(TAIPEI).time()
-            if not (latest is not None and latest.state in allowed and ledger.intact(latest)
+            if not (latest is not None and latest.state in allowed
                     and not self.kill_switch_on() and OPEN <= when < LAST_SEND):
                 return False
-            if ledger.manifest_problem():
-                return False  # Every row re-authenticated right before sending.
+            mine = next((o for o in orders if o.request_id == request.request_id), None)
+            if mine is None or mine.state != "submitting" or (mine.intent_id, mine.side, mine.board, mine.symbol,
+                                                              mine.shares, mine.price) != (
+                    row.id, request.side, request.board, request.symbol, request.shares, f"{request.price:.2f}"):
+                return False  # The exact reservation must be there.
             if request.side == "buy":
-                try:
-                    if self.usage_before(order, today) != sent_usage:
-                        return False  # Budget rows changed since the check: send nothing.
-                except Halt:
-                    return False
-            return True
+                return self.usage_before(order, today, orders) == sent_usage
+            # Sell: re-derive what may be sold, and the lowest price, from the same snapshot.
+            own = [o for o in orders if o.intent_id == row.id]
+            bought, cost, sold = position(own)
+            placed = sum(o.shares for o in own if o.side == "sell" and o.trade_date == today.isoformat()
+                         and o.state != "rejected")
+            target = self.sell_target(json.loads(latest.payload), bought, cost, today)
+            return target is not None and placed <= bought - sold and request.price >= target
 
         sent_usage = self.usage_before(order, today) if request.side == "buy" else so.DayUsage()
 

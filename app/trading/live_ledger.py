@@ -189,30 +189,42 @@ def _record(s, kind, key, mac, previous):
     manifest.mac = _manifest_mac(body, manifest.version)
 
 
-def manifest_problem():
-    """'' when every intent and order row is exactly as last written, else a fixed code."""
-    with Session() as s:
-        manifest = s.get(LiveManifest, "main")
+def snapshot():
+    """(problem, intents by id, orders) from ONE read, checked against the manifest.
+
+    The manifest is read first with a shared lock, so keyed writers (who lock it
+    before committing) cannot interleave; anything else that changed, hid or put
+    back a row shows up as a problem. problem is '' or a fixed code."""
+    with Session.begin() as s:
+        manifest = s.scalars(select(LiveManifest).where(LiveManifest.id == "main")
+                             .with_for_update(read=True)).first()
         intent_rows = list(s.scalars(select(LiveIntent)))
         order_rows = list(s.scalars(select(LiveOrder)))
+        s.expunge_all()
+    intents = {r.id: r for r in intent_rows}
     if not all(intact(r) for r in intent_rows + order_rows):
-        return "row_changed"  # Every row's MAC is recomputed, not just compared.
-    intents = {r.id: r.mac for r in intent_rows}
-    orders = {r.request_id: r.mac for r in order_rows}
+        return "row_changed", intents, order_rows  # Every row's MAC is recomputed, not just compared.
+    macs_i = {r.id: r.mac for r in intent_rows}
+    macs_o = {r.request_id: r.mac for r in order_rows}
     if manifest is None:
-        return "manifest_missing" if intents or orders else ""
+        return ("manifest_missing" if macs_i or macs_o else ""), intents, order_rows
     try:
         body = json.loads(manifest.body)
         good = hmac.compare_digest(_manifest_mac(body, manifest.version), manifest.mac or "")
     except (ValueError, TypeError, RuntimeError):
-        return "manifest_bad"
+        good = False
     if not good:
-        return "manifest_bad"
-    if body.get("i") != intents:
-        return "manifest_intents"
-    if body.get("o") != orders:
-        return "manifest_orders"
-    return ""
+        return "manifest_bad", intents, order_rows
+    if body.get("i") != macs_i:
+        return "manifest_intents", intents, order_rows
+    if body.get("o") != macs_o:
+        return "manifest_orders", intents, order_rows
+    return "", intents, order_rows
+
+
+def manifest_problem():
+    """'' when every intent and order row is exactly as last written, else a fixed code."""
+    return snapshot()[0]
 
 
 def canonical(fields):

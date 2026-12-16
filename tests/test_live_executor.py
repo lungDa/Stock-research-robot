@@ -694,3 +694,32 @@ def test_budget_row_changed_between_check_and_send_sends_nothing():
     broker.before_send = corrupt
     run(make(broker), at(DAY1, 9, 0, 5))
     assert [r.board for r in broker.sent] == ['regular']  # The second leg was not sent.
+
+
+def test_hidden_buy_row_during_the_last_check_sends_nothing():
+    from app.db import Session
+    arm()
+    broker = Broker()
+
+    def hide(request):
+        if request.board == 'odd':
+            with Session.begin() as s:
+                s.query(ledger.LiveOrder).filter_by(board='regular').delete()
+    broker.before_send = hide
+    run(make(broker), at(DAY1, 9, 0, 5))
+    assert [r.board for r in broker.sent] == ['regular']
+
+
+def test_sell_position_changed_during_the_last_check_sends_nothing():
+    from app.db import Session
+    broker = odd_buy_day()
+    new_day(broker, DAY2)
+    broker.store['StkStoreList'][0].update(TradingQty=5000, OddTradingQty=10)
+
+    def inflate(request):
+        if request.side == 'sell':
+            with Session.begin() as s:
+                s.query(ledger.LiveOrder).filter_by(side='buy').one().filled = 999
+    broker.before_send = inflate
+    run(make(broker), at(DAY2, 9, 0, 5))
+    assert [r.side for r in broker.sent] == ['buy']
