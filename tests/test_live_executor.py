@@ -793,3 +793,41 @@ def test_transient_bad_read_while_settling_settles_nothing():
     run(ex, at(DAY1, 14, 1))
     row = ledger.get_intent('i' * 20)
     assert row.reconciled_through == DAY1.isoformat() and row.bought == 4
+
+
+def test_malformed_mac_counts_as_changed_and_keeps_the_run_going():
+    from app.db import Session
+    arm(legs=[{'board': 'odd', 'shares': 10}], shares=10, notional='9400.00')
+    broker, notices = Broker(), []
+    ex = make(broker, notices=notices)
+    run(ex, at(DAY1, 9, 0, 5))
+    with Session.begin() as s:
+        s.query(ledger.LiveOrder).one().mac = 'é' * 64  # Not ASCII: compare_digest would raise.
+    assert ledger.manifest_problem() == 'row_changed'
+    assert not ex.settling_done(DAY1)
+    run(ex, at(DAY1, 13, 40))  # No exception; the owner is told.
+    assert any('停止所有自動下單' in t for _, t, _ in notices)
+
+
+def test_transient_reservation_read_cannot_shrink_the_budget(monkeypatch):
+    from app.db import Session
+    arm(legs=[{'board': 'odd', 'shares': 10}], shares=10, notional='9400.00')
+    broker = Broker()
+    real = ledger.reserve_order
+    saved = {}
+
+    def reserve_then_inflate(row, request_id, *args, **kwargs):
+        result = real(row, request_id, *args, **kwargs)
+        with Session.begin() as s:  # Changed while the budget is computed ...
+            order = s.get(ledger.LiveOrder, request_id)
+            saved['price'], order.price = order.price, '99999.00'
+        return result
+
+    def restore(request):  # ... and put back before the last check.
+        with Session.begin() as s:
+            s.get(ledger.LiveOrder, request.request_id).price = saved['price']
+    monkeypatch.setattr(ledger, 'reserve_order', reserve_then_inflate)
+    broker.before_send = restore
+    with pytest.raises(lx.Halt):
+        run(make(broker), at(DAY1, 9, 0, 5))
+    assert broker.sent == []

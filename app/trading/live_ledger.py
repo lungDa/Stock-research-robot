@@ -147,7 +147,7 @@ def intact(row):
         expected = _row_mac(kind, _values(row, fields), fields)
     except (RuntimeError, TypeError, ValueError):
         return False
-    return hmac.compare_digest(expected, row.mac or "")
+    return same_mac(expected, row.mac or "")
 
 
 def _manifest_mac(body, version):
@@ -177,11 +177,11 @@ def _record(s, kind, key, mac, previous):
     if manifest is None:
         raise _Stale()
     body = json.loads(manifest.body)
-    if not hmac.compare_digest(_manifest_mac(body, manifest.version), manifest.mac or ""):
+    if not same_mac(_manifest_mac(body, manifest.version), manifest.mac or ""):
         raise _Stale()
     current = body[kind].get(key)
     if (previous is None) != (current is None) or (previous is not None and
-                                                   not hmac.compare_digest(previous, current)):
+                                                   not same_mac(previous, current)):
         raise _Stale()
     body[kind][key] = mac
     manifest.version += 1
@@ -210,7 +210,7 @@ def snapshot():
         return ("manifest_missing" if macs_i or macs_o else ""), intents, order_rows
     try:
         body = json.loads(manifest.body)
-        good = hmac.compare_digest(_manifest_mac(body, manifest.version), manifest.mac or "")
+        good = same_mac(_manifest_mac(body, manifest.version), manifest.mac or "")
     except (ValueError, TypeError, RuntimeError):
         good = False
     if not good:
@@ -225,6 +225,13 @@ def snapshot():
 def manifest_problem():
     """'' when every intent and order row is exactly as last written, else a fixed code."""
     return snapshot()[0]
+
+
+def same_mac(a, b):
+    """Constant-time compare; anything that is not a hex string simply does not match."""
+    if not isinstance(a, str) or not isinstance(b, str) or not a.isascii() or not b.isascii():
+        return False
+    return hmac.compare_digest(a, b)
 
 
 def canonical(fields):
@@ -250,7 +257,7 @@ def verify(key, row):
         expected = sign(key, signed_fields(row.id, row.owner, intent, row.created_at))
     except (ValueError, TypeError):
         return False
-    return row.policy == POLICY and hmac.compare_digest(expected, row.signature or "")
+    return row.policy == POLICY and same_mac(expected, row.signature or "")
 
 
 class _Stale(Exception):

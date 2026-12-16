@@ -689,8 +689,9 @@ async def create_intent(request: Request, authorization: str = Header(default=''
     if record.get('owner') != owner or record.get('expires', 0) < time.time() \
             or record.get('fingerprint') != oi.fingerprint(record.get('intent') or {}):
         raise HTTPException(410, '確認已過期，請重新預覽')
-    if (record.get('intent') or {}).get('execution') == 'live_v1' and not hmac.compare_digest(
-            str(record.get('mac') or ''), _confirm_mac(digest(nonce), record)):
+    from app.trading.live_ledger import same_mac
+    if (record.get('intent') or {}).get('execution') == 'live_v1' and not same_mac(
+            record.get('mac'), _confirm_mac(digest(nonce), record)):
         raise HTTPException(410, '確認已過期，請重新預覽')
     # Rebuild from the same form with today's session and reference: a new session,
     # a changed close or a changed cap all invalidate the confirmation.
