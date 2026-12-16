@@ -100,10 +100,12 @@ def test_preview_and_intent_flow(client, monkeypatch):
     assert body['intent']['legs'] == [{'board': 'regular', 'shares': 2000}, {'board': 'odd', 'shares': 350}]
     r = client.post('/trade/intents', headers=headers, json={'confirm': body['confirm'], 'pin': PIN})
     assert r.status_code == 200 and r.json()['status'] == 'pending_review'
+    assert r.json()['sent_to_broker'] is False  # Nothing sends intents to Yuanta yet.
     stored = get('trade:intent:' + r.json()['id'])
     assert stored['intent']['shares'] == 2350 and stored['owner'] == OWNER
     again = client.post('/trade/intents', headers=headers, json={'confirm': body['confirm'], 'pin': PIN})
     assert again.json()['id'] == r.json()['id']  # Same confirmation is idempotent, no second intent.
+    assert again.json()['sent_to_broker'] is False
     bad = client.post('/trade/preview', headers=headers, json={**FORM, 'buy_price': '940.5'})
     assert bad.status_code == 422 and bad.json()['detail'] == 'off_tick_grid'
 
@@ -230,6 +232,10 @@ def test_form_page_headers(client):
     assert r.text.count(f'nonce="{nonce}"') == 2 and '__NONCE__' not in r.text
     # Every form field resets the preview and PIN, and stale responses are dropped.
     assert 'resetPreview' in r.text and 'seq!==previewSeq' in r.text and 'seq!==quoteSeq' in r.text
+    # No order step exists yet: the page must not read as if an order was placed.
+    assert '還沒接上元大自動送單' in r.text and '確認儲存（不會送單）' in r.text and '確認送出' not in r.text
+    assert '才送買單' not in r.text and '才送賣單' not in r.text and '先到先賣' not in r.text
+    assert '待送出' not in r.text and '不會自動送單' in r.text and 'd.sent_to_broker===false' in r.text
 
 
 def test_bad_liff_id_keeps_form_closed(client, monkeypatch):
@@ -245,7 +251,7 @@ def test_pin_hash_roundtrip():
 
 def test_line_order_command_only_for_owner(client):
     from app.channels.commands import handle
-    assert handle(OWNER, '下單') == '開啟下單卡片：https://liff.line.me/1234567890-AbCdEfGh'
+    assert handle(OWNER, '下單') == '開啟下單卡片（測試階段：只儲存條件，不會送單）：https://liff.line.me/1234567890-AbCdEfGh'
     assert handle(OTHER, '下單') == '目前沒有開放下單。'
 
 
