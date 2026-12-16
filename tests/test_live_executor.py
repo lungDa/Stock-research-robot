@@ -36,7 +36,8 @@ class Broker:
         self.sent = []
         self.orders = []      # StkOrderList rows
         self.trades = []      # StkTradeList rows
-        self.store = {'StkStoreList': [{'StkCode': '2330', 'TradeKind': 0, 'TradingQty': 0, 'LotSize': 1000}]}
+        self.store = {'StkStoreList': [{'StkCode': '2330', 'TradeKind': 0, 'TradingQty': 0, 'OddTradingQty': 999,
+                                        'LotSize': 1000}]}
         self.band = {'limit_up': 1034.0, 'limit_down': 846.0}
         self.outcome = None   # override: callable(request) -> OrderOutcome
         self.counter = 0
@@ -51,8 +52,10 @@ class Broker:
     def store_summary(self):
         return self.store
 
-    def place_stock_order(self, request, *, limits, band, usage, instrument, trading_day, original=None,
+    def place_stock_order(self, request, *, limits, usage, instrument, trading_day, market='TW', original=None,
                           confirmed=frozenset()):
+        band = so.PriceBand(request.symbol, self.today, Decimal(str(self.band['limit_down'])),
+                            Decimal(str(self.band['limit_up']))) if request.action == 'new' else None
         so.validate(request, limits=limits, band=band, usage=usage, now=at(self.today, 10, 0), account=ACCOUNT,
                     instrument=instrument, trading_day=trading_day, original=original, production=True,
                     confirmed=confirmed)
@@ -81,8 +84,24 @@ def make(broker, env=None, notices=None):
     env = {'TRADE_SIGNING_KEY': KEY, 'TRADE_OWNER_LINE_ID': OWNER, 'SPARK_MAX_SHARES_PER_ORDER': '2000',
            'SPARK_MAX_NOTIONAL_PER_ORDER': '3000000', 'SPARK_MAX_NOTIONAL_PER_DAY': '5000000', **(env or {})}
     sink = notices if notices is not None else []
-    return lx.Executor(broker, env=env, is_session=lambda day: day.weekday() < 5,
-                       notify_send=lambda owner, text, key: sink.append((owner, text, key)))
+    ex = lx.Executor(broker, env=env, is_session=lambda day: day.weekday() < 5,
+                     notify_send=lambda owner, text, key: sink.append((owner, text, key)))
+    return ex
+
+
+@pytest.fixture(autouse=True)
+def release_leases():
+    yield
+    from app.db import Session, Lease
+    with Session.begin() as s:
+        s.query(Lease).delete()
+
+
+@pytest.fixture(autouse=True)
+def signing_key():
+    ledger.use_key(KEY)
+    yield
+    ledger.use_key(None)
 
 
 def arm(**kw):
@@ -95,6 +114,9 @@ def run(executor, when, mono=None):
 
 
 def new_day(broker, day):
+    from app.db import Session, Lease
+    with Session.begin() as s:  # Yesterday's executor is long gone; its lease expired.
+        s.query(Lease).delete()
     broker.today = day
     broker.orders, broker.trades = [], []
 
@@ -327,3 +349,97 @@ def test_order_reply_parsing():
     assert ys.parse_order_reply(two).state == 'unknown'
     assert ys.parse_order_reply(NS(Success=True, objValue=NS(ResultCount=NS(MsgCode='9999'), ResultList=[]))).state \
         == 'unknown'
+
+
+def test_second_executor_cannot_send_while_the_first_holds_the_lease():
+    arm()
+    broker = Broker()
+    first, second = make(broker), make(broker)
+    run(first, at(DAY1, 8, 50))
+    with pytest.raises(lx.Halt):
+        run(second, at(DAY1, 9, 0, 5))
+    assert broker.sent == []
+    first.release()
+    run(second, at(DAY1, 9, 0, 5))
+    assert len(broker.sent) == 2
+
+
+def test_settling_twice_counts_once_and_tampering_freezes():
+    arm(legs=[{'board': 'odd', 'shares': 10}], shares=10, notional='9400.00')
+    broker = Broker()
+    ex = make(broker)
+    run(ex, at(DAY1, 9, 0, 5))
+    broker.fill(broker.sent[0], 10, 940.0)
+    run(ex, at(DAY1, 13, 31))
+    ex.release()
+    again = make(broker)  # A restart after the close.
+    run(again, at(DAY1, 13, 33))
+    row = ledger.get_intent('i' * 20)
+    assert row.bought == 10 and row.state == 'holding'
+    from app.db import Session
+    with Session.begin() as s:
+        s.get(ledger.LiveIntent, row.id).bought = 1000  # A database writer without the key.
+    new_day(broker, DAY2)
+    broker.store['StkStoreList'][0]['TradingQty'] = 5000
+    run(make(broker), at(DAY2, 9, 0, 5))
+    assert [r.side for r in broker.sent] == ['buy'] and ledger.get_intent(row.id).reason == 'ledger_changed'
+
+
+def test_cancel_between_legs_stops_the_second_leg():
+    arm()
+    broker = Broker()
+    ex = make(broker)
+    original = broker.place_stock_order
+
+    def cancel_after_first(request, **kw):
+        outcome = original(request, **kw)
+        ledger.request_cancel('i' * 20, OWNER)
+        return outcome
+    broker.place_stock_order = cancel_after_first
+    run(ex, at(DAY1, 9, 0, 5))
+    assert len(broker.sent) == 1 and ex.counters.halted == 1
+
+
+def test_two_intents_on_one_symbol_share_the_inventory():
+    for name in ('i', 'j'):
+        ledger.create_intent(KEY, name * 20, OWNER, intent(legs=[{'board': 'odd', 'shares': 10}], shares=10,
+                                                            notional='9400.00'), now=1_765_000_000)
+    broker = Broker()
+    ex = make(broker)
+    run(ex, at(DAY1, 9, 0, 5))
+    for request in broker.sent:
+        broker.fill(request, 10, 940.0)
+    run(ex, at(DAY1, 13, 31))
+    new_day(broker, DAY2)
+    broker.store['StkStoreList'][0].update(TradingQty=10, OddTradingQty=10)  # Only one intent's shares are left.
+    run(make(broker), at(DAY2, 9, 0, 5))
+    assert [r.side for r in broker.sent].count('sell') == 0
+    assert {ledger.get_intent(n * 20).reason for n in 'ij'} == {'inventory_short'}
+
+
+def test_missing_sell_report_at_close_freezes_instead_of_settling():
+    arm(legs=[{'board': 'odd', 'shares': 10}], shares=10, notional='9400.00')
+    broker = Broker()
+    ex = make(broker)
+    run(ex, at(DAY1, 9, 0, 5))
+    broker.fill(broker.sent[0], 10, 940.0)
+    run(ex, at(DAY1, 13, 31))
+    new_day(broker, DAY2)
+    broker.store['StkStoreList'][0].update(TradingQty=10, OddTradingQty=10)
+    ex = make(broker)
+    run(ex, at(DAY2, 9, 0, 5))
+    broker.orders.clear()  # The final report lost the sell.
+    run(ex, at(DAY2, 13, 31))
+    assert ledger.get_intent('i' * 20).reason == 'order_unresolved'
+
+
+@pytest.mark.parametrize('field,value', [('SPrice', 0), ('SPrice', 945.0), ('OkQty', -1)])
+def test_bad_trade_values_freeze(field, value):
+    arm(legs=[{'board': 'odd', 'shares': 10}], shares=10, notional='9400.00')
+    broker = Broker()
+    ex = make(broker)
+    run(ex, at(DAY1, 9, 0, 5))
+    broker.fill(broker.sent[0], 10, 940.0)
+    broker.trades[0][field] = value
+    run(ex, at(DAY1, 9, 5), mono=at(DAY1, 9, 5).timestamp() + 100)
+    assert ledger.get_intent('i' * 20).reason == 'report_trade_values'

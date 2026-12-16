@@ -56,8 +56,12 @@ def config():
 
 
 def live_orders_on():
-    """True when confirmed cards become real orders (Render env TRADE_LIVE_ORDERS=true + a signing key)."""
-    return os.getenv('TRADE_LIVE_ORDERS', '').strip() == 'true' and len(os.getenv('TRADE_SIGNING_KEY', '')) >= 32
+    """True when confirmed cards become real orders.
+
+    Needs TRADE_LIVE_ORDERS=true, a signing key and the token that wakes the executor.
+    """
+    return (os.getenv('TRADE_LIVE_ORDERS', '').strip() == 'true' and len(os.getenv('TRADE_SIGNING_KEY', '')) >= 32
+            and bool(os.getenv('GITHUB_DISPATCH_TOKEN', '').strip()))
 
 
 def ready(cfg=None):
@@ -625,6 +629,9 @@ def _build(data):
         raise HTTPException(422, 'over_shares_per_order')
     # Market for the broker's quote (watchlist); fingerprinted, so it is bound to the confirmation.
     intent['market'] = 'TWO' if str((quote or {}).get('symbol', '')).upper().endswith('.TWO') else 'TW'
+    # The execution mode is part of what the owner confirms: a card previewed as "save only"
+    # can never be confirmed as a real order after the switch flips (the fingerprint changes).
+    intent['execution'] = 'live_v1' if live_orders_on() else 'save_only'
     return intent
 
 
@@ -681,24 +688,25 @@ async def create_intent(request: Request, authorization: str = Header(default=''
     if oi.fingerprint(current) != record['fingerprint']:
         raise HTTPException(410, '行情或交易日已變動，請重新預覽')
     intent_id = digest(nonce)[:20]
-    live = live_orders_on()
-    stored = {'id': intent_id, 'owner': owner, 'status': 'armed' if live else 'pending_review',
+    stored = {'id': intent_id, 'owner': owner, 'status': 'pending_review',
               'intent': record['intent'], 'fingerprint': record['fingerprint'], 'created_at': time.time(),
               'valid_session': record['intent']['session'], 'expires_at': session_close(record['intent']['session'])}
-    existing = get('trade:intent:' + intent_id)
-    if existing is not None:  # A retried confirmation: answer as before, create nothing.
-        if existing.get('fingerprint') != record['fingerprint']:
-            raise HTTPException(409, '確認碼已使用')
-        live = existing.get('status') == 'armed'
-    else:
-        if live:  # The signed ledger row first: the executor only reads the ledger.
-            from app.trading import live_ledger
-            live_ledger.create_intent(os.environ['TRADE_SIGNING_KEY'], intent_id, owner, record['intent'])
-        if not claim('trade:intent:' + intent_id, stored) and \
-                get('trade:intent:' + intent_id, {}).get('fingerprint') != record['fingerprint']:
-            raise HTTPException(409, '確認碼已使用')
-        if live:
+    live = record['intent'].get('execution') == 'live_v1'
+    if live:
+        # The signed ledger row is the one authoritative record (the executor reads only the
+        # ledger); a retried confirmation finds the same row and creates nothing.
+        from app.trading import live_ledger
+        stored['status'] = 'armed'
+        if live_ledger.create_intent(os.environ['TRADE_SIGNING_KEY'], intent_id, owner, record['intent']):
             wake_executor()
+        else:
+            row = live_ledger.get_intent(intent_id)
+            if row is None or row.owner != owner or json.loads(row.payload) != record['intent']:
+                raise HTTPException(409, '確認碼已使用')
+        claim('trade:intent:' + intent_id, stored)  # Display copy only.
+    elif not claim('trade:intent:' + intent_id, stored) and \
+            get('trade:intent:' + intent_id, {}).get('fingerprint') != record['fingerprint']:
+        raise HTTPException(409, '確認碼已使用')
     # Orders are sent later by the SPARK executor, never by this request.
     return {'id': intent_id, 'status': 'armed' if live else 'pending_review', 'sent_to_broker': False,
             'execution_status': 'scheduled' if live else 'saved_only', 'session': record['intent']['session']}
@@ -708,9 +716,6 @@ def wake_executor():
     """Start trade-wake.yml, which starts the SPARK executor at 08:40 of the order's session."""
     from app.services import spark_live
     token = os.getenv('GITHUB_DISPATCH_TOKEN', '').strip()
-    if not token:
-        LOG.info('trade_wake dispatch=off')
-        return
     spark_live._spawn(spark_live._dispatch, token, os.getenv('GITHUB_DISPATCH_REPO') or 'lungDa/Stock-research-robot',
                       'trade-wake.yml')
 
@@ -722,7 +727,7 @@ def form():
     # ready() already limits LIFF_ID to [0-9A-Za-z-]; escaping '<' keeps the JSON inert in <script> anyway.
     liff_id = json.dumps(config()['liff_id']).replace('<', '\\u003c')
     live = live_orders_on()
-    note = ('正式下單：確認後會在指定交易日 09:00 由系統向元大送出限價買單，成交後隔一個交易日起每天掛賣單。'
+    note = ('正式下單：確認後會在指定交易日開盤後由系統向元大送出限價買單，成交後隔一個交易日起每天掛賣單。'
             if live else '測試階段：這張卡片只儲存下單條件，還沒接上元大自動送單，元大帳戶不會出現委託或成交。')
     page = (FORM_HTML.replace('__LIFF_ID__', liff_id).replace('__NONCE__', nonce)
             .replace('__LIVE__', 'true' if live else 'false').replace('__NOTE__', note)
@@ -818,14 +823,14 @@ $("preview").addEventListener("click",async()=>{err("");resetPreview();const seq
   sell_price:$("sell").value.trim(),sell_gain_pct:$("gain").value.trim(),quantity_mode:$("mode").value,quantity:$("qty").value.trim()})});if(seq!==previewSeq)return;
   confirmToken=d.confirm;const i=d.intent;
   const legs=i.legs.map(l=>(l.board==="regular"?"一般盤 ":"盤中零股 ")+l.shares+" 股").join("、");
-  $("sum").textContent=`儲存的條件：${i.symbol} 買進價 ${i.buy_price}，${i.shares} 股（約 ${Number(i.notional).toLocaleString()} 元，${legs}）；賣出價 ${i.sell_price}${i.sell_gain_pct?`，或比成交均價漲 ${i.sell_gain_pct}%（以 ${i.buy_price} 成交約 ${i.gain_target_at_buy}）`:""}；${LIVE?`${i.session} 09:00 掛限價買單（當日有效），成交後隔一個交易日起每天掛限價賣單，直到賣完或傳「取消 編號」。`:`適用 ${i.session}。測試階段只儲存條件，不會自動送單。`}`;
+  $("sum").textContent=`儲存的條件：${i.symbol} 買進價 ${i.buy_price}，${i.shares} 股（約 ${Number(i.notional).toLocaleString()} 元，${legs}）；賣出價 ${i.sell_price}${i.sell_gain_pct?`，或比成交均價漲 ${i.sell_gain_pct}%（以 ${i.buy_price} 成交約 ${i.gain_target_at_buy}）`:""}；${LIVE?`${i.session} 開盤後掛限價買單（當日有效），成交後隔一個交易日起每天掛限價賣單，直到賣完或傳「取消 編號」。`:`適用 ${i.session}。測試階段只儲存條件，不會自動送單。`}`;
   $("sum").style.display="block";$("pinbox").style.display="block"}catch(e){if(seq===previewSeq)err(e.message)}});
 const FIELDS=["code","buy","sell","gain","mode","qty","preview","confirm"];
 function lock(on){for(const id of FIELDS)$(id).disabled=on}
 $("confirm").addEventListener("click",async()=>{err("");const token=confirmToken,pin=$("pin").value;$("pin").value="";
  if(!token){err("請先預覽");return}lock(true);  // No edits or new previews until this answer is in.
  try{const d=await api("/trade/intents",{method:"POST",body:JSON.stringify({confirm:token,pin:pin})});
-  confirmToken="";$("sum").textContent=d.execution_status==="scheduled"?"已排定（編號 "+d.id+"）："+d.session+" 09:00 由系統送出買單，送出與成交都會用 LINE 通知。":"已儲存下單條件（編號 "+d.id+"）。不會自動送單，元大帳戶不會有這筆委託。";$("pinbox").style.display="none"}
+  confirmToken="";$("sum").textContent=d.execution_status==="scheduled"?"已排定（編號 "+d.id.slice(0,8)+"）："+d.session+" 開盤後由系統送出買單（開盤前確認的在 09:00 送出），送出與成交都會用 LINE 通知。":"已儲存下單條件（編號 "+d.id+"）。不會自動送單，元大帳戶不會有這筆委託。";$("pinbox").style.display="none"}
  catch(e){err(e.message)}finally{lock(false)}});
 start();
 </script></body></html>"""

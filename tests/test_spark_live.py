@@ -260,4 +260,4 @@ def test_job_stops_after_repeated_executor_errors():
     result, _, _ = run_job(at(10, 0), steps=10 ** 6, needs_orders=lambda day: True,
                            executor_factory=lambda broker: Broken(broker))
     assert result['state'] == 'failed' and result['error'] == 'executor_failed'
-    assert result['executor_errors'] == ['ValueError'] * 5
+    assert result['executor_errors'] == 5

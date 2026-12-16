@@ -714,21 +714,42 @@ def test_live_mode_arms_a_signed_order_and_wakes_the_executor(client, monkeypatc
     assert spawned == [('token', 'lungDa/Stock-research-robot', 'trade-wake.yml')]
     again = client.post('/trade/intents', headers=headers, json={'confirm': body['confirm'], 'pin': PIN})
     assert again.json()['execution_status'] == 'scheduled' and len(spawned) == 1  # No second order, no second wake.
+    assert again.json()['id'] == r.json()['id']
     # A leg above the per-order share cap is refused at preview, before any confirmation.
     monkeypatch.setenv('SPARK_MAX_SHARES_PER_ORDER', '1000')
     r = client.post('/trade/preview', headers=headers, json=FORM)
     assert r.status_code == 422 and r.json()['detail'] == 'over_shares_per_order'
 
 
-def test_live_mode_needs_a_signing_key(client, monkeypatch):
+def test_live_mode_needs_a_signing_key_and_wake_token(client, monkeypatch):
     monkeypatch.setenv('TRADE_LIVE_ORDERS', 'true')
     monkeypatch.delenv('TRADE_SIGNING_KEY', raising=False)
+    monkeypatch.setenv('GITHUB_DISPATCH_TOKEN', 'token')
     assert 'const LIVE=false' in client.get('/trade/form').text
+    monkeypatch.setenv('TRADE_SIGNING_KEY', 's' * 40)
+    monkeypatch.delenv('GITHUB_DISPATCH_TOKEN')
+    assert 'const LIVE=false' in client.get('/trade/form').text
+
+
+def test_save_only_preview_cannot_be_confirmed_as_a_live_order(client, monkeypatch):
+    from app.services import spark_live
+    from app.trading import live_ledger
+    monkeypatch.setattr(spark_live, '_spawn', lambda *a: None)
+    headers = login(client, monkeypatch)
+    body = client.post('/trade/preview', headers=headers, json=FORM).json()
+    assert body['intent']['execution'] == 'save_only'
+    monkeypatch.setenv('TRADE_LIVE_ORDERS', 'true')  # Switched on while the card is open.
+    monkeypatch.setenv('TRADE_SIGNING_KEY', 's' * 40)
+    monkeypatch.setenv('GITHUB_DISPATCH_TOKEN', 'token')
+    monkeypatch.setenv('SPARK_MAX_SHARES_PER_ORDER', '2000')
+    r = client.post('/trade/intents', headers=headers, json={'confirm': body['confirm'], 'pin': PIN})
+    assert r.status_code == 410 and live_ledger.live_intents() == []
 
 
 def test_line_order_list_and_cancel(client, monkeypatch):
     from app.channels.commands import handle
     from app.trading import live_ledger
+    monkeypatch.setenv('TRADE_SIGNING_KEY', 's' * 40)
     intent = {'symbol': '2330', 'buy_price': '940.00', 'sell_price': '990.00', 'shares': 10, 'session': '2026-12-16'}
     live_ledger.create_intent('s' * 40, 'abcdef0123456789abcd', OWNER, intent)
     assert handle(OTHER, '查單') == '目前沒有開放下單。'

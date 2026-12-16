@@ -25,20 +25,23 @@ SELF = 'trade-wake.yml'
 WATCHER = 'spark-live.yml'
 
 
-def next_target(now, is_session):
-    """08:40 (or now) on the next session day that can still run, or None if the calendar is unknown."""
+def next_target(now, is_session, has_work=lambda day: True, horizon=60):
+    """08:40 (or now) on the first session day that can still run AND has work.
+
+    Returns (target, None), (None, 'calendar_unknown') or (None, 'nothing').
+    """
     day = now.date()
-    for _ in range(30):
+    for _ in range(horizon):
         state = is_session(day)
         if state is None:
-            return None
-        if state is True:
+            return None, 'calendar_unknown'
+        if state is True and (day > now.date() or now.time() < LAST_START) and has_work(day):
             if day > now.date():
-                return datetime.combine(day, WAKE_AT, now.tzinfo)
-            if now.time() < LAST_START:
-                return max(now, datetime.combine(day, WAKE_AT, now.tzinfo))
+                return datetime.combine(day, WAKE_AT, now.tzinfo), None
+            return max(now, datetime.combine(day, WAKE_AT, now.tzinfo)), None
         day += timedelta(days=1)
-    return None
+    return None, 'nothing'
+
 
 
 def dispatch(workflow, env):  # pragma: no cover - calls GitHub
@@ -68,12 +71,12 @@ def run(env=None, *, clock=time.time, sleep=time.sleep, is_session=None, has_wor
         has_work = needs_run
     now = datetime.fromtimestamp(clock(), sl.TAIPEI)
     started = clock()
-    target = next_target(now, is_session)
-    if target is None:
+    target, why = next_target(now, is_session, has_work)
+    if why == 'calendar_unknown':
         if alert:
-            alert('calendar', '下單排程：交易日曆讀不到，明天可能不會自動掛單，請檢查。')
+            alert('calendar', '下單排程：交易日曆讀不到，之後可能不會自動掛單，請檢查。')
         return {'state': 'failed', 'error': 'calendar_unknown'}
-    if not has_work(target.date()):
+    if target is None:
         return {'state': 'nothing'}
     wait = (target - now).total_seconds()
     if wait > WAIT_MAX:
@@ -108,8 +111,8 @@ def owner_alert(env):  # pragma: no cover - calls LINE
 def main():  # pragma: no cover - entry point
     try:
         result = run(alert=owner_alert(os.environ))
-    except Exception as exc:  # Fixed codes only: no URLs, tokens or bodies.
-        result = {'state': 'failed', 'error': type(exc).__name__}
+    except Exception:  # Fixed codes only: no URLs, tokens, bodies or exception text.
+        result = {'state': 'failed', 'error': 'exception'}
     print(json.dumps(result, sort_keys=True))
     raise SystemExit(0 if result.get('state') in ('nothing', 'relayed', 'already_running', 'started') else 1)
 

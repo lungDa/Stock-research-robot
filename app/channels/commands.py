@@ -111,7 +111,7 @@ def order_command(user, command, arg):
     if command == '查單':
         if not rows:
             return '目前沒有系統下單。'
-        words = {'armed': '待買進', 'active': '買單已掛', 'holding': '持有中，每日掛賣單', 'cancel_requested': '取消中',
+        words = {'armed': '待買進', 'active': '買進日，處理中', 'holding': '持有中，每日掛賣單', 'cancel_requested': '取消中',
                  'done': '已結束', 'cancelled': '已取消', 'frozen': '已暫停（需人工確認）', 'expired': '已過期未送'}
         lines = []
         for row in rows[:10]:
@@ -119,13 +119,14 @@ def order_command(user, command, arg):
             lines.append(f"{row.id[:8]} {intent['symbol']} 買{intent['buy_price']} 賣{intent['sell_price']} "
                          f"{intent['shares']}股：{words.get(row.state, row.state)}（買進{row.bought} 已賣{row.sold}）")
         return '\n'.join(lines) + '\n取消請傳「取消 編號」。'
-    matches = [row for row in rows if row.id.startswith(arg)]
+    matches = live_ledger.find_owner_intents(user, arg)
     if len(matches) != 1:
         return '找不到這個編號，請傳「查單」看編號。' if not matches else '編號重複，請多打幾碼。'
     state = live_ledger.request_cancel(matches[0].id, user)
     return {'cancelled': '已取消，不會再送單。', 'cancel_requested': '已收到取消，系統會撤掉今天未成交的委託，之後不再掛單，完成後用 LINE 通知。',
             'done': '這筆已經結束，不需要取消。', 'frozen': '這筆已暫停，系統不會再處理；如有未成交委託請到元大 App 取消。',
-            'expired': '這筆已過期，沒有送單。'}.get(state, '取消失敗，請稍後再試。')
+            'expired': '這筆已過期，沒有送單。', 'tampered': '這筆紀錄異常，系統不會再處理；如有未成交委託請到元大 App 取消。'}.get(
+                state, '取消失敗，請稍後再試。')
 
 
 def handle(user,text):

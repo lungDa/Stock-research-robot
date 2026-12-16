@@ -42,7 +42,7 @@ def line_send(owner, text, event_id):  # pragma: no cover - calls LINE
 
 def run(env=None, *, session_factory=ys.SparkSession, clock=time.time, sleep=time.sleep,
         read=None, write=None, trading_day=None, reserve=None, executor_factory=None, needs_orders=None,
-        monotonic=time.monotonic, after=None):
+        monotonic=time.monotonic):
     from app import db
     from app.services.trading_calendar import session as is_session
     env = os.environ if env is None else env
@@ -110,9 +110,9 @@ def run(env=None, *, session_factory=ys.SparkSession, clock=time.time, sleep=tim
                             executor_errors = 0
                         except ys.SparkError:
                             raise
-                        except Exception as exc:  # The ledger keeps every step safe to repeat.
+                        except Exception:  # The ledger keeps every step safe to repeat.
                             executor_errors += 1
-                            result.setdefault('executor_errors', []).append(type(exc).__name__[:40])
+                            result['executor_errors'] = result.get('executor_errors', 0) + 1
                             if executor_errors >= 5:
                                 raise ys.SparkError('executor_failed')
                     wants = sl.active_wants(tick, read(sl.WANT_KEY, {}))
@@ -148,36 +148,27 @@ def run(env=None, *, session_factory=ys.SparkSession, clock=time.time, sleep=tim
         failures += list(getattr(session, 'cleanup_failures', []) or [])
         shutil.rmtree(log_dir, ignore_errors=True)
         executor = locals().get('executor')
+        if executor is not None and hasattr(executor, 'release'):
+            try:
+                executor.release()
+            except Exception:
+                failures.append('executor_lease')
         if executor is not None:
             counts = executor.counters
             result['orders'] = {'sent': counts.sent, 'accepted': counts.accepted, 'rejected': counts.rejected,
                                 'unknown': counts.unknown, 'frozen': counts.frozen,
                                 'closed_days': counts.closed_days, 'notices_sent': counts.notices_sent}
-        if orders_due and after is not None:
-            try:
-                after(result)  # e.g. schedule the next day's wake-up
-            except Exception as exc:
-                result['after_error'] = type(exc).__name__[:40]
+
         if failures:
             result['cleanup_failed'] = sorted(set(failures))
     return result
-
-
-def schedule_next_wake(result):  # pragma: no cover - calls GitHub
-    """Order work left after today (holdings to sell, later buys): wake up for the next session."""
-    from datetime import date
-    from app.trading.live_executor import needs_run
-    from jobs import trade_wake
-    if needs_run(date.max):  # Any live intent at all.
-        trade_wake.dispatch(trade_wake.SELF, os.environ)
-        result['next_wake'] = 'dispatched'
 
 
 def main():
     from jobs.spark_probe import silence_process
     result_fd = silence_process()
     try:
-        result = run(after=schedule_next_wake)
+        result = run()
     except Exception as exc:  # Never print SDK exception text.
         result = {'state': 'failed', 'error': type(exc).__name__}
     os.write(result_fd, (json.dumps(result, sort_keys=True) + '\n').encode())

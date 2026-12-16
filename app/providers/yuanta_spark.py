@@ -1134,22 +1134,39 @@ class SparkSession:
         return to_plain(self._call("fut_spread_store", self.settings.account, self._lang()))
 
     # Orders (the only SDK calls here that change anything) ------------------
-    def place_stock_order(self, request, *, limits, band, usage, instrument, trading_day,
-                          original=None, confirmed=frozenset(), env=None):
+    def place_stock_order(self, request, *, limits, usage, instrument, trading_day, market="TW",
+                          original=None, confirmed=frozenset()):
         """Send one new or cancel stock order after validating it here.
 
-        Returns ``OrderOutcome``. Never raises for an SDK or broker failure and
-        never retries: anything that is not a clear, complete acceptance is
-        ``unknown`` and must be reconciled from the broker's report.
+        The price band for a new order comes from this session's own watchlist
+        snapshot, not from the caller. Returns ``OrderOutcome``. Never raises
+        for an SDK or broker failure and never retries: anything that is not a
+        clear, complete acceptance is ``unknown`` and must be reconciled from
+        the broker's report.
         """
+        from decimal import Decimal, InvalidOperation
         from app.providers import yuanta_spark_orders as so
-        env = os.environ if env is None else env
-        if not self._allow_orders or env.get("YUANTA_SPARK_ALLOW_PROD_ORDERS", "").strip() != "true":
+
+        def enabled():
+            return self._allow_orders and os.environ.get("YUANTA_SPARK_ALLOW_PROD_ORDERS", "").strip() == "true"
+        if not enabled():
             raise PermissionError("orders are not enabled for this session")
         if request.action not in ("new", "cancel"):
             raise PermissionError("only new and cancel orders are supported")
         if self.settings.kind != "stock":
             raise SparkError("wrong_account_kind")
+        band = None
+        if request.action == "new":
+            symbol = f"{request.symbol}.{'TWO' if market == 'TWO' else 'TW'}"
+            quotes, _ = self.watchlist([symbol])
+            snap = quotes.get(symbol) or {}
+            try:
+                band = so.PriceBand(request.symbol, self._now().date(), Decimal(str(snap.get("limit_down"))),
+                                    Decimal(str(snap.get("limit_up"))))
+            except (InvalidOperation, ValueError, TypeError):
+                raise so.OrderRejected("stale_price_band") from None
+            if not (band.down.is_finite() and band.up.is_finite() and Decimal("0") < band.down < band.up):
+                raise so.OrderRejected("stale_price_band")
         fields, _ = so.validate(request, limits=limits, band=band, usage=usage, now=self._now(),
                                 account=self.settings.account, instrument=instrument, trading_day=trading_day,
                                 original=original, production=self.settings.environment == "PROD",
@@ -1165,10 +1182,13 @@ class SparkSession:
                 raise SparkError("not_logged_in")
             self._check_events()
             self._limiter.wait(ORDER_METHOD)
+            self._check_events()  # A disconnect while waiting ends the session before anything is sent.
+            if not enabled():
+                raise PermissionError("orders are not enabled for this session")
             try:
                 reply = getattr(self._trader, ORDER_METHOD)(self.settings.account, orders, self._lang())
             except Exception as exc:  # The order may or may not have reached the broker.
-                return OrderOutcome("unknown", "sdk_" + type(exc).__name__[:30])
+                return OrderOutcome("unknown", "sdk_error")
         return parse_order_reply(reply)
 
 

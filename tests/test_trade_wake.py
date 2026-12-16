@@ -19,12 +19,16 @@ def clocked(start):
 
 def test_next_target():
     tue = datetime(2026, 12, 15, 18, 0, tzinfo=TAIPEI)
-    assert tw.next_target(tue, weekday) == datetime(2026, 12, 16, 8, 40, tzinfo=TAIPEI)
+    assert tw.next_target(tue, weekday) == (datetime(2026, 12, 16, 8, 40, tzinfo=TAIPEI), None)
     fri = datetime(2026, 12, 18, 14, 0, tzinfo=TAIPEI)
-    assert tw.next_target(fri, weekday) == datetime(2026, 12, 21, 8, 40, tzinfo=TAIPEI)
+    assert tw.next_target(fri, weekday)[0] == datetime(2026, 12, 21, 8, 40, tzinfo=TAIPEI)
     morning = datetime(2026, 12, 15, 10, 0, tzinfo=TAIPEI)
-    assert tw.next_target(morning, weekday) == morning  # Same session, still time: now.
-    assert tw.next_target(morning, lambda d: None) is None
+    assert tw.next_target(morning, weekday) == (morning, None)  # Same session, still time: now.
+    assert tw.next_target(morning, lambda d: None) == (None, 'calendar_unknown')
+    # The first session that actually has work, not just the next session.
+    later = tw.next_target(tue, weekday, has_work=lambda d: d >= date(2026, 12, 18))
+    assert later == (datetime(2026, 12, 18, 8, 40, tzinfo=TAIPEI), None)
+    assert tw.next_target(tue, weekday, has_work=lambda d: False) == (None, 'nothing')
 
 
 def test_relays_when_the_wait_is_longer_than_one_run():

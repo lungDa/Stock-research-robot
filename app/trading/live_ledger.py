@@ -15,13 +15,16 @@ Three tables, all written with compare-and-swap on a version column:
 
 Authorisation: Render signs each armed intent with ``TRADE_SIGNING_KEY``
 (HMAC-SHA256); the executor verifies it, so a database writer without the key
-cannot create an executable order.
+cannot create an executable order. Every later write also stores a MAC over
+the whole row (state, fills, order numbers), so a changed row is detected and
+frozen instead of being trusted.
 """
 from __future__ import annotations
 
 import hashlib
 import hmac
 import json
+import os
 import time
 from decimal import Decimal
 
@@ -55,6 +58,7 @@ class LiveIntent(Base):
     reconciled_through: Mapped[str] = mapped_column(String(10), default="")  # last session fully closed out
     version: Mapped[int] = mapped_column(Integer, default=0)
     updated_at: Mapped[float] = mapped_column(Float, default=0.0)
+    mac: Mapped[str] = mapped_column(String(64), default="")
 
 
 class LiveOrder(Base):
@@ -76,6 +80,7 @@ class LiveOrder(Base):
     cancel_state: Mapped[str] = mapped_column(String(16), default="")  # ''/requested/sent/rejected/unknown
     version: Mapped[int] = mapped_column(Integer, default=0)
     updated_at: Mapped[float] = mapped_column(Float, default=0.0)
+    mac: Mapped[str] = mapped_column(String(64), default="")
     __table_args__ = (UniqueConstraint("intent_id", "side", "board", "trade_date"),)
 
 
@@ -87,6 +92,47 @@ class LiveOutbox(Base):
     state: Mapped[str] = mapped_column(String(10), index=True)  # pending / sent / failed
     attempts: Mapped[int] = mapped_column(Integer, default=0)
     created_at: Mapped[float] = mapped_column(Float)
+
+
+INTENT_FIELDS = ("id", "owner", "policy", "payload", "signature", "created_at", "state", "reason", "bought", "cost",
+                 "sold", "reconciled_through", "version")
+ORDER_FIELDS = ("request_id", "intent_id", "side", "board", "trade_date", "symbol", "shares", "price", "state",
+                "order_no", "code", "report_status", "filled", "filled_value", "cancel_state", "version")
+_key = None
+
+
+def use_key(key):
+    """Set the signing key for this process (the executor passes its own env)."""
+    global _key
+    _key = key
+
+
+def current_key():
+    key = _key if _key is not None else os.environ.get("TRADE_SIGNING_KEY", "")
+    if not isinstance(key, str) or len(key) < 32:
+        raise RuntimeError("signing key missing")
+    return key
+
+
+def _row_mac(kind, values, fields):
+    data = {name: values[name] for name in fields}
+    data["created_at"] = int(data["created_at"]) if "created_at" in data else None
+    return hmac.new(current_key().encode(), (kind + canonical(data)).encode(), hashlib.sha256).hexdigest()
+
+
+def _values(row, fields):
+    return {name: getattr(row, name) for name in fields}
+
+
+def intact(row):
+    """True when the row is exactly as the last keyed writer left it."""
+    fields = INTENT_FIELDS if isinstance(row, LiveIntent) else ORDER_FIELDS
+    kind = "intent" if isinstance(row, LiveIntent) else "order"
+    try:
+        expected = _row_mac(kind, _values(row, fields), fields)
+    except (RuntimeError, TypeError, ValueError):
+        return False
+    return hmac.compare_digest(expected, row.mac or "")
 
 
 def canonical(fields):
@@ -120,11 +166,12 @@ def create_intent(key, intent_id, owner, intent, now=None):
     """Store a signed, armed intent. Returns False when the id already exists."""
     created = int(time.time() if now is None else now)
     signature = sign(key, signed_fields(intent_id, owner, intent, created))
+    values = dict(id=intent_id, owner=owner, policy=POLICY, payload=canonical(intent), signature=signature,
+                  created_at=created, state="armed", reason="", bought=0, cost="0", sold=0, reconciled_through="",
+                  version=0)
     try:
         with Session.begin() as s:
-            s.add(LiveIntent(id=intent_id, owner=owner, policy=POLICY, payload=canonical(intent),
-                             signature=signature, created_at=created, state="armed", version=0,
-                             updated_at=time.time()))
+            s.add(LiveIntent(**values, updated_at=time.time(), mac=_row_mac("intent", values, INTENT_FIELDS)))
         return True
     except IntegrityError:
         return False
@@ -143,9 +190,22 @@ def live_intents():
 
 
 def owner_intents(owner, limit=20):
+    """Open intents first (all of them), then the most recent finished ones."""
     with Session() as s:
-        return list(s.scalars(select(LiveIntent).where(LiveIntent.owner == owner)
+        live = list(s.scalars(select(LiveIntent).where(LiveIntent.owner == owner, LiveIntent.state.in_(LIVE_STATES))
+                              .order_by(LiveIntent.created_at.desc())))
+        done = list(s.scalars(select(LiveIntent).where(LiveIntent.owner == owner, LiveIntent.state.not_in(LIVE_STATES))
                               .order_by(LiveIntent.created_at.desc()).limit(limit)))
+    return live + done
+
+
+def find_owner_intents(owner, prefix):
+    """Every intent of this owner whose id starts with prefix (hex only), regardless of age."""
+    if not prefix or any(ch not in "0123456789abcdef" for ch in prefix):
+        return []
+    with Session() as s:
+        return list(s.scalars(select(LiveIntent).where(LiveIntent.owner == owner,
+                                                       LiveIntent.id.startswith(prefix, autoescape=True))))
 
 
 def move_intent(row, **values):
@@ -153,11 +213,15 @@ def move_intent(row, **values):
 
     A cancelled or frozen intent never moves again, except frozen -> frozen.
     """
-    values = dict(values, version=row.version + 1, updated_at=time.time())
+    if row.state in FINAL_STATES:
+        return False
+    values = dict(values, version=row.version + 1)
+    merged = {**_values(row, INTENT_FIELDS), **values}
+    values.update(updated_at=time.time(), mac=_row_mac("intent", merged, INTENT_FIELDS))
     with Session.begin() as s:
         changed = s.execute(update(LiveIntent).where(
             LiveIntent.id == row.id, LiveIntent.version == row.version,
-            LiveIntent.state.not_in(("cancelled", "frozen", "done", "expired"))).values(**values)).rowcount
+            LiveIntent.state.not_in(FINAL_STATES)).values(**values)).rowcount
     if changed:
         for name, value in values.items():
             setattr(row, name, value)
@@ -170,6 +234,8 @@ def request_cancel(intent_id, owner):
         row = get_intent(intent_id)
         if row is None or row.owner != owner:
             return None
+        if not intact(row):
+            return "tampered"
         if row.state in FINAL_STATES:
             return row.state
         target = "cancelled" if row.state == "armed" else "cancel_requested"
@@ -192,18 +258,21 @@ def orders_on(trade_date):
 
 def reserve_order(request_id, intent_id, side, board, trade_date, symbol, shares, price):
     """Persist the order as 'submitting' before it is sent. False if this leg/day already has one."""
+    values = dict(request_id=request_id, intent_id=intent_id, side=side, board=board, trade_date=trade_date,
+                  symbol=symbol, shares=int(shares), price=f"{Decimal(price):.2f}", state="submitting", order_no="",
+                  code="", report_status=-1, filled=0, filled_value="0", cancel_state="", version=0)
     try:
         with Session.begin() as s:
-            s.add(LiveOrder(request_id=request_id, intent_id=intent_id, side=side, board=board,
-                            trade_date=trade_date, symbol=symbol, shares=int(shares), price=f"{Decimal(price):.2f}",
-                            state="submitting", version=0, updated_at=time.time()))
+            s.add(LiveOrder(**values, updated_at=time.time(), mac=_row_mac("order", values, ORDER_FIELDS)))
         return True
     except IntegrityError:
         return False
 
 
 def move_order(row, **values):
-    values = dict(values, version=row.version + 1, updated_at=time.time())
+    values = dict(values, version=row.version + 1)
+    merged = {**_values(row, ORDER_FIELDS), **values}
+    values.update(updated_at=time.time(), mac=_row_mac("order", merged, ORDER_FIELDS))
     with Session.begin() as s:
         changed = s.execute(update(LiveOrder).where(LiveOrder.request_id == row.request_id,
                                                     LiveOrder.version == row.version).values(**values)).rowcount

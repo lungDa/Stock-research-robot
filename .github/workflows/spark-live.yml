@@ -10,7 +10,6 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
-  actions: write   # schedule trade-wake.yml when order work is left for later sessions
 concurrency:
   group: yuanta-spark-account
   cancel-in-progress: false
@@ -63,5 +62,24 @@ jobs:
           SPARK_MAX_NOTIONAL_PER_ORDER: ${{ vars.SPARK_MAX_NOTIONAL_PER_ORDER }}
           SPARK_MAX_ORDERS_PER_DAY: ${{ vars.SPARK_MAX_ORDERS_PER_DAY }}
           SPARK_MAX_NOTIONAL_PER_DAY: ${{ vars.SPARK_MAX_NOTIONAL_PER_DAY }}
-          GITHUB_TOKEN: ${{ github.token }}
         run: python -m jobs.spark_live
+  next-wake:
+    # Separate job without Yuanta credentials: hand over to trade-wake.yml, which
+    # checks the ledger and sleeps until the next session that has order work.
+    needs: watch
+    if: always() && github.ref == 'refs/heads/main' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    permissions:
+      actions: write
+    steps:
+      - name: Dispatch the next wake-up
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          code=$(curl -s -o /dev/null -w '%{http_code}' -X POST \
+            -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$REPO/actions/workflows/trade-wake.yml/dispatches" -d '{"ref":"main"}')
+          echo "dispatch status=$code"
+          test "$code" = "204"
