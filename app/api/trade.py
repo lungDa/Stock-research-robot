@@ -768,14 +768,14 @@ $("preview").addEventListener("click",async()=>{err("");resetPreview();const seq
   sell_price:$("sell").value.trim(),sell_gain_pct:$("gain").value.trim(),quantity_mode:$("mode").value,quantity:$("qty").value.trim()})});if(seq!==previewSeq)return;
   confirmToken=d.confirm;const i=d.intent;
   const legs=i.legs.map(l=>(l.board==="regular"?"一般盤 ":"盤中零股 ")+l.shares+" 股").join("、");
-  $("sum").textContent=`${i.symbol} 跌到 ${i.buy_price} 才送買單，買 ${i.shares} 股（約 ${Number(i.notional).toLocaleString()} 元，${legs}），買進成交後，漲到 ${i.sell_price}${i.sell_gain_pct?`，或比成交均價漲 ${i.sell_gain_pct}%（以 ${i.buy_price} 成交約 ${i.gain_target_at_buy}）`:""}才送賣單，先到先賣。僅限 ${i.session} 當日有效。`;
+  $("sum").textContent=`${i.symbol} 跌到 ${i.buy_price} 才送買單，買 ${i.shares} 股（約 ${Number(i.notional).toLocaleString()} 元，${legs}），買進成交後，漲到 ${i.sell_price}${i.sell_gain_pct?`，或比成交均價漲 ${i.sell_gain_pct}%（以 ${i.buy_price} 成交約 ${i.gain_target_at_buy}）`:""}才送賣單，先到先賣。僅限 ${i.session} 當日有效。（測試階段：以上只是儲存的條件，不會自動送單）`;
   $("sum").style.display="block";$("pinbox").style.display="block"}catch(e){if(seq===previewSeq)err(e.message)}});
 const FIELDS=["code","buy","sell","gain","mode","qty","preview","confirm"];
 function lock(on){for(const id of FIELDS)$(id).disabled=on}
 $("confirm").addEventListener("click",async()=>{err("");const token=confirmToken,pin=$("pin").value;$("pin").value="";
  if(!token){err("請先預覽");return}lock(true);  // No edits or new previews until this answer is in.
  try{const d=await api("/trade/intents",{method:"POST",body:JSON.stringify({confirm:token,pin:pin})});
-  confirmToken="";$("sum").textContent="已儲存下單條件（編號 "+d.id+"）。尚未送到元大，帳戶不會有這筆委託。";$("pinbox").style.display="none"}
+  confirmToken="";$("sum").textContent=d.sent_to_broker===false?"已儲存下單條件（編號 "+d.id+"）。不會自動送單，元大帳戶不會有這筆委託。":"已處理（編號 "+d.id+"），請到元大確認委託狀態。";$("pinbox").style.display="none"}
  catch(e){err(e.message)}finally{lock(false)}});
 start();
 </script></body></html>"""

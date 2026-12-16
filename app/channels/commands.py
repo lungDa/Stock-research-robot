@@ -95,7 +95,7 @@ def order_card_link(user):
     from app.api.trade import ready
     if not ready() or user != os.getenv('TRADE_OWNER_LINE_ID', '').strip():
         return '目前沒有開放下單。'
-    return '開啟下單卡片：https://liff.line.me/' + os.getenv('LIFF_ID', '').strip()
+    return '開啟下單卡片（測試階段：只儲存條件，不會送單）：https://liff.line.me/' + os.getenv('LIFF_ID', '').strip()
 
 def handle(user,text):
     command,arg=parse(text)
