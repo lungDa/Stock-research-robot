@@ -6,8 +6,11 @@ package for the host OS (linux-x64 on GitHub Actions).
 
 Safety rules enforced here:
 - Only the read-only ``Get*Sync`` functions registered in ``QUERIES`` can be
-  called (including earmark, prefunded-margin and strategy *queries*). Every
-  SDK method that sends, changes or deletes anything is refused.
+  called through ``_call`` (including earmark, prefunded-margin and strategy
+  *queries*). The one exception is ``place_stock_order`` (new and cancel stock
+  orders only), which needs ``allow_orders=True`` on the session AND
+  ``YUANTA_SPARK_ALLOW_PROD_ORDERS=true`` at send time, and validates the order
+  itself. Every other SDK method that sends, changes or deletes is refused.
 - Credentials come from the environment and are never logged. The login reply
   (customer name and national ID) is discarded without being inspected.
 - Calls are spaced by Yuanta's published per-function limits.
@@ -568,7 +571,7 @@ _SDK = None
 
 KNOWN_LOG_TAGS = frozenset({
     "Open", "Close", "Dispose", "Login", "LogOut", "TestConnect", "GetAPIInfo",
-    "GetAPIInfoForJson", "SetLogHandle", "OnResponse",
+    "GetAPIInfoForJson", "SetLogHandle", "OnResponse", "SendStockOrder", "SendStockOrderSync",
     "開啟連線", "關閉連線", "登入", "登出", "連線", "斷線", "憑證", "簽章", "加簽",
 }) | QUERY_METHODS | frozenset(method[:-4] for method in QUERY_METHODS)
 KNOWN_EXCEPTION_TYPES = frozenset({
@@ -715,7 +718,7 @@ class SparkSession:
     """One logged-in, read-only SPARK connection. Single-use context manager."""
 
     def __init__(self, settings, *, sdk=None, list_type=None, log_dir=None, timeout=20.0,
-                 limiter=None, clock=None, pfx_check=None, ready_check=None):
+                 limiter=None, clock=None, pfx_check=None, ready_check=None, allow_orders=False):
         if not isinstance(settings, SparkSettings):
             raise TypeError("settings must be SparkSettings")
         self.settings = settings
@@ -735,7 +738,8 @@ class SparkSession:
         self._owns_log_dir = not log_dir
         self._log_dir = log_dir or tempfile.mkdtemp(prefix="spark-log-")
         self._timeout = timeout
-        self._limiter = limiter or RateLimiter({method: gap for method, _, gap in QUERIES.values()})
+        self._limiter = limiter or RateLimiter({**{method: gap for method, _, gap in QUERIES.values()},
+                                                "SendStockOrderSync": 1.0})
         self._now = clock or (lambda: datetime.now(TAIPEI))
         self._events = queue.Queue()
         self._trader = None
@@ -744,6 +748,8 @@ class SparkSession:
         self._lock = threading.RLock()
         self._keep_values = True
         self.cleanup_failures = []
+        # Sending orders needs this flag AND YUANTA_SPARK_ALLOW_PROD_ORDERS=true at send time.
+        self._allow_orders = allow_orders is True
 
     @property
     def state(self):
@@ -1126,3 +1132,78 @@ class SparkSession:
 
     def fut_spread_store(self):
         return to_plain(self._call("fut_spread_store", self.settings.account, self._lang()))
+
+    # Orders (the only SDK calls here that change anything) ------------------
+    def place_stock_order(self, request, *, limits, band, usage, instrument, trading_day,
+                          original=None, confirmed=frozenset(), env=None):
+        """Send one new or cancel stock order after validating it here.
+
+        Returns ``OrderOutcome``. Never raises for an SDK or broker failure and
+        never retries: anything that is not a clear, complete acceptance is
+        ``unknown`` and must be reconciled from the broker's report.
+        """
+        from app.providers import yuanta_spark_orders as so
+        env = os.environ if env is None else env
+        if not self._allow_orders or env.get("YUANTA_SPARK_ALLOW_PROD_ORDERS", "").strip() != "true":
+            raise PermissionError("orders are not enabled for this session")
+        if request.action not in ("new", "cancel"):
+            raise PermissionError("only new and cancel orders are supported")
+        if self.settings.kind != "stock":
+            raise SparkError("wrong_account_kind")
+        fields, _ = so.validate(request, limits=limits, band=band, usage=usage, now=self._now(),
+                                account=self.settings.account, instrument=instrument, trading_day=trading_day,
+                                original=original, production=self.settings.environment == "PROD",
+                                confirmed=confirmed)
+        order = self._sdk.StockOrder()
+        order.Identify = 1
+        for name, value in fields.items():
+            setattr(order, name, value)
+        orders = self._list[self._sdk.StockOrder]()
+        orders.Add(order)
+        with self._lock:
+            if self._state != "logged_in" or self._trader is None:
+                raise SparkError("not_logged_in")
+            self._check_events()
+            self._limiter.wait(ORDER_METHOD)
+            try:
+                reply = getattr(self._trader, ORDER_METHOD)(self.settings.account, orders, self._lang())
+            except Exception as exc:  # The order may or may not have reached the broker.
+                return OrderOutcome("unknown", "sdk_" + type(exc).__name__[:30])
+        return parse_order_reply(reply)
+
+
+@dataclass(frozen=True)
+class OrderOutcome:
+    """accepted (order_no set), rejected (broker said no, complete reply) or unknown."""
+    state: str
+    code: str = ""
+    order_no: str = ""
+
+
+ORDER_METHOD = "SendStockOrderSync"
+ORDER_NO = re.compile(r"^[0-9A-Za-z]{5,6}$")
+ERR_NO = re.compile(r"^[0-9A-Za-z]{1,8}$")
+
+
+def parse_order_reply(reply):
+    """Classify a SendStockOrderSync reply without keeping any broker text."""
+    try:
+        if reply is None or reply.Success is not True or reply.objValue is None:
+            return OrderOutcome("unknown", "reply_failed")
+        result = reply.objValue
+        status = result.ResultCount
+        rows = list(result.ResultList or [])
+        msg_code = str(status.MsgCode or "").strip()
+        if msg_code != "0001" or len(rows) != 1:
+            return OrderOutcome("unknown", "status_" + (msg_code if ERR_NO.fullmatch(msg_code) else "bad"))
+        row = rows[0]
+        reply_code = int(row.ReplyCode)
+        order_no = str(row.OrderNO or "").strip()
+        err_no = str(row.ErrNO or "").strip()
+        if reply_code == 0 and ORDER_NO.fullmatch(order_no):
+            return OrderOutcome("accepted", "", order_no)
+        if reply_code != 0 and ERR_NO.fullmatch(err_no):
+            return OrderOutcome("rejected", "err_" + err_no)
+        return OrderOutcome("unknown", "reply_incomplete")
+    except Exception:
+        return OrderOutcome("unknown", "reply_unreadable")

@@ -127,14 +127,14 @@ def read_quote(code, market, now):
             'high': f'{high:.2f}' if high else None, 'low': f'{low:.2f}' if low else None, 'source': 'spark'}
 
 
-def _dispatch(token, repo):
+def _dispatch(token, repo, workflow=WORKFLOW):
     import requests
     try:
-        reply = requests.post(f'https://api.github.com/repos/{repo}/actions/workflows/{WORKFLOW}/dispatches',
+        reply = requests.post(f'https://api.github.com/repos/{repo}/actions/workflows/{workflow}/dispatches',
                               json={'ref': 'main'}, timeout=(3, 8),
                               headers={'Authorization': 'Bearer ' + token, 'Accept': 'application/vnd.github+json',
                                        'X-GitHub-Api-Version': '2022-11-28'})
-        LOG.info('spark_live dispatch status=%s', reply.status_code)
+        LOG.info('spark_live dispatch workflow=%s status=%s', workflow, reply.status_code)
     except Exception as exc:  # Never log the token or the reply body.
         LOG.info('spark_live dispatch error=%s', type(exc).__name__)
 

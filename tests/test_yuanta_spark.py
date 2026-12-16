@@ -232,7 +232,7 @@ class FakeTrader:
         self.calls.append(("Dispose",))
 
     def __getattr__(self, name):
-        if name in ys.QUERY_METHODS:
+        if name in ys.QUERY_METHODS or name == ys.ORDER_METHOD:
             def call(*args):
                 self.calls.append((name, args))
                 return self.sdk.replies[name](*args)
@@ -245,7 +245,7 @@ def make_sdk(**overrides):
              enumEnvironmentMode=Enum("PROD", "UAT"), enumMarketType=Enum("TWSE", "TWOTC"),
              enumLangType=Enum("UTF8"), KLineType=Enum(*(v[0] for v in ys.PERIODS.values())),
              enumStkTickSelectType=Enum("區間查詢", "最後筆數"),
-             Quote=lambda: NS(), StkInfo=lambda: NS(), OnResponseEventHandler=lambda f: f)
+             Quote=lambda: NS(), StkInfo=lambda: NS(), StockOrder=lambda: NS(), OnResponseEventHandler=lambda f: f)
     sdk.YuantaSparkAPITrader = lambda log_dir: FakeTrader(sdk, log_dir)
     sdk.__dict__.update(overrides)
     return sdk
@@ -936,3 +936,46 @@ def test_login_waits_until_sdk_is_ready(pfx):
         with never:
             pass
     assert never.connected_once
+
+
+def test_place_stock_order_needs_both_switches_and_validates(pfx):
+    from decimal import Decimal
+    from app.providers import yuanta_spark_orders as so
+    sdk = make_sdk()
+    sdk.replies[ys.ORDER_METHOD] = lambda *a: NS(Success=True, objValue=NS(
+        ResultCount=NS(MsgCode="0001", MsgContent="ok", Count=1),
+        ResultList=[NS(ReplyCode=0, OrderNO="A0001", ErrNO="", ErrType="", Advisory="")]))
+    request = so.OrderRequest(action="new", symbol="2330", side="buy", board="odd", shares=10,
+                              price=Decimal("940"), request_id="0123456789abcdef0123")
+    band = so.PriceBand("2330", NOW.date(), Decimal("846"), Decimal("1034"))
+    kwargs = dict(limits=so.OrderLimits(), band=band, usage=so.DayUsage(), instrument=so.Instrument("2330", "STOCK"),
+                  trading_day=True)
+    settings = ys.SparkSettings.from_env(env(pfx))
+    plain = ys.SparkSession(settings, sdk=sdk, list_type=Lists(), timeout=1, clock=lambda: NOW.replace(hour=10),
+                            limiter=ys.RateLimiter({m: 0 for m in list(ys.QUERY_METHODS) + [ys.ORDER_METHOD]}))
+    with plain:
+        with pytest.raises(PermissionError):  # Session not opened for orders.
+            plain.place_stock_order(request, env={"YUANTA_SPARK_ALLOW_PROD_ORDERS": "true"}, **kwargs)
+    session = ys.SparkSession(settings, sdk=sdk, list_type=Lists(), timeout=1, clock=lambda: NOW.replace(hour=10), allow_orders=True,
+                              limiter=ys.RateLimiter({m: 0 for m in list(ys.QUERY_METHODS) + [ys.ORDER_METHOD]}))
+    with session:
+        with pytest.raises(PermissionError):  # Environment switch off.
+            session.place_stock_order(request, env={}, **kwargs)
+        with pytest.raises(PermissionError):  # Amendments are not offered.
+            session.place_stock_order(so.OrderRequest(**{**request.__dict__, "action": "change_price"}),
+                                      env={"YUANTA_SPARK_ALLOW_PROD_ORDERS": "true"}, **kwargs)
+        with pytest.raises(so.OrderRejected):  # Validated inside: outside the band.
+            session.place_stock_order(so.OrderRequest(**{**request.__dict__, "price": Decimal("2000")}),
+                                      env={"YUANTA_SPARK_ALLOW_PROD_ORDERS": "true"}, **kwargs)
+        outcome = session.place_stock_order(request, env={"YUANTA_SPARK_ALLOW_PROD_ORDERS": "true"}, **kwargs)
+        assert outcome == ys.OrderOutcome("accepted", "", "A0001")
+        trader = sdk.traders[-1]
+        name, args = [c for c in trader.calls if c[0] == ys.ORDER_METHOD][0]
+        assert args[0] == ACCOUNT and args[2] == "UTF8"
+        order = args[1][0]
+        assert (order.APCode, order.TradeKind, order.OrderType, order.PriceFlag, order.OrderQty, order.Price,
+                order.Time_in_force, order.BasketNo, order.BuySell, order.Identify) == \
+            (4, 0, "0", " ", 10, 940.0, "0", "0123456789abcdef0123", "B", 1)
+        sdk.replies[ys.ORDER_METHOD] = lambda *a: (_ for _ in ()).throw(RuntimeError("socket"))
+        assert session.place_stock_order(request, env={"YUANTA_SPARK_ALLOW_PROD_ORDERS": "true"},
+                                         **kwargs).state == "unknown"

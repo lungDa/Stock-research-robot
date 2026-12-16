@@ -1,12 +1,16 @@
 name: Yuanta SPARK live quotes
 # Started on demand by the Render order card (workflow_dispatch from a token
-# that can only run workflows). Logs in once and stores intraday quotes for
-# the symbols the card asked for until 13:35 Taipei. Read-only: places no
-# orders. Prints counts only, because this repository's Actions logs are public.
+# that can only run workflows) or by trade-wake.yml. Logs in once and stores
+# intraday quotes for the symbols the card asked for until 13:35 Taipei. When
+# armed LINE-card orders need work today, the same login runs the order
+# executor; orders are sent only when the environment variable
+# YUANTA_SPARK_ALLOW_PROD_ORDERS is 'true'. Prints counts only, because this
+# repository's Actions logs are public; order details go to the owner's LINE.
 on:
   workflow_dispatch:
 permissions:
   contents: read
+  actions: write   # schedule trade-wake.yml when order work is left for later sessions
 concurrency:
   group: yuanta-spark-account
   cancel-in-progress: false
@@ -43,7 +47,7 @@ jobs:
           # The SDK may try to replace its own DLLs on Open(); keep it read-only.
           chmod -R a-w "$RUNNER_TEMP/spark-sdk"
           echo "YUANTA_SPARK_SDK_DIR=$sdk" >> "$GITHUB_ENV"
-      - name: Watch quotes (read-only)
+      - name: Watch quotes and run armed LINE-card orders
         env:
           YUANTA_SPARK_ENV: ${{ vars.YUANTA_SPARK_ENV || 'PROD' }}
           YUANTA_SPARK_ACCOUNT: ${{ secrets.YUANTA_SPARK_ACCOUNT }}
@@ -51,4 +55,13 @@ jobs:
           YUANTA_SPARK_PFX_B64: ${{ secrets.YUANTA_SPARK_PFX_B64 }}
           YUANTA_SPARK_PFX_PASSWORD: ${{ secrets.YUANTA_SPARK_PFX_PASSWORD }}
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          YUANTA_SPARK_ALLOW_PROD_ORDERS: ${{ vars.YUANTA_SPARK_ALLOW_PROD_ORDERS }}
+          TRADE_SIGNING_KEY: ${{ secrets.TRADE_SIGNING_KEY }}
+          TRADE_OWNER_LINE_ID: ${{ secrets.TRADE_OWNER_LINE_ID }}
+          LINE_CHANNEL_ACCESS_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
+          SPARK_MAX_SHARES_PER_ORDER: ${{ vars.SPARK_MAX_SHARES_PER_ORDER }}
+          SPARK_MAX_NOTIONAL_PER_ORDER: ${{ vars.SPARK_MAX_NOTIONAL_PER_ORDER }}
+          SPARK_MAX_ORDERS_PER_DAY: ${{ vars.SPARK_MAX_ORDERS_PER_DAY }}
+          SPARK_MAX_NOTIONAL_PER_DAY: ${{ vars.SPARK_MAX_NOTIONAL_PER_DAY }}
+          GITHUB_TOKEN: ${{ github.token }}
         run: python -m jobs.spark_live

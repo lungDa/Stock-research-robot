@@ -1,10 +1,13 @@
 """Intraday quote watcher for the LINE order card (Yuanta SPARK, read-only).
 
-Started on demand by Render (workflow ``spark-live.yml``). Logs in once, then
-every few seconds reads the SPARK watchlist snapshot for the symbols the card
-asked for in the last 20 minutes and stores one quote per symbol, until 13:35
-Taipei. Places no orders. Prints one JSON line with counts only: no symbols,
-prices or account data, because this repository's Actions logs are public.
+Started on demand by Render or by ``trade-wake.yml`` (workflow
+``spark-live.yml``). Logs in once, then every few seconds reads the SPARK
+watchlist snapshot for the symbols the card asked for in the last 20 minutes
+and stores one quote per symbol, until 13:35 Taipei. When armed LINE-card
+orders need work today, the same session runs ``app.trading.live_executor``
+(orders only when YUANTA_SPARK_ALLOW_PROD_ORDERS=true). Prints one JSON line
+with counts only: no symbols, prices or account data, because this
+repository's Actions logs are public; order details go to the owner's LINE.
 
 Usage: python -m jobs.spark_live
 """
@@ -19,6 +22,7 @@ from app.providers import yuanta_spark as ys
 from app.services import spark_live as sl
 
 POLL_SECONDS = 3.0
+ORDER_CHECK_SECONDS = 60.0
 MAX_RUN_SECONDS = 5 * 3600 + 20 * 60   # Inside the workflow's 330-minute timeout.
 MAX_WRITE_FAILURES = 20
 STOP = (13, 35)
@@ -30,8 +34,15 @@ def _local(clock):
     return datetime.fromtimestamp(clock(), sl.TAIPEI)
 
 
+def line_send(owner, text, event_id):  # pragma: no cover - calls LINE
+    import uuid
+    from app.channels import line
+    line.push(owner, text, str(uuid.uuid5(uuid.NAMESPACE_URL, 'trade:' + event_id)))
+
+
 def run(env=None, *, session_factory=ys.SparkSession, clock=time.time, sleep=time.sleep,
-        read=None, write=None, trading_day=None, reserve=None):
+        read=None, write=None, trading_day=None, reserve=None, executor_factory=None, needs_orders=None,
+        monotonic=time.monotonic, after=None):
     from app import db
     from app.services.trading_calendar import session as is_session
     env = os.environ if env is None else env
@@ -47,7 +58,12 @@ def run(env=None, *, session_factory=ys.SparkSession, clock=time.time, sleep=tim
         return {**result, 'state': 'closed'}
     if sl.watcher_alive(clock(), read(sl.HEARTBEAT_KEY, {})):
         return {**result, 'state': 'duplicate'}  # Another watcher is running.
-    if not sl.active_wants(clock(), read(sl.WANT_KEY, {})):
+    if needs_orders is None:
+        from app.trading.live_executor import needs_run
+        needs_orders = needs_run
+    orders_due = bool(needs_orders(now.date()))
+    result['orders_due'] = orders_due
+    if not orders_due and not sl.active_wants(clock(), read(sl.WANT_KEY, {})):
         return {**result, 'state': 'idle'}  # Nobody asked recently (e.g. a stale queued run).
     # Every start is one SPARK login, and the account has a daily login cap: count before logging in.
     if not reserve(f'spark:live:login:{now.date().isoformat()}', sl.LOGINS_PER_DAY):
@@ -61,9 +77,20 @@ def run(env=None, *, session_factory=ys.SparkSession, clock=time.time, sleep=tim
     try:
         with ys.pfx_from_env(env, failures) as pfx:
             settings = ys.SparkSettings.from_env(env, pfx_path=pfx)
-            session = session_factory(settings, log_dir=log_dir)
+            allow = env.get('YUANTA_SPARK_ALLOW_PROD_ORDERS', '').strip() == 'true'
+            session = session_factory(settings, log_dir=log_dir, allow_orders=allow)
+            result['orders_allowed'] = allow
             with session:
                 result['state'] = 'running'
+                if executor_factory is None:
+                    from app.services.trading_calendar import session as calendar_session
+                    from app.trading.live_executor import Executor
+                    executor_factory = lambda broker: Executor(  # noqa: E731
+                        broker, env=env, is_session=lambda day: calendar_session(day, read),
+                        notify_send=line_send)
+                executor = executor_factory(session) if orders_due else None
+                executor_errors = 0
+                next_order_check = monotonic() + ORDER_CHECK_SECONDS
                 write({sl.HEARTBEAT_KEY: {'state': 'running', 'at': clock(), 'symbols': 0}})
                 misses = 0
                 while True:
@@ -71,6 +98,23 @@ def run(env=None, *, session_factory=ys.SparkSession, clock=time.time, sleep=tim
                     local = _local(clock)
                     if (local.hour, local.minute) >= STOP or tick - started >= MAX_RUN_SECONDS:
                         break
+                    if executor is None and monotonic() >= next_order_check:
+                        # An order confirmed while this watcher was already running (quotes only).
+                        next_order_check = monotonic() + ORDER_CHECK_SECONDS
+                        if needs_orders(local.date()):
+                            executor = executor_factory(session)
+                            orders_due = result['orders_due'] = True
+                    if executor is not None:
+                        try:
+                            executor.step(local, monotonic())
+                            executor_errors = 0
+                        except ys.SparkError:
+                            raise
+                        except Exception as exc:  # The ledger keeps every step safe to repeat.
+                            executor_errors += 1
+                            result.setdefault('executor_errors', []).append(type(exc).__name__[:40])
+                            if executor_errors >= 5:
+                                raise ys.SparkError('executor_failed')
                     wants = sl.active_wants(tick, read(sl.WANT_KEY, {}))
                     docs = {}
                     if wants:
@@ -103,16 +147,37 @@ def run(env=None, *, session_factory=ys.SparkSession, clock=time.time, sleep=tim
             failures.append('heartbeat')
         failures += list(getattr(session, 'cleanup_failures', []) or [])
         shutil.rmtree(log_dir, ignore_errors=True)
+        executor = locals().get('executor')
+        if executor is not None:
+            counts = executor.counters
+            result['orders'] = {'sent': counts.sent, 'accepted': counts.accepted, 'rejected': counts.rejected,
+                                'unknown': counts.unknown, 'frozen': counts.frozen,
+                                'closed_days': counts.closed_days, 'notices_sent': counts.notices_sent}
+        if orders_due and after is not None:
+            try:
+                after(result)  # e.g. schedule the next day's wake-up
+            except Exception as exc:
+                result['after_error'] = type(exc).__name__[:40]
         if failures:
             result['cleanup_failed'] = sorted(set(failures))
     return result
+
+
+def schedule_next_wake(result):  # pragma: no cover - calls GitHub
+    """Order work left after today (holdings to sell, later buys): wake up for the next session."""
+    from datetime import date
+    from app.trading.live_executor import needs_run
+    from jobs import trade_wake
+    if needs_run(date.max):  # Any live intent at all.
+        trade_wake.dispatch(trade_wake.SELF, os.environ)
+        result['next_wake'] = 'dispatched'
 
 
 def main():
     from jobs.spark_probe import silence_process
     result_fd = silence_process()
     try:
-        result = run()
+        result = run(after=schedule_next_wake)
     except Exception as exc:  # Never print SDK exception text.
         result = {'state': 'failed', 'error': type(exc).__name__}
     os.write(result_fd, (json.dumps(result, sort_keys=True) + '\n').encode())
