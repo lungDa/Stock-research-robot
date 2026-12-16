@@ -222,6 +222,19 @@ class Executor:
             raise Halt("ledger_" + problem)
         return intents, orders
 
+    def orders_for(self, intent_id):
+        return [o for o in self.verified()[1] if o.intent_id == intent_id]
+
+    def orders_on(self, day):
+        return [o for o in self.verified()[1] if o.trade_date == day]
+
+    def intent(self, intent_id):
+        return self.verified()[0].get(intent_id)
+
+    def live_rows(self):
+        rows = [r for r in self.verified()[0].values() if r.state in ledger.LIVE_STATES]
+        return sorted(rows, key=lambda r: r.created_at)
+
     def usage(self, today, orders=None):
         """Today's buy usage, from one authenticated snapshot (a hidden or changed row stops sending)."""
         rows = self.verified()[1] if orders is None else orders
@@ -231,8 +244,12 @@ class Executor:
                            notional=sum((Decimal(o.price) * o.shares for o in buys), Decimal("0")))
 
     def usage_before(self, order, today, orders=None):
-        """Today's buy usage not counting this (just reserved) order."""
+        """Today's buy usage not counting this (just reserved) order, both from one authenticated read."""
+        orders = self.verified()[1] if orders is None else orders
         usage = self.usage(today, orders)
+        order = next((o for o in orders if o.request_id == order.request_id), None)
+        if order is None:
+            raise Halt("reservation_missing")
         return so.DayUsage(orders=max(0, usage.orders - 1),
                            notional=max(Decimal("0"), usage.notional - Decimal(order.price) * order.shares))
 
@@ -251,7 +268,7 @@ class Executor:
         if row.owner != self.owner:
             self.freeze(row, "wrong_owner", "不是設定的帳號")
             return False
-        orders = ledger.orders_for(row.id)
+        orders = self.orders_for(row.id)
         if any(not ledger.intact(o) for o in orders):
             self.freeze(row, "ledger_changed", "委託紀錄被改動過")
             return False
@@ -289,7 +306,7 @@ class Executor:
         if self._last_report is None or monotonic - self._last_report >= REPORT_EVERY:
             self.refresh(today, monotonic, local)
         window = OPEN <= local.time() < LAST_SEND
-        for row in ledger.live_intents():  # Re-read after reconciliation: freezes take effect now.
+        for row in self.live_rows():  # Re-read after reconciliation: freezes take effect now.
             try:
                 self.act(row, local, today, window)
             except so.OrderRejected as exc:
@@ -330,7 +347,7 @@ class Executor:
 
     def buy(self, row, intent, local):
         today = local.date()
-        existing = {o.board for o in ledger.orders_for(row.id) if o.side == "buy" and o.trade_date == today.isoformat()}
+        existing = {o.board for o in self.orders_for(row.id) if o.side == "buy" and o.trade_date == today.isoformat()}
         todo = [leg for leg in intent["legs"] if leg["board"] not in existing]
         if not todo or self.kill_switch_on():
             return
@@ -421,10 +438,10 @@ class Executor:
         """Shares (and their odd-lot part) that holding intents on symbol have not placed today, and those intents."""
         need = need_odd = 0
         sharing = []
-        for other in ledger.live_intents():
+        for other in self.live_rows():
             if other.state != "holding" or json.loads(other.payload)["symbol"] != symbol:
                 continue
-            orders = ledger.orders_for(other.id)
+            orders = self.orders_for(other.id)
             if any(o.side == "sell" and o.trade_date == today_iso for o in orders):
                 continue  # Placed already: the broker's tradable count no longer includes them.
             bought, _, sold = position(orders)
@@ -460,7 +477,7 @@ class Executor:
     def send(self, row, request, instrument, limits, today, *, allowed):
         """Reserve, re-check, send. Returns False when sending must stop for this intent."""
         self.hold_lease()
-        fresh = ledger.get_intent(row.id)
+        fresh = self.intent(row.id)
         if fresh is None or fresh.state not in allowed or not ledger.intact(fresh) or self.kill_switch_on():
             self.counters.halted += 1
             return False  # Cancelled, frozen or switched off since the check: send nothing more.
@@ -473,7 +490,7 @@ class Executor:
             self.counters.halted += 1
             return False  # The intent or the lease changed under us: send nothing.
         row.version, row.orders, row.mac = fresh.version, fresh.orders, fresh.mac
-        order = next(o for o in ledger.orders_for(row.id) if o.request_id == request.request_id)
+        order = next(o for o in self.orders_for(row.id) if o.request_id == request.request_id)
         self.counters.sent += 1
 
         def still_allowed():
@@ -556,9 +573,9 @@ class Executor:
     def cancel(self, row, today, window):
         """Cancel today's open orders once each; the intent ends at the close (or when none was sent)."""
         today_iso = today.isoformat()
-        orders = [o for o in ledger.orders_for(row.id) if o.trade_date == today_iso]
+        orders = [o for o in self.orders_for(row.id) if o.trade_date == today_iso]
         if not [o for o in orders if o.state != "rejected"]:
-            bought, _, sold = position(ledger.orders_for(row.id))
+            bought, _, sold = position(self.orders_for(row.id))
             if ledger.move_intent(row, state="cancelled", reason="owner_cancel"):
                 self.notice(row, f"{row.id}:cancelled", f"下單 {row.id[:8]} 已取消，目前這筆持有 {bought - sold} 股，之後不會再掛單。")
             return  # Orders sent today are settled at the close, which then finishes the cancel.
@@ -577,10 +594,20 @@ class Executor:
                                         account=self.broker.settings.account, symbol=order.symbol, side=order.side,
                                         board=order.board, remaining_shares=order.shares - order.filled,
                                         price=Decimal(order.price))
+            def same_order(order=order):
+                """Right before the cancel goes out: the authenticated row still names this order."""
+                try:
+                    current = next((o for o in self.orders_for(row.id) if o.request_id == order.request_id), None)
+                except Halt:
+                    return False
+                return current is not None and (current.order_no, current.state, current.cancel_state,
+                                                current.symbol, current.side, current.board) == (
+                    order.order_no, "accepted", "requested", order.symbol, order.side, order.board)
             try:
                 outcome = self.broker.place_stock_order(request, limits=SELL_LIMITS, usage=so.DayUsage(),
                                                         instrument=so.Instrument(order.symbol, kind),
-                                                        trading_day=True, original=original, confirmed=CONFIRMED)
+                                                        trading_day=True, original=original, confirmed=CONFIRMED,
+                                                        guard=same_order)
                 state = {"accepted": "sent", "rejected": "rejected"}.get(outcome.state, "unknown")
             except Exception:
                 state = "unknown"
@@ -602,10 +629,10 @@ class Executor:
                 by_basket.setdefault(basket, []).append(item)
             if number:
                 by_no.setdefault(number, []).append(item)
-        for order in ledger.orders_on(today.isoformat()):
+        for order in self.orders_on(today.isoformat()):
             if order.state in ("rejected", "closed"):
                 continue
-            row = ledger.get_intent(order.intent_id)
+            row = self.intent(order.intent_id)
             found = by_basket.get(order.request_id)
             if not found and order.order_no:
                 found = by_no.get(order.order_no)
@@ -720,11 +747,11 @@ class Executor:
 
         Waits while an order is not final yet; at SETTLE_BY (``late``) it freezes instead."""
         today_iso = today.isoformat()
-        for row in self.unsettled(today):
+        for row in self.unsettled(today, self.live_rows()):  # Authenticated rows only.
             if not self.trusted(row):
                 continue
             intent = json.loads(row.payload)
-            orders = [o for o in ledger.orders_for(row.id) if o.trade_date == today_iso]
+            orders = [o for o in self.orders_for(row.id) if o.trade_date == today_iso]
             sent = [o for o in orders if o.state != "rejected"]
             if any(not self._settle_ok.get(o.request_id) for o in sent if o.state != "closed"):
                 if late:
@@ -738,7 +765,7 @@ class Executor:
                 self.settle(row, intent, today_iso, orders)
 
     def settle(self, row, intent, today_iso, orders):
-        bought, cost, sold = position(ledger.orders_for(row.id))
+        bought, cost, sold = position(self.orders_for(row.id))
         values = {"reconciled_through": today_iso, "bought": bought, "cost": f"{cost:.4f}", "sold": sold}
         buys = [o for o in orders if o.side == "buy"]
         if row.state == "cancel_requested":
@@ -765,11 +792,11 @@ class Executor:
                 self.notice(row, f"{row.id}:close:{today_iso}", text)
 
     @staticmethod
-    def unsettled(today):
+    def unsettled(today, live=None):
         """Intents that still have to be settled for today (the run keeps going until none is left)."""
         today_iso = today.isoformat()
         rows = []
-        for row in ledger.live_intents():
+        for row in (ledger.live_intents() if live is None else live):
             if row.state not in ("active", "holding", "cancel_requested") or row.reconciled_through == today_iso:
                 continue
             try:

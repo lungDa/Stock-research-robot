@@ -723,3 +723,33 @@ def test_sell_position_changed_during_the_last_check_sends_nothing():
     broker.before_send = inflate
     run(make(broker), at(DAY2, 9, 0, 5))
     assert [r.side for r in broker.sent] == ['buy']
+
+
+def test_cancel_with_order_number_swapped_inside_the_provider_sends_nothing():
+    from app.db import Session
+    arm(legs=[{'board': 'odd', 'shares': 10}], shares=10, notional='9400.00')
+    broker = Broker()
+    ex = make(broker)
+    run(ex, at(DAY1, 9, 0, 5))
+    assert ledger.request_cancel('i' * 20, OWNER) == 'cancel_requested'
+
+    def swap(request):
+        if request.action == 'cancel':
+            with Session.begin() as s:
+                s.query(ledger.LiveOrder).one().order_no = 'Z9999'
+    broker.before_send = swap
+    run(ex, at(DAY1, 9, 10), mono=at(DAY1, 9, 10).timestamp() + 100)
+    assert [r.action for r in broker.sent] == ['new']
+
+
+def test_reservation_changed_inside_the_provider_sends_nothing():
+    from app.db import Session
+    arm(legs=[{'board': 'odd', 'shares': 10}], shares=10, notional='9400.00')
+    broker = Broker()
+
+    def shrink(request):
+        with Session.begin() as s:
+            s.query(ledger.LiveOrder).one().shares = 1
+    broker.before_send = shrink
+    run(make(broker), at(DAY1, 9, 0, 5))
+    assert broker.sent == []

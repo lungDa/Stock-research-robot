@@ -315,8 +315,8 @@ def move_intent(row, **values):
 
     A cancelled or frozen intent never moves again, except frozen -> frozen.
     """
-    if row.state in FINAL_STATES:
-        return False
+    if row.state in FINAL_STATES or not intact(row):
+        return False  # Never write from a row that is not exactly as last written.
     values = dict(values, version=row.version + 1)
     merged = {**_values(row, INTENT_FIELDS), **values}
     values.update(updated_at=time.time(), mac=_row_mac("intent", merged, INTENT_FIELDS))
@@ -383,7 +383,7 @@ def reserve_order(row, request_id, side, board, trade_date, symbol, shares, pric
     intent or lease changed: send nothing)."""
     from app.db import Lease
     ids = order_ids(row)
-    if ids is None or row.state not in states or row.state in FINAL_STATES:
+    if ids is None or row.state not in states or row.state in FINAL_STATES or not intact(row):
         return "stale"
     values = dict(request_id=request_id, intent_id=row.id, side=side, board=board, trade_date=trade_date,
                   symbol=symbol, shares=int(shares), price=f"{Decimal(price):.2f}", state="submitting", order_no="",
@@ -418,6 +418,8 @@ def reserve_order(row, request_id, side, board, trade_date, symbol, shares, pric
 
 
 def move_order(row, **values):
+    if not intact(row):
+        return False  # Never write from a row that is not exactly as last written.
     values = dict(values, version=row.version + 1)
     merged = {**_values(row, ORDER_FIELDS), **values}
     values.update(updated_at=time.time(), mac=_row_mac("order", merged, ORDER_FIELDS))
