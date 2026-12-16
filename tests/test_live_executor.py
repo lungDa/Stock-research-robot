@@ -753,3 +753,43 @@ def test_reservation_changed_inside_the_provider_sends_nothing():
     broker.before_send = shrink
     run(make(broker), at(DAY1, 9, 0, 5))
     assert broker.sent == []
+
+
+def test_settling_done_needs_an_authenticated_read():
+    from app.db import Session
+    arm(legs=[{'board': 'odd', 'shares': 10}], shares=10, notional='9400.00')
+    broker = Broker()
+    ex = make(broker)
+    run(ex, at(DAY1, 9, 0, 5))
+    assert not ex.settling_done(DAY1)
+    with Session.begin() as s:  # A row hidden at 13:35 must not end the run early.
+        hidden = s.query(ledger.LiveIntent).one()
+        saved = {c.name: getattr(hidden, c.name) for c in ledger.LiveIntent.__table__.columns}
+        s.delete(hidden)
+    assert not ex.settling_done(DAY1)
+    with Session.begin() as s:
+        s.add(ledger.LiveIntent(**saved))
+    close(ex, DAY1)
+    assert ex.settling_done(DAY1)
+
+
+def test_transient_bad_read_while_settling_settles_nothing():
+    from app.db import Session
+    arm(legs=[{'board': 'odd', 'shares': 10}], shares=10, notional='9400.00')
+    broker = Broker()
+    ex = make(broker)
+    run(ex, at(DAY1, 9, 0, 5))
+    broker.fill(broker.sent[0], 4, 940.0)  # Partly filled: final only after 10 stable minutes.
+    run(ex, at(DAY1, 13, 40))
+    with Session.begin() as s:
+        order = s.query(ledger.LiveOrder).one()
+        saved = order.filled
+        order.filled = 0  # Transient corruption during the settling pass.
+    run(ex, at(DAY1, 13, 50))
+    assert ledger.get_intent('i' * 20).reconciled_through == ''
+    with Session.begin() as s:
+        s.query(ledger.LiveOrder).one().filled = saved
+    run(ex, at(DAY1, 13, 51))
+    run(ex, at(DAY1, 14, 1))
+    row = ledger.get_intent('i' * 20)
+    assert row.reconciled_through == DAY1.isoformat() and row.bought == 4

@@ -809,7 +809,11 @@ class Executor:
         return rows
 
     def settling_done(self, today):
-        return not self.unsettled(today)
+        """True only when authenticated rows show nothing left to settle (a bad read keeps the run going)."""
+        try:
+            return not self.unsettled(today, self.live_rows())
+        except Halt:
+            return False
 
     # -- LINE ----------------------------------------------------------------
     def flush_notices(self, limit=5):
