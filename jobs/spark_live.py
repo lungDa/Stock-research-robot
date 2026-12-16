@@ -5,7 +5,8 @@ Started on demand by Render or by ``trade-wake.yml`` (workflow
 watchlist snapshot for the symbols the card asked for in the last 20 minutes
 and stores one quote per symbol, until 13:35 Taipei. When armed LINE-card
 orders need work today, the same session runs ``app.trading.live_executor``
-(orders only when YUANTA_SPARK_ALLOW_PROD_ORDERS=true). Prints one JSON line
+(orders only when YUANTA_SPARK_ALLOW_PROD_ORDERS=true) and, after the close,
+keeps the session (no quotes) until the day is settled, at most 14:25. Prints one JSON line
 with counts only: no symbols, prices or account data, because this
 repository's Actions logs are public; order details go to the owner's LINE.
 
@@ -13,6 +14,7 @@ Usage: python -m jobs.spark_live
 """
 import json
 import os
+import re
 import shutil
 import tempfile
 import time
@@ -23,9 +25,12 @@ from app.services import spark_live as sl
 
 POLL_SECONDS = 3.0
 ORDER_CHECK_SECONDS = 60.0
-MAX_RUN_SECONDS = 5 * 3600 + 20 * 60   # Inside the workflow's 330-minute timeout.
+MAX_RUN_SECONDS = 5 * 3600 + 50 * 60   # Inside the workflow's 355-minute timeout (08:40 start -> 14:30).
 MAX_WRITE_FAILURES = 20
 STOP = (13, 35)
+SAFE_ERRORS = ('KeyError', 'ValueError', 'TypeError', 'OSError', 'TimeoutError', 'RuntimeError',
+               'ConnectionError', 'PermissionError', 'OperationalError')
+SETTLE_STOP = (14, 25)   # With orders: keep the session for the after-close reports until settled.
 EARLIEST = (8, 40)
 LATEST_START = (13, 25)  # A run queued behind another one may start a little after Render's 13:20 cut-off.
 
@@ -96,7 +101,10 @@ def run(env=None, *, session_factory=ys.SparkSession, clock=time.time, sleep=tim
                 while True:
                     tick = clock()
                     local = _local(clock)
-                    if (local.hour, local.minute) >= STOP or tick - started >= MAX_RUN_SECONDS:
+                    if tick - started >= MAX_RUN_SECONDS or (local.hour, local.minute) >= SETTLE_STOP:
+                        break
+                    after_close = (local.hour, local.minute) >= STOP
+                    if after_close and (executor is None or executor.settling_done(local.date())):
                         break
                     if executor is None and monotonic() >= next_order_check:
                         # An order confirmed while this watcher was already running (quotes only).
@@ -115,7 +123,7 @@ def run(env=None, *, session_factory=ys.SparkSession, clock=time.time, sleep=tim
                             result['executor_errors'] = result.get('executor_errors', 0) + 1
                             if executor_errors >= 5:
                                 raise ys.SparkError('executor_failed')
-                    wants = sl.active_wants(tick, read(sl.WANT_KEY, {}))
+                    wants = [] if after_close else sl.active_wants(tick, read(sl.WANT_KEY, {}))
                     docs = {}
                     if wants:
                         quotes, _ = session.watchlist(wants)
@@ -136,10 +144,10 @@ def run(env=None, *, session_factory=ys.SparkSession, clock=time.time, sleep=tim
         result['state'] = 'ok'
     except ys.SparkError as exc:
         result['state'] = 'failed'
-        result['error'] = exc.code
+        result['error'] = exc.code if re.fullmatch(r'[a-z_]{1,40}', str(exc.code)) else 'spark_error'
     except Exception as exc:  # Only the type: SDK exception text may hold account data.
         result['state'] = 'failed'
-        result['error'] = type(exc).__name__
+        result['error'] = type(exc).__name__ if type(exc).__name__ in SAFE_ERRORS else 'exception'
     finally:
         try:
             write({sl.HEARTBEAT_KEY: {'state': 'stopped', 'at': clock()}})

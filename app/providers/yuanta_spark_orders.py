@@ -54,6 +54,10 @@ class OrderRejected(ValueError):
         self.code = code
 
 
+class OrderHalted(Exception):
+    """The caller's last check (right before the SDK call) said stop. Nothing was sent."""
+
+
 @dataclass(frozen=True)
 class OrderLimits:
     max_shares_per_order: int = 1000

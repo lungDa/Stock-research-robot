@@ -44,6 +44,8 @@ LOT = 1000
 OPEN = clock_time(9, 0)
 LAST_SEND = clock_time(13, 20)
 CLOSE_OUT = clock_time(13, 31)
+SETTLE_FROM = clock_time(13, 40)   # Reports read from here on may settle the day.
+SETTLE_BY = clock_time(14, 15)     # Still unsettled then: freeze, never guess.
 REPORT_EVERY = 20.0            # seconds between order/trade report reads
 LEASE_KEY = "trade:executor"
 LEASE_SECONDS = 120
@@ -79,12 +81,13 @@ def _dec(value):
 
 
 def _int(value):
-    if isinstance(value, bool):
+    """A whole number, or None (bools, fractions and text that is not a whole number are refused)."""
+    if isinstance(value, bool) or value is None:
         return None
-    try:
-        return int(value)
-    except (TypeError, ValueError):
+    number = _dec(value)
+    if number is None or number != number.to_integral_value():
         return None
+    return int(number)
 
 
 def _yuanta_date(value):
@@ -115,7 +118,7 @@ def position(orders):
 
 
 class Executor:
-    def __init__(self, broker, *, env=None, is_session=None, notify_send=None, lease=None):
+    def __init__(self, broker, *, env=None, is_session=None, notify_send=None, lease=None, clock=None):
         env = os.environ if env is None else env
         self.broker = broker
         self.key = env.get("TRADE_SIGNING_KEY", "")
@@ -125,10 +128,13 @@ class Executor:
         self.is_session = is_session            # day -> True/False/None
         self.notify_send = notify_send          # (owner, text, key) -> None, raises on failure
         self.lease = lease                      # (acquire, renew) or None for the database lease
+        self.clock = clock                      # () -> aware datetime, for the last pre-send check (tests)
         self.counters = Counters()
         self._last_report = None
         self._report = None
         self._seen = {}                         # request_id -> settled-consistent in the latest report
+        self._settle_read = {}                  # request_id -> (filled, status) in the previous post-13:40 report
+        self._settle_ok = {}                    # request_id -> final for settlement
         self._bands = {}
         self._owner_token = None
 
@@ -219,9 +225,19 @@ class Executor:
         if row.owner != self.owner:
             self.freeze(row, "wrong_owner", "不是設定的帳號")
             return False
-        bad = [o for o in ledger.orders_for(row.id) if not ledger.intact(o)]
-        if bad:
+        orders = ledger.orders_for(row.id)
+        if any(not ledger.intact(o) for o in orders):
             self.freeze(row, "ledger_changed", "委託紀錄被改動過")
+            return False
+        ids = ledger.order_ids(row)
+        if ids is None or sorted(ids) != sorted(o.request_id for o in orders):
+            self.freeze(row, "ledger_changed", "委託紀錄缺少或多出")
+            return False
+        # Days already settled must still add up to the totals the intent recorded then.
+        settled = [o for o in orders if o.trade_date <= (row.reconciled_through or "")]
+        if any(o.state not in ("closed", "rejected") for o in settled) or \
+                position(settled) != (row.bought, _dec(row.cost), row.sold):
+            self.freeze(row, "ledger_changed", "已結算的委託與紀錄對不起來")
             return False
         return True
 
@@ -237,22 +253,21 @@ class Executor:
             return
         self.hold_lease()
         if self._last_report is None or monotonic - self._last_report >= REPORT_EVERY:
-            self.refresh(today, monotonic)
+            self.refresh(today, monotonic, local)
         window = OPEN <= local.time() < LAST_SEND
         for row in ledger.live_intents():  # Re-read after reconciliation: freezes take effect now.
             try:
                 self.act(row, local, today, window)
             except so.OrderRejected as exc:
                 self.freeze(row, "rejected_" + exc.code, f"檢查未通過（{exc.code}）")
-        if local.time() >= CLOSE_OUT:
-            self.refresh(today, monotonic)
-            self.close_day(today)
+        if local.time() >= SETTLE_FROM:
+            self.close_day(today, late=local.time() >= SETTLE_BY)
         self.flush_notices()
 
-    def refresh(self, today, monotonic):
+    def refresh(self, today, monotonic, local=None):
         self._report = self.broker.order_trade_report()
         self._last_report = monotonic
-        self.reconcile(today)
+        self.reconcile(today, settling=local is not None and local.time() >= SETTLE_FROM)
 
     # -- per intent --------------------------------------------------------
     def act(self, row, local, today, window):
@@ -415,17 +430,39 @@ class Executor:
         if fresh is None or fresh.state not in allowed or not ledger.intact(fresh) or self.kill_switch_on():
             self.counters.halted += 1
             return False  # Cancelled, frozen or switched off since the check: send nothing more.
-        if not ledger.reserve_order(request.request_id, row.id, request.side, request.board, today.isoformat(),
-                                    request.symbol, request.shares, request.price):
+        fence = (LEASE_KEY, self._owner_token, LEASE_SECONDS) if self.lease is None else None
+        reserved = ledger.reserve_order(fresh, request.request_id, request.side, request.board, today.isoformat(),
+                                        request.symbol, request.shares, request.price, states=allowed, fence=fence)
+        if reserved == "exists":
             return True  # This leg already has an order today.
+        if reserved != "ok":
+            self.counters.halted += 1
+            return False  # The intent or the lease changed under us: send nothing.
+        row.version, row.orders, row.mac = fresh.version, fresh.orders, fresh.mac
         order = next(o for o in ledger.orders_for(row.id) if o.request_id == request.request_id)
         self.counters.sent += 1
+
+        def still_allowed():
+            """Last check, called by the provider right before the SDK call (after any waiting)."""
+            try:
+                self.hold_lease()
+            except Halt:
+                return False
+            latest = ledger.get_intent(row.id)
+            when = datetime.now(TAIPEI).time() if self.clock is None else self.clock().astimezone(TAIPEI).time()
+            return (latest is not None and latest.state in allowed and ledger.intact(latest)
+                    and not self.kill_switch_on() and OPEN <= when < LAST_SEND)
+
         try:
             market = self.market_of(json.loads(row.payload))
             outcome = self.broker.place_stock_order(request, limits=limits, usage=self.usage_before(order, today)
                                                     if request.side == "buy" else so.DayUsage(),
                                                     instrument=instrument, trading_day=True, market=market,
-                                                    confirmed=CONFIRMED)
+                                                    confirmed=CONFIRMED, guard=still_allowed)
+        except so.OrderHalted:
+            ledger.move_order(order, state="rejected", code="halted")
+            self.counters.halted += 1
+            return False
         except so.OrderRejected as exc:
             ledger.move_order(order, state="rejected", code="pre_" + exc.code)
             self.counters.rejected += 1
@@ -496,10 +533,11 @@ class Executor:
             ledger.move_order(order, cancel_state=state)
 
     # -- reconciliation ------------------------------------------------------
-    def reconcile(self, today):
+    def reconcile(self, today, settling=False):
         """Match today's orders to the broker report. Records which ones are complete and consistent."""
         report = self._report if isinstance(self._report, dict) else {}
         self._seen = {}
+        reads, self._settle_ok = {}, {}
         stk_orders = [o for o in report.get("StkOrderList") or [] if _yuanta_date(o.get("TradeDate")) == today]
         trades = [t for t in report.get("StkTradeList") or [] if _trade_day(t.get("DateTime")) == today]
         by_basket, by_no = {}, {}
@@ -513,10 +551,15 @@ class Executor:
         for order in ledger.orders_on(today.isoformat()):
             if order.state in ("rejected", "closed"):
                 continue
-            found = by_basket.get(order.request_id) or (by_no.get(order.order_no) if order.order_no else None)
+            row = ledger.get_intent(order.intent_id)
+            found = by_basket.get(order.request_id)
+            if not found and order.order_no:
+                found = by_no.get(order.order_no)
+                if found and any(str(i.get("BasketNo") or "").strip() not in ("", order.request_id) for i in found):
+                    self.freeze(row, "report_basket", "委託回報的單號屬於別的委託")
+                    continue
             if not found:
                 continue
-            row = ledger.get_intent(order.intent_id)
             if not ledger.intact(order):
                 self.freeze(row, "ledger_changed", "委託紀錄被改動過")
                 continue
@@ -524,8 +567,10 @@ class Executor:
                 self.freeze(row, "duplicate_report", "委託回報有重複的單")
                 continue
             item = found[0]
-            problem = self.mismatch(order, item)
             number = str(item.get("OrderNo") or "").strip()
+            if not number:
+                continue  # Not numbered yet: wait for a later report (unsettled until then).
+            problem = self.mismatch(order, item)
             filled = _int(item.get("OkQty"))
             status = _int(item.get("OrderStatus"))
             if not problem and order.order_no and number != order.order_no:
@@ -559,6 +604,15 @@ class Executor:
                                 f"{order.symbol} {'買進' if order.side == 'buy' else '賣出'}成交 {filled}/{order.shares} 股。")
             if ledger.move_order(order, **values):
                 self._seen[order.request_id] = consistent
+                if consistent and settling:
+                    # Final when the broker says so, when fully filled, or when two reports
+                    # read after the close agree.
+                    reads[order.request_id] = (filled, status)
+                    self._settle_ok[order.request_id] = (
+                        status in TERMINAL_STATUS or filled == order.shares
+                        or self._settle_read.get(order.request_id) == (filled, status))
+        if settling:
+            self._settle_read = reads
 
     @staticmethod
     def mismatch(order, item):
@@ -580,22 +634,20 @@ class Executor:
             return "overfill"
         return ""
 
-    def close_day(self, today):
-        """Settle today once the final report covers every order. Safe to run any number of times."""
+    def close_day(self, today, late=False):
+        """Settle today once final reports cover every order. Safe to run any number of times.
+
+        Waits while an order is not final yet; at SETTLE_BY (``late``) it freezes instead."""
         today_iso = today.isoformat()
-        self.counters.closed_days += 1
-        for row in ledger.live_intents():
-            if row.state not in ("active", "holding", "cancel_requested") or row.reconciled_through == today_iso:
-                continue
+        for row in self.unsettled(today):
             if not self.trusted(row):
                 continue
             intent = json.loads(row.payload)
-            if row.state == "active" and intent["session"] > today_iso:
-                continue
             orders = [o for o in ledger.orders_for(row.id) if o.trade_date == today_iso]
             sent = [o for o in orders if o.state != "rejected"]
-            if any(not self._seen.get(o.request_id) for o in sent if o.state != "closed"):
-                self.freeze(row, "order_unresolved", "收盤後有委託在回報裡找不到或成交數對不起來")
+            if any(not self._settle_ok.get(o.request_id) for o in sent if o.state != "closed"):
+                if late:
+                    self.freeze(row, "order_unresolved", "收盤後有委託在回報裡找不到、還沒結束或成交數對不起來")
                 continue
             for order in sent:
                 if order.state != "closed" and not ledger.move_order(order, state="closed"):
@@ -626,8 +678,30 @@ class Executor:
             text = (f"{intent['symbol']} 今日收盤：買進 {bought} 股（均價 {money(avg)}），已賣 {sold} 股，"
                     f"剩 {bought - sold} 股，下個交易日開盤掛賣單。")
         quiet = row.state == "holding" and not orders  # Nothing happened today (e.g. target above limit-up).
-        if ledger.move_intent(row, **values) and not quiet:
-            self.notice(row, f"{row.id}:close:{today_iso}", text)
+        if ledger.move_intent(row, **values):
+            self.counters.closed_days += 1
+            if not quiet:
+                self.notice(row, f"{row.id}:close:{today_iso}", text)
+
+    @staticmethod
+    def unsettled(today):
+        """Intents that still have to be settled for today (the run keeps going until none is left)."""
+        today_iso = today.isoformat()
+        rows = []
+        for row in ledger.live_intents():
+            if row.state not in ("active", "holding", "cancel_requested") or row.reconciled_through == today_iso:
+                continue
+            try:
+                session = json.loads(row.payload)["session"]
+            except (KeyError, TypeError, ValueError):
+                session = ""
+            if row.state == "active" and session > today_iso:
+                continue
+            rows.append(row)
+        return rows
+
+    def settling_done(self, today):
+        return not self.unsettled(today)
 
     # -- LINE ----------------------------------------------------------------
     def flush_notices(self, limit=5):

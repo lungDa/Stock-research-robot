@@ -56,6 +56,9 @@ class LiveIntent(Base):
     cost: Mapped[str] = mapped_column(String(30), default="0")
     sold: Mapped[int] = mapped_column(Integer, default=0)
     reconciled_through: Mapped[str] = mapped_column(String(10), default="")  # last session fully closed out
+    # Every order row this intent ever reserved (JSON list of request ids), written in the same
+    # transaction as the order. Covered by the row MAC, so a deleted order row is detected.
+    orders: Mapped[str] = mapped_column(Text, default="[]")
     version: Mapped[int] = mapped_column(Integer, default=0)
     updated_at: Mapped[float] = mapped_column(Float, default=0.0)
     mac: Mapped[str] = mapped_column(String(64), default="")
@@ -95,7 +98,7 @@ class LiveOutbox(Base):
 
 
 INTENT_FIELDS = ("id", "owner", "policy", "payload", "signature", "created_at", "state", "reason", "bought", "cost",
-                 "sold", "reconciled_through", "version")
+                 "sold", "reconciled_through", "orders", "version")
 ORDER_FIELDS = ("request_id", "intent_id", "side", "board", "trade_date", "symbol", "shares", "price", "state",
                 "order_no", "code", "report_status", "filled", "filled_value", "cancel_state", "version")
 _key = None
@@ -168,7 +171,7 @@ def create_intent(key, intent_id, owner, intent, now=None):
     signature = sign(key, signed_fields(intent_id, owner, intent, created))
     values = dict(id=intent_id, owner=owner, policy=POLICY, payload=canonical(intent), signature=signature,
                   created_at=created, state="armed", reason="", bought=0, cost="0", sold=0, reconciled_through="",
-                  version=0)
+                  orders="[]", version=0)
     try:
         with Session.begin() as s:
             s.add(LiveIntent(**values, updated_at=time.time(), mac=_row_mac("intent", values, INTENT_FIELDS)))
@@ -256,17 +259,58 @@ def orders_on(trade_date):
         return list(s.scalars(select(LiveOrder).where(LiveOrder.trade_date == trade_date)))
 
 
-def reserve_order(request_id, intent_id, side, board, trade_date, symbol, shares, price):
-    """Persist the order as 'submitting' before it is sent. False if this leg/day already has one."""
-    values = dict(request_id=request_id, intent_id=intent_id, side=side, board=board, trade_date=trade_date,
+def order_ids(row):
+    try:
+        ids = json.loads(row.orders or "[]")
+    except ValueError:
+        return None
+    return ids if isinstance(ids, list) and all(isinstance(i, str) for i in ids) else None
+
+
+def reserve_order(row, request_id, side, board, trade_date, symbol, shares, price, *, states, fence=None):
+    """Persist the order as 'submitting' before it is sent, in ONE transaction that also
+
+    * moves the intent row by compare-and-swap (its version, an allowed state, the
+      new request id appended to its order list, a fresh MAC), and
+    * when ``fence=(key, owner, seconds)``, extends the executor lease, so an
+      executor whose lease lapsed can never reserve.
+
+    Returns "ok", "exists" (this leg/day already has an order) or "stale" (the
+    intent or lease changed: send nothing)."""
+    from app.db import Lease
+    ids = order_ids(row)
+    if ids is None or row.state not in states or row.state in FINAL_STATES:
+        return "stale"
+    values = dict(request_id=request_id, intent_id=row.id, side=side, board=board, trade_date=trade_date,
                   symbol=symbol, shares=int(shares), price=f"{Decimal(price):.2f}", state="submitting", order_no="",
                   code="", report_status=-1, filled=0, filled_value="0", cancel_state="", version=0)
+    moved = dict(orders=canonical(ids + [request_id]), version=row.version + 1)
+    merged = {**_values(row, INTENT_FIELDS), **moved}
+    moved.update(updated_at=time.time(), mac=_row_mac("intent", merged, INTENT_FIELDS))
     try:
         with Session.begin() as s:
+            if fence is not None:
+                key, owner, seconds = fence
+                now = time.time()
+                if not s.execute(update(Lease).where(Lease.key == key, Lease.owner == owner, Lease.expires_at > now)
+                                 .values(expires_at=now + seconds)).rowcount:
+                    raise _Stale()
+            if not s.execute(update(LiveIntent).where(
+                    LiveIntent.id == row.id, LiveIntent.version == row.version,
+                    LiveIntent.state.in_(states)).values(**moved)).rowcount:
+                raise _Stale()
             s.add(LiveOrder(**values, updated_at=time.time(), mac=_row_mac("order", values, ORDER_FIELDS)))
-        return True
+    except _Stale:
+        return "stale"
     except IntegrityError:
-        return False
+        return "exists"
+    for name, value in moved.items():
+        setattr(row, name, value)
+    return "ok"
+
+
+class _Stale(Exception):
+    pass
 
 
 def move_order(row, **values):

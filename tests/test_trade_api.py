@@ -57,7 +57,9 @@ def login(client, monkeypatch, prof=None):
     return {'Authorization': 'Bearer ' + r.json()['session']}
 
 
-FORM = {'symbol': '2330', 'buy_price': '940', 'sell_price': '990', 'quantity_mode': 'shares', 'quantity': '2350'}
+FORM = {'symbol': '2330', 'buy_price': '940', 'sell_price': '990', 'quantity_mode': 'shares', 'quantity': '2350',
+        'execution': 'save_only'}
+LIVE_FORM = {**FORM, 'execution': 'live_v1'}
 
 
 def test_not_configured_is_closed(monkeypatch):
@@ -705,7 +707,10 @@ def test_live_mode_arms_a_signed_order_and_wakes_the_executor(client, monkeypatc
     headers = login(client, monkeypatch)
     page = client.get('/trade/form').text
     assert 'const LIVE=true' in page and '確認下單' in page and '正式下單' in page
-    body = client.post('/trade/preview', headers=headers, json=FORM).json()
+    # A page still showing the save-only mode cannot preview a live order.
+    stale = client.post('/trade/preview', headers=headers, json=FORM)
+    assert stale.status_code == 409 and '重新開啟' in stale.json()['detail']
+    body = client.post('/trade/preview', headers=headers, json=LIVE_FORM).json()
     assert body['intent']['market'] == 'TW'
     r = client.post('/trade/intents', headers=headers, json={'confirm': body['confirm'], 'pin': PIN})
     assert r.status_code == 200 and r.json()['execution_status'] == 'scheduled' and r.json()['sent_to_broker'] is False
@@ -715,9 +720,16 @@ def test_live_mode_arms_a_signed_order_and_wakes_the_executor(client, monkeypatc
     again = client.post('/trade/intents', headers=headers, json={'confirm': body['confirm'], 'pin': PIN})
     assert again.json()['execution_status'] == 'scheduled' and len(spawned) == 1  # No second order, no second wake.
     assert again.json()['id'] == r.json()['id']
+    # A retry after the confirmation expired still answers from the ledger (and sends nothing new).
+    from app.api import trade as trade_api
+    from app.db import get, put
+    key = 'trade:confirm:' + trade_api.digest(body['confirm'])
+    put(key, {**get(key), 'expires': 0})
+    late = client.post('/trade/intents', headers=headers, json={'confirm': body['confirm'], 'pin': PIN})
+    assert late.status_code == 200 and late.json()['execution_status'] == 'scheduled' and len(spawned) == 1
     # A leg above the per-order share cap is refused at preview, before any confirmation.
     monkeypatch.setenv('SPARK_MAX_SHARES_PER_ORDER', '1000')
-    r = client.post('/trade/preview', headers=headers, json=FORM)
+    r = client.post('/trade/preview', headers=headers, json=LIVE_FORM)
     assert r.status_code == 422 and r.json()['detail'] == 'over_shares_per_order'
 
 

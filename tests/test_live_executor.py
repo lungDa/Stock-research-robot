@@ -42,6 +42,7 @@ class Broker:
         self.outcome = None   # override: callable(request) -> OrderOutcome
         self.counter = 0
         self.today = DAY1
+        self.before_send = None  # callable(request), runs inside the provider before the last check
 
     def watchlist(self, symbols):
         return {s: dict(self.band) for s in symbols}, 0
@@ -53,7 +54,11 @@ class Broker:
         return self.store
 
     def place_stock_order(self, request, *, limits, usage, instrument, trading_day, market='TW', original=None,
-                          confirmed=frozenset()):
+                          confirmed=frozenset(), guard=None):
+        if self.before_send:
+            self.before_send(request)
+        if guard is not None and not guard():
+            raise so.OrderHalted()
         band = so.PriceBand(request.symbol, self.today, Decimal(str(self.band['limit_down'])),
                             Decimal(str(self.band['limit_up']))) if request.action == 'new' else None
         so.validate(request, limits=limits, band=band, usage=usage, now=at(self.today, 10, 0), account=ACCOUNT,
@@ -110,7 +115,14 @@ def arm(**kw):
 
 
 def run(executor, when, mono=None):
+    executor.clock = lambda: when
     executor.step(when, mono if mono is not None else when.timestamp())
+
+
+def close(executor, day):
+    """After-close passes: two agreeing reports settle the day; at 14:15 anything unsettled freezes."""
+    for when in (at(day, 13, 40), at(day, 13, 40, 30), at(day, 14, 15)):
+        run(executor, when)
 
 
 def new_day(broker, day):
@@ -134,7 +146,7 @@ def test_full_lifecycle_buy_then_sell_from_next_session():
     assert len(broker.sent) == 2  # Never twice.
     broker.fill(broker.sent[0], 2000, 939.0)
     broker.fill(broker.sent[1], 100, 940.0)
-    run(ex, at(DAY1, 13, 31))
+    close(ex, DAY1)
     row = ledger.get_intent('i' * 20)
     assert row.state == 'holding' and row.bought == 2100 and Decimal(row.cost) == Decimal('1972000')
     assert row.reconciled_through == DAY1.isoformat()
@@ -152,7 +164,7 @@ def test_full_lifecycle_buy_then_sell_from_next_session():
     assert len([r for r in broker.sent if r.side == 'sell']) == 2
     broker.fill(sells[0], 2000, 990.0)
     broker.fill(sells[1], 100, 991.0)
-    run(ex2, at(DAY2, 13, 31))
+    close(ex2, DAY2)
     row = ledger.get_intent('i' * 20)
     assert row.state == 'done' and row.sold == 2100
     texts = [t for _, t, _ in notices]
@@ -166,7 +178,7 @@ def test_partial_sell_is_replaced_next_day_with_gain_target():
     ex = make(broker)
     run(ex, at(DAY1, 9, 0, 5))
     broker.fill(broker.sent[0], 1000, 930.0)
-    run(ex, at(DAY1, 13, 31))
+    close(ex, DAY1)
     new_day(broker, DAY2)
     broker.store['StkStoreList'][0]['TradingQty'] = 1000
     ex = make(broker)
@@ -174,7 +186,7 @@ def test_partial_sell_is_replaced_next_day_with_gain_target():
     sell = broker.sent[-1]
     # 930 * 1.03 = 957.9 -> next tick (1.0 above 500) = 958, below the 990 sell price.
     assert sell.side == 'sell' and sell.price == Decimal('958') and sell.shares == 1000
-    run(ex, at(DAY2, 13, 31))
+    close(ex, DAY2)
     assert ledger.get_intent('i' * 20).state == 'holding'
     new_day(broker, DAY3)
     ex = make(broker)
@@ -188,14 +200,14 @@ def test_target_above_limit_up_skips_the_day():
     ex = make(broker, notices=notices)
     run(ex, at(DAY1, 9, 0, 5))
     broker.fill(broker.sent[0], 10, 940.0)
-    run(ex, at(DAY1, 13, 31))
+    close(ex, DAY1)
     new_day(broker, DAY2)
     broker.store['StkStoreList'][0]['TradingQty'] = 10
     ex = make(broker, notices=notices)
     run(ex, at(DAY2, 9, 0, 5))
     assert [r.side for r in broker.sent] == ['buy']
     assert any('高於今日漲停' in t for _, t, _ in notices)
-    run(ex, at(DAY2, 13, 31))
+    close(ex, DAY2)
     assert ledger.get_intent('i' * 20).state == 'holding'  # Tries again tomorrow.
 
 
@@ -234,7 +246,7 @@ def test_unknown_send_is_never_resent_and_freezes_if_not_in_report():
     run(ex, at(DAY1, 9, 0, 5))
     run(ex, at(DAY1, 9, 1), mono=at(DAY1, 9, 1).timestamp() + 100)
     assert len(broker.sent) == 1
-    run(ex, at(DAY1, 13, 31))
+    close(ex, DAY1)
     assert ledger.get_intent('i' * 20).reason == 'order_unresolved'
 
 
@@ -254,7 +266,7 @@ def test_unknown_send_found_in_report_by_basket_is_accepted():
         return ys.OrderOutcome('unknown', 'reply_failed')
     broker.outcome = lost
     run(ex, at(DAY1, 9, 0, 5))
-    run(ex, at(DAY1, 13, 31))
+    close(ex, DAY1)
     row = ledger.get_intent('i' * 20)
     assert row.state == 'holding' and row.bought == 10 and Decimal(row.cost) == Decimal('9395')
 
@@ -277,7 +289,7 @@ def test_inventory_short_freezes_instead_of_selling():
     ex = make(broker)
     run(ex, at(DAY1, 9, 0, 5))
     broker.fill(broker.sent[0], 10, 940.0)
-    run(ex, at(DAY1, 13, 31))
+    close(ex, DAY1)
     new_day(broker, DAY2)
     broker.store['StkStoreList'][0]['TradingQty'] = 5  # Owner sold some by hand.
     run(make(broker), at(DAY2, 9, 0, 5))
@@ -304,7 +316,7 @@ def test_cancel_during_session_cancels_open_order_then_closes():
     run(ex, at(DAY1, 9, 10), mono=at(DAY1, 9, 10).timestamp() + 100)
     cancel = broker.sent[-1]
     assert cancel.action == 'cancel' and cancel.order_no == 'A0001'
-    run(ex, at(DAY1, 13, 31))
+    close(ex, DAY1)
     assert ledger.get_intent('i' * 20).state == 'cancelled'
     assert any('已取消' in t for _, t, _ in notices)
 
@@ -370,10 +382,10 @@ def test_settling_twice_counts_once_and_tampering_freezes():
     ex = make(broker)
     run(ex, at(DAY1, 9, 0, 5))
     broker.fill(broker.sent[0], 10, 940.0)
-    run(ex, at(DAY1, 13, 31))
+    close(ex, DAY1)
     ex.release()
     again = make(broker)  # A restart after the close.
-    run(again, at(DAY1, 13, 33))
+    close(again, DAY1)
     row = ledger.get_intent('i' * 20)
     assert row.bought == 10 and row.state == 'holding'
     from app.db import Session
@@ -409,7 +421,7 @@ def test_two_intents_on_one_symbol_share_the_inventory():
     run(ex, at(DAY1, 9, 0, 5))
     for request in broker.sent:
         broker.fill(request, 10, 940.0)
-    run(ex, at(DAY1, 13, 31))
+    close(ex, DAY1)
     new_day(broker, DAY2)
     broker.store['StkStoreList'][0].update(TradingQty=10, OddTradingQty=10)  # Only one intent's shares are left.
     run(make(broker), at(DAY2, 9, 0, 5))
@@ -423,13 +435,13 @@ def test_missing_sell_report_at_close_freezes_instead_of_settling():
     ex = make(broker)
     run(ex, at(DAY1, 9, 0, 5))
     broker.fill(broker.sent[0], 10, 940.0)
-    run(ex, at(DAY1, 13, 31))
+    close(ex, DAY1)
     new_day(broker, DAY2)
     broker.store['StkStoreList'][0].update(TradingQty=10, OddTradingQty=10)
     ex = make(broker)
     run(ex, at(DAY2, 9, 0, 5))
     broker.orders.clear()  # The final report lost the sell.
-    run(ex, at(DAY2, 13, 31))
+    close(ex, DAY2)
     assert ledger.get_intent('i' * 20).reason == 'order_unresolved'
 
 
@@ -443,3 +455,146 @@ def test_bad_trade_values_freeze(field, value):
     broker.trades[0][field] = value
     run(ex, at(DAY1, 9, 5), mono=at(DAY1, 9, 5).timestamp() + 100)
     assert ledger.get_intent('i' * 20).reason == 'report_trade_values'
+
+
+def odd_buy_day():
+    """One odd-lot buy of 10 shares on DAY1, filled and settled; returns the broker."""
+    arm(legs=[{'board': 'odd', 'shares': 10}], shares=10, notional='9400.00')
+    broker = Broker()
+    ex = make(broker)
+    run(ex, at(DAY1, 9, 0, 5))
+    broker.fill(broker.sent[0], 10, 940.0)
+    close(ex, DAY1)
+    ex.release()
+    assert ledger.get_intent('i' * 20).state == 'holding'
+    return broker
+
+
+def test_deleted_or_replayed_order_rows_freeze():
+    from app.db import Session
+    broker = odd_buy_day()
+    with Session.begin() as s:  # A database writer deletes the settled buy (would allow another buy).
+        s.query(ledger.LiveOrder).delete()
+    new_day(broker, DAY2)
+    broker.store['StkStoreList'][0]['TradingQty'] = 5000
+    run(make(broker), at(DAY2, 9, 0, 5))
+    assert [r.side for r in broker.sent] == ['buy'] and ledger.get_intent('i' * 20).reason == 'ledger_changed'
+
+
+def test_replayed_settled_order_freezes():
+    from app.db import Session
+    arm(legs=[{'board': 'odd', 'shares': 10}], shares=10, notional='9400.00')
+    broker = Broker()
+    ex = make(broker)
+    run(ex, at(DAY1, 9, 0, 5))
+    with Session() as s:  # Snapshot of the order row while it was still open (validly MAC'd then).
+        old = {c.name: getattr(s.get(ledger.LiveOrder, broker.sent[0].request_id), c.name)
+               for c in ledger.LiveOrder.__table__.columns}
+    broker.fill(broker.sent[0], 10, 940.0)
+    close(ex, DAY1)
+    ex.release()
+    with Session.begin() as s:  # Put the old row back: the settled fill disappears.
+        row = s.get(ledger.LiveOrder, old['request_id'])
+        for name, value in old.items():
+            setattr(row, name, value)
+    new_day(broker, DAY2)
+    broker.store['StkStoreList'][0]['TradingQty'] = 5000
+    run(make(broker), at(DAY2, 9, 0, 5))
+    assert [r.side for r in broker.sent] == ['buy'] and ledger.get_intent('i' * 20).reason == 'ledger_changed'
+
+
+def test_open_order_settles_only_after_two_agreeing_reports():
+    arm(legs=[{'board': 'odd', 'shares': 10}], shares=10, notional='9400.00')
+    broker = Broker()
+    ex = make(broker)
+    run(ex, at(DAY1, 9, 0, 5))
+    broker.fill(broker.sent[0], 4, 940.0)
+    run(ex, at(DAY1, 13, 40))
+    assert ledger.get_intent('i' * 20).reconciled_through == ''  # One report after the close is not enough.
+    broker.fill(broker.sent[0], 2, 940.0)  # A late fill shows up.
+    run(ex, at(DAY1, 13, 40, 30))
+    assert ledger.get_intent('i' * 20).reconciled_through == ''  # Changed since the last read: wait again.
+    run(ex, at(DAY1, 13, 41))
+    row = ledger.get_intent('i' * 20)
+    assert row.reconciled_through == DAY1.isoformat() and row.bought == 6
+
+
+def test_terminal_status_settles_at_once_and_unsettled_freezes_late():
+    arm(legs=[{'board': 'odd', 'shares': 10}], shares=10, notional='9400.00')
+    broker = Broker()
+    ex = make(broker)
+    run(ex, at(DAY1, 9, 0, 5))
+    broker.orders[0]['OrderStatus'] = 30
+    run(ex, at(DAY1, 13, 40))
+    assert ledger.get_intent('i' * 20).state == 'done'  # Cancelled by the broker, nothing filled.
+    arm2 = ledger.create_intent(KEY, 'j' * 20, OWNER, intent(legs=[{'board': 'odd', 'shares': 10}], shares=10,
+                                                             notional='9400.00'), now=1_765_000_000)
+    assert arm2
+    broker2 = Broker()
+    ex.release()
+    ex2 = make(broker2)
+    run(ex2, at(DAY1, 9, 0, 5))
+    broker2.orders.clear()  # Never in any report.
+    run(ex2, at(DAY1, 13, 40))
+    run(ex2, at(DAY1, 13, 40, 30))
+    assert ledger.get_intent('j' * 20).state == 'active'
+    run(ex2, at(DAY1, 14, 15))
+    assert ledger.get_intent('j' * 20).reason == 'order_unresolved'
+
+
+def test_cancel_while_waiting_inside_the_provider_sends_nothing():
+    arm(legs=[{'board': 'odd', 'shares': 10}], shares=10, notional='9400.00')
+    broker = Broker()
+    broker.before_send = lambda request: ledger.request_cancel('i' * 20, OWNER)
+    ex = make(broker)
+    run(ex, at(DAY1, 9, 0, 5))
+    assert broker.sent == []
+    orders = ledger.orders_for('i' * 20)
+    assert [(o.state, o.code) for o in orders] == [('rejected', 'halted')]
+
+
+def test_kill_switch_inside_the_provider_sends_nothing():
+    from app.db import put
+    arm(legs=[{'board': 'odd', 'shares': 10}], shares=10, notional='9400.00')
+    broker = Broker()
+    broker.before_send = lambda request: put('trade:kill', True)
+    try:
+        run(make(broker), at(DAY1, 9, 0, 5))
+    finally:
+        put('trade:kill', False)
+    assert broker.sent == [] and ledger.orders_for('i' * 20)[0].code == 'halted'
+
+
+def test_report_identity_rules():
+    arm(legs=[{'board': 'odd', 'shares': 10}], shares=10, notional='9400.00')
+    broker = Broker()
+    ex = make(broker)
+    run(ex, at(DAY1, 9, 0, 5))
+    row = broker.orders[0]
+    row['OrderNo'] = ''  # Not numbered yet: waits, does not settle and does not freeze early.
+    run(ex, at(DAY1, 13, 40))
+    run(ex, at(DAY1, 13, 40, 30))
+    assert ledger.get_intent('i' * 20).state == 'active'
+    row['OrderNo'], row['BasketNo'] = 'A0001', 'someoneelse'  # Our order number, another basket.
+    run(ex, at(DAY1, 13, 41))
+    assert ledger.get_intent('i' * 20).reason == 'report_basket'
+
+
+def test_fractional_quantities_are_refused():
+    assert lx._int('10') == 10 and lx._int(10.0) == 10 and lx._int(Decimal('1E+3')) == 1000
+    assert lx._int(10.5) is None and lx._int('10.5') is None and lx._int(True) is None and lx._int(None) is None
+
+
+def test_reserve_refuses_when_the_lease_was_lost():
+    row = arm()
+    assert ledger.reserve_order(row, 'r1', 'buy', 'odd', DAY1.isoformat(), '2330', 10, Decimal('940'),
+                                states=('armed',), fence=(lx.LEASE_KEY, 'not-the-holder', 60)) == 'stale'
+    assert ledger.orders_for(row.id) == [] and ledger.get_intent(row.id).version == row.version
+    assert ledger.reserve_order(row, 'r1', 'buy', 'odd', DAY1.isoformat(), '2330', 10, Decimal('940'),
+                                states=('active',)) == 'stale'  # Wrong state.
+    assert ledger.reserve_order(row, 'r1', 'buy', 'odd', DAY1.isoformat(), '2330', 10, Decimal('940'),
+                                states=('armed',)) == 'ok'
+    assert ledger.order_ids(ledger.get_intent(row.id)) == ['r1']
+    assert ledger.reserve_order(row, 'r2', 'buy', 'odd', DAY1.isoformat(), '2330', 10, Decimal('940'),
+                                states=('armed',)) == 'exists'
+    assert ledger.order_ids(ledger.get_intent(row.id)) == ['r1']  # Rolled back with the failed insert.

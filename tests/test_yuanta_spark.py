@@ -982,3 +982,12 @@ def test_place_stock_order_needs_both_switches_and_validates(pfx, monkeypatch):
         sdk.replies[ys.ORDER_METHOD] = lambda *a: (_ for _ in ()).throw(RuntimeError("socket"))
         assert session.place_stock_order(request,
                                          **kwargs).state == "unknown"
+        # The caller's last check runs after the limiter wait: False sends nothing.
+        before = len([c for c in trader.calls if c[0] == ys.ORDER_METHOD])
+        with pytest.raises(so.OrderHalted):
+            session.place_stock_order(request, **kwargs, guard=lambda: False)
+        assert len([c for c in trader.calls if c[0] == ys.ORDER_METHOD]) == before
+        # Buy limits come from this process's environment, not from the caller.
+        monkeypatch.setenv("SPARK_MAX_SHARES_PER_ORDER", "5")
+        with pytest.raises(so.OrderRejected):
+            session.place_stock_order(request, **{**kwargs, "limits": so.OrderLimits(max_shares_per_order=999_000)})

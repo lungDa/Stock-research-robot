@@ -211,6 +211,9 @@ class FakeExecutor:
     def step(self, local, mono):
         self.steps.append(local)
 
+    def settling_done(self, day):
+        return True
+
 
 def test_job_runs_executor_when_orders_are_due_even_without_quote_wants():
     made, allow = [], []
@@ -261,3 +264,20 @@ def test_job_stops_after_repeated_executor_errors():
                            executor_factory=lambda broker: Broken(broker))
     assert result['state'] == 'failed' and result['error'] == 'executor_failed'
     assert result['executor_errors'] == 5
+
+
+def test_executor_keeps_the_session_after_the_close_until_settled():
+    made = []
+
+    class Slow(FakeExecutor):
+        def settling_done(self, day):
+            return len(self.steps) >= 4
+
+    def factory(broker):
+        made.append(Slow(broker))
+        return made[-1]
+    result, writes, sessions = run_job(at(9, 0), steps=1, wants={}, needs_orders=lambda day: True,
+                                       executor_factory=factory)
+    assert result['state'] == 'ok' and len(made[0].steps) == 4
+    after = [w for w in writes[1:] if any(k.startswith(sl.QUOTE_PREFIX) for k in w)]
+    assert after == []  # No quote polling after the close.

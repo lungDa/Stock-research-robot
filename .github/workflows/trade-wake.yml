@@ -3,9 +3,12 @@ name: LINE order wake-up
 # when order work is left for later sessions. Sleeps until 08:40 Taipei of the
 # next session, then starts spark-live.yml (which holds the Yuanta login) and
 # alerts the owner on LINE if it did not come up. No Yuanta credentials here.
-# GitHub's cron is not used: scheduled runs were seen hours late.
+# The schedule is only a backstop (GitHub cron can run hours late): if a
+# dispatch was lost, a later scheduled run still finds the work.
 on:
   workflow_dispatch:
+  schedule:
+    - cron: '5 0 * * 1-5'   # 08:05 Taipei
 permissions:
   contents: read
   actions: write   # dispatch spark-live.yml / this workflow

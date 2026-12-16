@@ -22,6 +22,8 @@ LAST_START = clock_time(13, 20)
 WAIT_MAX = 5 * 3600 + 40 * 60      # The workflow allows 6 h; leave room for setup and the watchdog.
 WATCHDOG = 6 * 60                   # Seconds after dispatch to see the watcher's heartbeat.
 SELF = 'trade-wake.yml'
+SAME_DAY_RESTARTS = 2               # Watcher (re)starts after 08:40 on one day, e.g. after a failed run.
+RESTART_DELAY = 120                 # Seconds to wait before such a restart.
 WATCHER = 'spark-live.yml'
 
 
@@ -58,8 +60,19 @@ def dispatch(workflow, env):  # pragma: no cover - calls GitHub
         raise RuntimeError(f'http_{reply.status_code}')
 
 
+def send_retrying(send, workflow, env, sleep, tries=3):
+    """Dispatch with bounded retries (5 s, 20 s); raises the last error."""
+    for attempt in range(tries):
+        try:
+            return send(workflow, env)
+        except Exception:
+            if attempt == tries - 1:
+                raise
+            sleep(5 * 4 ** attempt)
+
+
 def run(env=None, *, clock=time.time, sleep=time.sleep, is_session=None, has_work=None,
-        send=dispatch, alert=None, read=None):
+        send=dispatch, alert=None, read=None, reserve=None):
     env = os.environ if env is None else env
     if is_session is None or read is None:
         from app.db import get
@@ -69,6 +82,8 @@ def run(env=None, *, clock=time.time, sleep=time.sleep, is_session=None, has_wor
     if has_work is None:
         from app.trading.live_executor import needs_run
         has_work = needs_run
+    if reserve is None:
+        from app.db import reserve_budget as reserve
     now = datetime.fromtimestamp(clock(), sl.TAIPEI)
     started = clock()
     target, why = next_target(now, is_session, has_work)
@@ -81,15 +96,24 @@ def run(env=None, *, clock=time.time, sleep=time.sleep, is_session=None, has_wor
     wait = (target - now).total_seconds()
     if wait > WAIT_MAX:
         sleep(WAIT_MAX)
-        send(SELF, env)  # Not there yet: hand over to a fresh run.
+        send_retrying(send, SELF, env, sleep)  # Not there yet: hand over to a fresh run.
         return {'state': 'relayed', 'waited': WAIT_MAX}
     if wait > 0:
         sleep(wait)
+    else:
+        # Started after 08:40 (a late order, or the previous watcher ended early): bounded restarts only,
+        # so a watcher that keeps failing cannot loop on logins.
+        if not reserve(f'trade:wake:restart:{now.date().isoformat()}', SAME_DAY_RESTARTS):
+            if alert:
+                alert(f'restart_cap:{now.date().isoformat()}',
+                      '下單排程：元大連線程式今天已重啟多次仍沒有完成，今天不再自動重啟，請到元大 App 確認委託。')
+            return {'state': 'failed', 'error': 'restart_cap'}
+        sleep(RESTART_DELAY)
     if not has_work(datetime.fromtimestamp(clock(), sl.TAIPEI).date()):
         return {'state': 'nothing'}
     if sl.watcher_alive(clock(), read(sl.HEARTBEAT_KEY, {})):
         return {'state': 'already_running', 'waited': int(clock() - started)}
-    send(WATCHER, env)
+    send_retrying(send, WATCHER, env, sleep)
     sleep(WATCHDOG)
     if sl.watcher_alive(clock(), read(sl.HEARTBEAT_KEY, {})):
         return {'state': 'started', 'waited': int(clock() - started)}
@@ -109,11 +133,14 @@ def owner_alert(env):  # pragma: no cover - calls LINE
 
 
 def main():  # pragma: no cover - entry point
+    from jobs.spark_probe import silence_process
+    result_fd = silence_process()  # Library warnings could carry URLs or data: public logs get the result only.
     try:
         result = run(alert=owner_alert(os.environ))
     except Exception:  # Fixed codes only: no URLs, tokens, bodies or exception text.
         result = {'state': 'failed', 'error': 'exception'}
-    print(json.dumps(result, sort_keys=True))
+    os.write(result_fd, (json.dumps(result, sort_keys=True) + '\n').encode())
+    os.close(result_fd)
     raise SystemExit(0 if result.get('state') in ('nothing', 'relayed', 'already_running', 'started') else 1)
 
 

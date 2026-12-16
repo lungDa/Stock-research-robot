@@ -70,3 +70,29 @@ def test_nothing_to_do_and_unknown_calendar():
     result = tw.run({}, clock=clock, sleep=sleep, is_session=lambda d: None, has_work=lambda d: True, send=None,
                     read=lambda k, d=None: d, alert=lambda e, t: alerts.append(e))
     assert result['error'] == 'calendar_unknown' and alerts == ['calendar']
+
+
+def test_same_day_restarts_are_capped_and_dispatch_retries():
+    state, clock, sleep = clocked(datetime(2026, 12, 16, 10, 0, tzinfo=TAIPEI))
+    budget = {}
+
+    def reserve(key, cap):
+        budget[key] = budget.get(key, 0) + 1
+        return budget[key] <= cap
+    tries = []
+
+    def flaky(wf, env):
+        tries.append(wf)
+        if len(tries) < 3:
+            raise RuntimeError('http_500')
+    result = tw.run({}, clock=clock, sleep=sleep, is_session=weekday, has_work=lambda d: True,
+                    send=flaky, read=lambda k, d=None: d, reserve=reserve)
+    assert tries == [tw.WATCHER] * 3 and result['state'] == 'watcher_missing'
+    for _ in range(tw.SAME_DAY_RESTARTS - 1):
+        tw.run({}, clock=clock, sleep=sleep, is_session=weekday, has_work=lambda d: True,
+               send=lambda wf, env: None, read=lambda k, d=None: d, reserve=reserve)
+    alerts = []
+    result = tw.run({}, clock=clock, sleep=sleep, is_session=weekday, has_work=lambda d: True,
+                    send=lambda wf, env: None, read=lambda k, d=None: d, reserve=reserve,
+                    alert=lambda e, t: alerts.append(e))
+    assert result == {'state': 'failed', 'error': 'restart_cap'} and alerts == ['restart_cap:2026-12-16']

@@ -1135,7 +1135,7 @@ class SparkSession:
 
     # Orders (the only SDK calls here that change anything) ------------------
     def place_stock_order(self, request, *, limits, usage, instrument, trading_day, market="TW",
-                          original=None, confirmed=frozenset()):
+                          original=None, confirmed=frozenset(), guard=None):
         """Send one new or cancel stock order after validating it here.
 
         The price band for a new order comes from this session's own watchlist
@@ -1143,6 +1143,11 @@ class SparkSession:
         for an SDK or broker failure and never retries: anything that is not a
         clear, complete acceptance is ``unknown`` and must be reconciled from
         the broker's report.
+
+        Buy limits always come from this process's environment
+        (``SPARK_MAX_*``), whatever the caller passes. ``guard`` is called right
+        before the SDK call, after any rate-limit wait; when it returns False,
+        ``OrderHalted`` is raised and nothing is sent.
         """
         from decimal import Decimal, InvalidOperation
         from app.providers import yuanta_spark_orders as so
@@ -1167,6 +1172,8 @@ class SparkSession:
                 raise so.OrderRejected("stale_price_band") from None
             if not (band.down.is_finite() and band.up.is_finite() and Decimal("0") < band.down < band.up):
                 raise so.OrderRejected("stale_price_band")
+        if request.action == "new" and request.side == "buy":
+            limits = so.OrderLimits.from_env(os.environ)
         fields, _ = so.validate(request, limits=limits, band=band, usage=usage, now=self._now(),
                                 account=self.settings.account, instrument=instrument, trading_day=trading_day,
                                 original=original, production=self.settings.environment == "PROD",
@@ -1185,6 +1192,8 @@ class SparkSession:
             self._check_events()  # A disconnect while waiting ends the session before anything is sent.
             if not enabled():
                 raise PermissionError("orders are not enabled for this session")
+            if guard is not None and not guard():
+                raise so.OrderHalted()
             try:
                 reply = getattr(self._trader, ORDER_METHOD)(self.settings.account, orders, self._lang())
             except Exception as exc:  # The order may or may not have reached the broker.
