@@ -255,11 +255,11 @@ class Executor:
         today = local.date()
         if self.is_session(today) is not True:
             return
-        if not ledger.live_intents():
+        problem = ledger.manifest_problem()
+        if not problem and not ledger.live_intents():
             self.flush_notices()
             return
         self.hold_lease()
-        problem = ledger.manifest_problem()
         if problem:  # A row was deleted or put back: trust nothing, send nothing, tell the owner once a day.
             self.counters.halted += 1
             if self.owner:
@@ -588,7 +588,7 @@ class Executor:
             if not ORDER_NO.fullmatch(number):
                 self.freeze(row, "report_order_no", "委託回報的委託書號格式不對")
                 continue
-            problem = self.mismatch(order, item)
+            problem = self.mismatch(order, item, self.account())
             filled = _int(item.get("OkQty"))
             status = _int(item.get("OrderStatus"))
             if not problem and order.order_no and number != order.order_no:
@@ -596,8 +596,8 @@ class Executor:
             if not problem and (filled is None or filled < order.filled or status is None):
                 problem = "fills"
             mine = [t for t in trades if str(t.get("OrderNo") or "").strip() == number]
-            if not problem and any(str(t.get("CompanyNo") or "").strip() != order.symbol for t in mine):
-                problem = "trade_symbol"
+            if not problem and any(self.trade_mismatch(order, t, self.account()) for t in mine):
+                problem = "trade_identity"
             if not problem:
                 limit = Decimal(order.price)
                 for trade in mine:
@@ -635,10 +635,27 @@ class Executor:
         if settling:
             self._settle_read = reads
 
+    def account(self):
+        return str(getattr(getattr(self.broker, "settings", None), "account", "") or "").strip().upper()
+
     @staticmethod
-    def mismatch(order, item):
+    def trade_mismatch(order, trade, account):
+        """A trade row that does not belong to this order exactly (any field) stops settlement."""
+        price = _dec(trade.get("OPrice"))
+        return (str(trade.get("CompanyNo") or "").strip() != order.symbol
+                or str(trade.get("Account") or "").strip().upper() != account
+                or str(trade.get("BS") or "").strip() != ("B" if order.side == "buy" else "S")
+                or _int(trade.get("OrderType")) != 0
+                or price is None or abs(price - Decimal(order.price)) > Decimal("0.0001"))
+
+    @staticmethod
+    def mismatch(order, item, account=""):
         if str(item.get("CompanyNo") or "").strip() != order.symbol:
             return "symbol"
+        if str(item.get("Account") or "").strip().upper() != account:
+            return "account"
+        if _int(item.get("OrderType")) != 0:  # 0 = 現貨 (cash), never margin
+            return "order_type"
         if str(item.get("BS") or "").strip() != ("B" if order.side == "buy" else "S"):
             return "side"
         apcode = _int(item.get("APCode"))
@@ -739,6 +756,8 @@ class Executor:
 
 def needs_run(today, read_rows=None):
     """True when some live intent needs the executor on this session day."""
+    if read_rows is None and ledger.manifest_problem():
+        return True  # Run, so the owner gets the alert (the executor sends nothing then).
     rows = ledger.live_intents() if read_rows is None else read_rows
     for row in rows:
         try:

@@ -168,13 +168,20 @@ def ensure_manifest():
         pass
 
 
-def _record(s, kind, key, mac):
-    """Inside a write transaction: put this row's new MAC in the manifest (row-locked)."""
+def _record(s, kind, key, mac, previous):
+    """Inside a write transaction: put this row's new MAC in the manifest (row-locked).
+
+    ``previous`` is the MAC of the row as the writer read it (None for a new row); it must
+    be the manifest's current entry, so an older copy put back in between is never blessed."""
     manifest = s.scalars(select(LiveManifest).where(LiveManifest.id == "main").with_for_update()).first()
     if manifest is None:
         raise _Stale()
     body = json.loads(manifest.body)
     if not hmac.compare_digest(_manifest_mac(body, manifest.version), manifest.mac or ""):
+        raise _Stale()
+    current = body[kind].get(key)
+    if (previous is None) != (current is None) or (previous is not None and
+                                                   not hmac.compare_digest(previous, current)):
         raise _Stale()
     body[kind][key] = mac
     manifest.version += 1
@@ -186,8 +193,12 @@ def manifest_problem():
     """'' when every intent and order row is exactly as last written, else a fixed code."""
     with Session() as s:
         manifest = s.get(LiveManifest, "main")
-        intents = {r.id: r.mac for r in s.scalars(select(LiveIntent))}
-        orders = {r.request_id: r.mac for r in s.scalars(select(LiveOrder))}
+        intent_rows = list(s.scalars(select(LiveIntent)))
+        order_rows = list(s.scalars(select(LiveOrder)))
+    if not all(intact(r) for r in intent_rows + order_rows):
+        return "row_changed"  # Every row's MAC is recomputed, not just compared.
+    intents = {r.id: r.mac for r in intent_rows}
+    orders = {r.request_id: r.mac for r in order_rows}
     if manifest is None:
         return "manifest_missing" if intents or orders else ""
     try:
@@ -248,7 +259,7 @@ def create_intent(key, intent_id, owner, intent, now=None):
         with Session.begin() as s:
             s.add(LiveIntent(**values, updated_at=time.time(), mac=mac))
             s.flush()
-            _record(s, "i", intent_id, mac)
+            _record(s, "i", intent_id, mac, None)
         return True
     except IntegrityError:
         return False
@@ -303,7 +314,7 @@ def move_intent(row, **values):
                 LiveIntent.id == row.id, LiveIntent.version == row.version,
                 LiveIntent.state.not_in(FINAL_STATES)).values(**values)).rowcount
             if changed:
-                _record(s, "i", row.id, values["mac"])
+                _record(s, "i", row.id, values["mac"], row.mac)
     except _Stale:
         return False
     if changed:
@@ -383,8 +394,8 @@ def reserve_order(row, request_id, side, board, trade_date, symbol, shares, pric
                 raise _Stale()
             s.add(LiveOrder(**values, updated_at=time.time(), mac=order_mac))
             s.flush()  # The unique leg/day key fails here, before the manifest changes.
-            _record(s, "i", row.id, moved["mac"])
-            _record(s, "o", request_id, order_mac)
+            _record(s, "i", row.id, moved["mac"], row.mac)
+            _record(s, "o", request_id, order_mac, None)
     except _Stale:
         return "stale"
     except IntegrityError:
@@ -403,7 +414,7 @@ def move_order(row, **values):
             changed = s.execute(update(LiveOrder).where(LiveOrder.request_id == row.request_id,
                                                         LiveOrder.version == row.version).values(**values)).rowcount
             if changed:
-                _record(s, "o", row.request_id, values["mac"])
+                _record(s, "o", row.request_id, values["mac"], row.mac)
     except _Stale:
         return False
     if changed:

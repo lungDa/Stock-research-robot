@@ -753,6 +753,8 @@ def _already_armed(intent_id, owner, record):
         return None
     if row.owner != owner or not live_ledger.verify(live_ledger.current_key(), row):
         raise HTTPException(409, '確認碼已使用')
+    if not live_ledger.intact(row) or live_ledger.manifest_problem():
+        raise HTTPException(409, '下單紀錄需要人工確認，請傳「查單」或到元大 App 確認')
     payload = json.loads(row.payload)
     scheduled = row.state in ('armed', 'active', 'holding')
     return {'id': intent_id, 'status': row.state, 'sent_to_broker': False,

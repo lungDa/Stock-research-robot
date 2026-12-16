@@ -73,6 +73,7 @@ class Broker:
             self.orders.append({'TradeDate': {'ushtYear': self.today.year, 'bytMon': self.today.month,
                                               'bytDay': self.today.day},
                                 'BasketNo': request.request_id, 'OrderNo': number, 'CompanyNo': request.symbol,
+                                'Account': ACCOUNT, 'OrderType': 0,
                                 'BS': 'B' if request.side == 'buy' else 'S',
                                 'APCode': 0 if request.board == 'regular' else 4, 'Price': float(request.price),
                                 'OR_QTY': request.shares, 'OkQty': 0, 'OrderStatus': 20})
@@ -82,6 +83,7 @@ class Broker:
         row = next(o for o in self.orders if o['BasketNo'] == request.request_id)
         row['OkQty'] += shares
         self.trades.append({'OrderNo': row['OrderNo'], 'CompanyNo': row['CompanyNo'], 'OkQty': shares,
+                            'Account': ACCOUNT, 'BS': row['BS'], 'OrderType': 0, 'OPrice': row['Price'],
                             'SPrice': price, 'DateTime': at(self.today, 10, 30).isoformat()})
 
 
@@ -225,8 +227,10 @@ def test_bad_signature_and_wrong_owner_freeze():
     with Session.begin() as s:
         s.get(ledger.LiveIntent, row.id).payload = ledger.canonical(intent(shares=99999))
     broker = Broker()
-    run(make(broker), at(DAY1, 9, 0, 5))
-    assert broker.sent == [] and ledger.get_intent(row.id).reason == 'bad_signature'
+    ex = make(broker)
+    run(ex, at(DAY1, 9, 0, 5))
+    assert broker.sent == [] and ex.counters.halted == 1  # Changed row: everything stops.
+    assert ledger.manifest_problem() == 'row_changed'
 
 
 def test_kill_switch_blocks_new_orders():
@@ -260,8 +264,9 @@ def test_unknown_send_found_in_report_by_basket_is_accepted():
         broker.counter += 1
         broker.orders.append({'TradeDate': {'ushtYear': 2026, 'bytMon': 12, 'bytDay': 15},
                               'BasketNo': request.request_id, 'OrderNo': 'B0001', 'CompanyNo': '2330', 'BS': 'B',
-                              'APCode': 99, 'Price': 940.0, 'OR_QTY': 10, 'OkQty': 10, 'OrderStatus': 20})
+                              'Account': ACCOUNT, 'OrderType': 0, 'APCode': 99, 'Price': 940.0, 'OR_QTY': 10, 'OkQty': 10, 'OrderStatus': 20})
         broker.trades.append({'OrderNo': 'B0001', 'CompanyNo': '2330', 'OkQty': 10, 'SPrice': 939.5,
+                              'Account': ACCOUNT, 'BS': 'B', 'OrderType': 0, 'OPrice': 940.0,
                               'DateTime': at(DAY1, 9, 0, 1).isoformat()})
         return ys.OrderOutcome('unknown', 'reply_failed')
     broker.outcome = lost
@@ -393,8 +398,10 @@ def test_settling_twice_counts_once_and_tampering_freezes():
         s.get(ledger.LiveIntent, row.id).bought = 1000  # A database writer without the key.
     new_day(broker, DAY2)
     broker.store['StkStoreList'][0]['TradingQty'] = 5000
-    run(make(broker), at(DAY2, 9, 0, 5))
-    assert [r.side for r in broker.sent] == ['buy'] and ledger.get_intent(row.id).reason == 'ledger_changed'
+    ex = make(broker)
+    run(ex, at(DAY2, 9, 0, 5))
+    assert [r.side for r in broker.sent] == ['buy'] and ex.counters.halted == 1
+    assert lx.needs_run(DAY3)  # The next run starts too, so the owner is told.
 
 
 def test_cancel_between_legs_stops_the_second_leg():
@@ -634,3 +641,30 @@ def test_replayed_or_deleted_intent_rows_halt_everything():
     with Session.begin() as s:
         s.query(ledger.LiveManifest).delete()
     assert ledger.manifest_problem() == ''  # Nothing left at all: nothing to run either.
+
+
+def test_older_copy_put_back_between_read_and_write_is_not_blessed():
+    from app.db import Session
+    row = arm()
+    reader = ledger.get_intent(row.id)
+    with Session() as s:
+        old = {c.name: getattr(s.get(ledger.LiveIntent, row.id), c.name) for c in ledger.LiveIntent.__table__.columns}
+    assert ledger.move_intent(ledger.get_intent(row.id), reason='x')
+    with Session.begin() as s:  # Older signed copy put back; its version matches the stale reader.
+        current = s.get(ledger.LiveIntent, row.id)
+        for name, value in old.items():
+            setattr(current, name, value)
+    assert not ledger.move_intent(reader, state='active')  # The manifest entry is the newer MAC.
+    assert ledger.manifest_problem() == 'manifest_intents'
+
+
+@pytest.mark.parametrize('field,value', [('Account', 'S981R7654321'), ('BS', 'S'), ('OrderType', 3), ('OPrice', 941.0)])
+def test_trade_rows_of_another_order_freeze(field, value):
+    arm(legs=[{'board': 'odd', 'shares': 10}], shares=10, notional='9400.00')
+    broker = Broker()
+    ex = make(broker)
+    run(ex, at(DAY1, 9, 0, 5))
+    broker.fill(broker.sent[0], 10, 940.0)
+    broker.trades[0][field] = value
+    run(ex, at(DAY1, 10, 0))
+    assert ledger.get_intent('i' * 20).reason == 'report_trade_identity'
