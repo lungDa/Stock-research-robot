@@ -73,7 +73,7 @@ class Broker:
             self.orders.append({'TradeDate': {'ushtYear': self.today.year, 'bytMon': self.today.month,
                                               'bytDay': self.today.day},
                                 'BasketNo': request.request_id, 'OrderNo': number, 'CompanyNo': request.symbol,
-                                'Account': ACCOUNT, 'OrderType': 0,
+                                'Account': ACCOUNT, 'OrderType': 0, 'MarketNo': 'TWSE',
                                 'BS': 'B' if request.side == 'buy' else 'S',
                                 'APCode': 0 if request.board == 'regular' else 4, 'Price': float(request.price),
                                 'OR_QTY': request.shares, 'OkQty': 0, 'OrderStatus': 20})
@@ -83,7 +83,7 @@ class Broker:
         row = next(o for o in self.orders if o['BasketNo'] == request.request_id)
         row['OkQty'] += shares
         self.trades.append({'OrderNo': row['OrderNo'], 'CompanyNo': row['CompanyNo'], 'OkQty': shares,
-                            'Account': ACCOUNT, 'BS': row['BS'], 'OrderType': 0, 'OPrice': row['Price'],
+                            'Account': ACCOUNT, 'BS': row['BS'], 'OrderType': 0, 'MarketNo': 'TWSE', 'OPrice': row['Price'],
                             'SPrice': price, 'DateTime': at(self.today, 10, 30).isoformat()})
 
 
@@ -264,9 +264,9 @@ def test_unknown_send_found_in_report_by_basket_is_accepted():
         broker.counter += 1
         broker.orders.append({'TradeDate': {'ushtYear': 2026, 'bytMon': 12, 'bytDay': 15},
                               'BasketNo': request.request_id, 'OrderNo': 'B0001', 'CompanyNo': '2330', 'BS': 'B',
-                              'Account': ACCOUNT, 'OrderType': 0, 'APCode': 99, 'Price': 940.0, 'OR_QTY': 10, 'OkQty': 10, 'OrderStatus': 20})
+                              'Account': ACCOUNT, 'OrderType': 0, 'MarketNo': 'TWSE', 'APCode': 99, 'Price': 940.0, 'OR_QTY': 10, 'OkQty': 10, 'OrderStatus': 20})
         broker.trades.append({'OrderNo': 'B0001', 'CompanyNo': '2330', 'OkQty': 10, 'SPrice': 939.5,
-                              'Account': ACCOUNT, 'BS': 'B', 'OrderType': 0, 'OPrice': 940.0,
+                              'Account': ACCOUNT, 'BS': 'B', 'OrderType': 0, 'MarketNo': 'TWSEODD', 'OPrice': 940.0,
                               'DateTime': at(DAY1, 9, 0, 1).isoformat()})
         return ys.OrderOutcome('unknown', 'reply_failed')
     broker.outcome = lost
@@ -658,7 +658,8 @@ def test_older_copy_put_back_between_read_and_write_is_not_blessed():
     assert ledger.manifest_problem() == 'manifest_intents'
 
 
-@pytest.mark.parametrize('field,value', [('Account', 'S981R7654321'), ('BS', 'S'), ('OrderType', 3), ('OPrice', 941.0)])
+@pytest.mark.parametrize('field,value', [('Account', 'S981R7654321'), ('BS', 'S'), ('OrderType', 3), ('OPrice', 941.0),
+                                         ('MarketNo', 'TWOTC')])
 def test_trade_rows_of_another_order_freeze(field, value):
     arm(legs=[{'board': 'odd', 'shares': 10}], shares=10, notional='9400.00')
     broker = Broker()
@@ -668,3 +669,28 @@ def test_trade_rows_of_another_order_freeze(field, value):
     broker.trades[0][field] = value
     run(ex, at(DAY1, 10, 0))
     assert ledger.get_intent('i' * 20).reason == 'report_trade_identity'
+
+
+def test_order_report_from_another_market_freezes():
+    arm(legs=[{'board': 'odd', 'shares': 10}], shares=10, notional='9400.00')
+    broker = Broker()
+    ex = make(broker)
+    run(ex, at(DAY1, 9, 0, 5))
+    broker.orders[0]['MarketNo'] = 'TWOTCODD'
+    run(ex, at(DAY1, 10, 0))
+    assert ledger.get_intent('i' * 20).reason == 'report_market'
+
+
+def test_budget_row_changed_between_check_and_send_sends_nothing():
+    from app.db import Session
+    arm()
+    broker = Broker()
+
+    def corrupt(request):  # Inside the provider, after the first leg: an earlier buy turned 'rejected'.
+        if request.board == 'odd':
+            with Session.begin() as s:
+                first = s.query(ledger.LiveOrder).filter_by(board='regular').one()
+                first.state = 'rejected'
+    broker.before_send = corrupt
+    run(make(broker), at(DAY1, 9, 0, 5))
+    assert [r.board for r in broker.sent] == ['regular']  # The second leg was not sent.

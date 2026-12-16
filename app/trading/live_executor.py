@@ -111,6 +111,14 @@ def _trade_day(value):
         return None
 
 
+# enumMarketType (SDK manual): TWSE 1, TWOTC 2, TWSEODD 5, TWOTCODD 6; reports carry the name.
+MARKETS = {"TW": {"TWSE", "TWSEODD", "1", "5"}, "TWO": {"TWOTC", "TWOTCODD", "2", "6"}}
+
+
+def market_ok(value, market):
+    return str(value if value is not None else "").strip().upper() in MARKETS.get(market, set())
+
+
 def money(value):
     return f"{Decimal(value):,.2f}".rstrip("0").rstrip(".")
 
@@ -207,7 +215,11 @@ class Executor:
         return self._bands[cache_key]
 
     def usage(self, today):
-        orders = [o for o in ledger.orders_on(today.isoformat()) if o.side == "buy" and o.state != "rejected"]
+        """Today's buy usage, from authenticated rows only (a changed row stops sending)."""
+        rows = ledger.orders_on(today.isoformat())
+        if any(not ledger.intact(o) for o in rows):
+            raise Halt("ledger_changed")
+        orders = [o for o in rows if o.side == "buy" and o.state != "rejected"]
         return so.DayUsage(orders=len(orders),
                            notional=sum((Decimal(o.price) * o.shares for o in orders), Decimal("0")))
 
@@ -465,13 +477,24 @@ class Executor:
                 return False
             latest = ledger.get_intent(row.id)
             when = datetime.now(TAIPEI).time() if self.clock is None else self.clock().astimezone(TAIPEI).time()
-            return (latest is not None and latest.state in allowed and ledger.intact(latest)
-                    and not self.kill_switch_on() and OPEN <= when < LAST_SEND)
+            if not (latest is not None and latest.state in allowed and ledger.intact(latest)
+                    and not self.kill_switch_on() and OPEN <= when < LAST_SEND):
+                return False
+            if ledger.manifest_problem():
+                return False  # Every row re-authenticated right before sending.
+            if request.side == "buy":
+                try:
+                    if self.usage_before(order, today) != sent_usage:
+                        return False  # Budget rows changed since the check: send nothing.
+                except Halt:
+                    return False
+            return True
+
+        sent_usage = self.usage_before(order, today) if request.side == "buy" else so.DayUsage()
 
         try:
             market = self.market_of(json.loads(row.payload))
-            outcome = self.broker.place_stock_order(request, limits=limits, usage=self.usage_before(order, today)
-                                                    if request.side == "buy" else so.DayUsage(),
+            outcome = self.broker.place_stock_order(request, limits=limits, usage=sent_usage,
                                                     instrument=instrument, trading_day=True, market=market,
                                                     confirmed=CONFIRMED, guard=still_allowed)
         except so.OrderHalted:
@@ -588,7 +611,8 @@ class Executor:
             if not ORDER_NO.fullmatch(number):
                 self.freeze(row, "report_order_no", "委託回報的委託書號格式不對")
                 continue
-            problem = self.mismatch(order, item, self.account())
+            market = self.market_of(json.loads(row.payload)) if row is not None else ""
+            problem = self.mismatch(order, item, self.account(), market)
             filled = _int(item.get("OkQty"))
             status = _int(item.get("OrderStatus"))
             if not problem and order.order_no and number != order.order_no:
@@ -596,7 +620,7 @@ class Executor:
             if not problem and (filled is None or filled < order.filled or status is None):
                 problem = "fills"
             mine = [t for t in trades if str(t.get("OrderNo") or "").strip() == number]
-            if not problem and any(self.trade_mismatch(order, t, self.account()) for t in mine):
+            if not problem and any(self.trade_mismatch(order, t, self.account(), market) for t in mine):
                 problem = "trade_identity"
             if not problem:
                 limit = Decimal(order.price)
@@ -639,19 +663,22 @@ class Executor:
         return str(getattr(getattr(self.broker, "settings", None), "account", "") or "").strip().upper()
 
     @staticmethod
-    def trade_mismatch(order, trade, account):
+    def trade_mismatch(order, trade, account, market=""):
         """A trade row that does not belong to this order exactly (any field) stops settlement."""
         price = _dec(trade.get("OPrice"))
         return (str(trade.get("CompanyNo") or "").strip() != order.symbol
+                or not market_ok(trade.get("MarketNo"), market)
                 or str(trade.get("Account") or "").strip().upper() != account
                 or str(trade.get("BS") or "").strip() != ("B" if order.side == "buy" else "S")
                 or _int(trade.get("OrderType")) != 0
                 or price is None or abs(price - Decimal(order.price)) > Decimal("0.0001"))
 
     @staticmethod
-    def mismatch(order, item, account=""):
+    def mismatch(order, item, account="", market=""):
         if str(item.get("CompanyNo") or "").strip() != order.symbol:
             return "symbol"
+        if not market_ok(item.get("MarketNo"), market):
+            return "market"
         if str(item.get("Account") or "").strip().upper() != account:
             return "account"
         if _int(item.get("OrderType")) != 0:  # 0 = 現貨 (cash), never margin
