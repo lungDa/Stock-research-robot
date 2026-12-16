@@ -768,7 +768,7 @@ $("preview").addEventListener("click",async()=>{err("");resetPreview();const seq
   sell_price:$("sell").value.trim(),sell_gain_pct:$("gain").value.trim(),quantity_mode:$("mode").value,quantity:$("qty").value.trim()})});if(seq!==previewSeq)return;
   confirmToken=d.confirm;const i=d.intent;
   const legs=i.legs.map(l=>(l.board==="regular"?"一般盤 ":"盤中零股 ")+l.shares+" 股").join("、");
-  $("sum").textContent=`${i.symbol} 跌到 ${i.buy_price} 才送買單，買 ${i.shares} 股（約 ${Number(i.notional).toLocaleString()} 元，${legs}），買進成交後，漲到 ${i.sell_price}${i.sell_gain_pct?`，或比成交均價漲 ${i.sell_gain_pct}%（以 ${i.buy_price} 成交約 ${i.gain_target_at_buy}）`:""}才送賣單，先到先賣。僅限 ${i.session} 當日有效。（測試階段：以上只是儲存的條件，不會自動送單）`;
+  $("sum").textContent=`儲存的條件：${i.symbol} 買進價 ${i.buy_price}，${i.shares} 股（約 ${Number(i.notional).toLocaleString()} 元，${legs}）；賣出價 ${i.sell_price}${i.sell_gain_pct?`，或比成交均價漲 ${i.sell_gain_pct}%（以 ${i.buy_price} 成交約 ${i.gain_target_at_buy}）`:""}；適用 ${i.session}。測試階段只儲存條件，不會自動送單。`;
   $("sum").style.display="block";$("pinbox").style.display="block"}catch(e){if(seq===previewSeq)err(e.message)}});
 const FIELDS=["code","buy","sell","gain","mode","qty","preview","confirm"];
 function lock(on){for(const id of FIELDS)$(id).disabled=on}

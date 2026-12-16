@@ -234,6 +234,7 @@ def test_form_page_headers(client):
     assert 'resetPreview' in r.text and 'seq!==previewSeq' in r.text and 'seq!==quoteSeq' in r.text
     # No order step exists yet: the page must not read as if an order was placed.
     assert '還沒接上元大自動送單' in r.text and '確認儲存（不會送單）' in r.text and '確認送出' not in r.text
+    assert '才送買單' not in r.text and '才送賣單' not in r.text and '先到先賣' not in r.text
     assert '待送出' not in r.text and '不會自動送單' in r.text and 'd.sent_to_broker===false' in r.text
 
 
