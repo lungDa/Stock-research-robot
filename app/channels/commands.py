@@ -25,6 +25,9 @@ def parse(text):
        '只通知重要訊號':'只看重要訊號','開啟盤後摘要':'盤後摘要開啟','關閉盤後摘要':'盤後摘要關閉'}
     if short in synonyms:return synonyms[short],''
     if short in ('下單','我要下單','下單卡片'):return '下單',''
+    if short in ('查單','我的下單','下單狀態'):return '查單',''
+    found=re.fullmatch(r'取消(?:下單)?([0-9a-fA-F]{8,20})',short)
+    if found:return '取消下單',found[1].lower()
     known={'排名通知開啟','排名通知關閉','排名通知狀態','功能選單','我的清單','我的分級','今日重點','綁定','個人設定','修改密碼','歷史資料','使用說明','通知設定','通知開啟','通知關閉','盤後摘要開啟','盤後摘要關閉','只看重要訊號','資料狀態','存股選股','波段選股','查詢','追蹤','取消追蹤'}
     if short in known:return short,''
     patterns=[('重大訊息',r'^(?:查)?重大訊息\s*(.+?)[。!！]?$'),
@@ -97,6 +100,35 @@ def order_card_link(user):
         return '目前沒有開放下單。'
     return '開啟下單卡片（測試階段：只儲存條件，不會送單）：https://liff.line.me/' + os.getenv('LIFF_ID', '').strip()
 
+def order_command(user, command, arg):
+    """Owner-only: list live card orders, or cancel one by the id prefix shown in LINE notices."""
+    import json, os
+    from app.api.trade import ready
+    if not ready() or user != os.getenv('TRADE_OWNER_LINE_ID', '').strip():
+        return '目前沒有開放下單。'
+    from app.trading import live_ledger
+    rows = live_ledger.owner_intents(user)
+    if command == '查單':
+        if not rows:
+            return '目前沒有系統下單。'
+        words = {'armed': '待買進', 'active': '買進日，處理中', 'holding': '持有中，每日掛賣單', 'cancel_requested': '取消中',
+                 'done': '已結束', 'cancelled': '已取消', 'frozen': '已暫停（需人工確認）', 'expired': '已過期未送'}
+        lines = []
+        for row in rows[:10]:
+            intent = json.loads(row.payload)
+            lines.append(f"{row.id[:8]} {intent['symbol']} 買{intent['buy_price']} 賣{intent['sell_price']} "
+                         f"{intent['shares']}股：{words.get(row.state, row.state)}（買進{row.bought} 已賣{row.sold}）")
+        return '\n'.join(lines) + '\n取消請傳「取消 編號」。'
+    matches = live_ledger.find_owner_intents(user, arg)
+    if len(matches) != 1:
+        return '找不到這個編號，請傳「查單」看編號。' if not matches else '編號重複，請多打幾碼。'
+    state = live_ledger.request_cancel(matches[0].id, user)
+    return {'cancelled': '已取消，不會再送單。', 'cancel_requested': '已收到取消，系統會撤掉今天未成交的委託，之後不再掛單，完成後用 LINE 通知。',
+            'done': '這筆已經結束，不需要取消。', 'frozen': '這筆已暫停，系統不會再處理；如有未成交委託請到元大 App 取消。',
+            'expired': '這筆已過期，沒有送單。', 'tampered': '這筆紀錄異常，系統不會再處理；如有未成交委託請到元大 App 取消。'}.get(
+                state, '取消失敗，請稍後再試。')
+
+
 def handle(user,text):
     command,arg=parse(text)
     # These instructions do not need a member lookup or market data.
@@ -106,6 +138,8 @@ def handle(user,text):
         return HELP
     if command=='下單':
         return order_card_link(user)
+    if command in ('查單','取消下單'):
+        return order_command(user,command,arg)
     personal=can_use_personal(user)
     if command in PRIVATE and not personal:return login_help()
     if command in ('綁定','個人設定','修改密碼','歷史資料'):

@@ -47,7 +47,7 @@ class ProviderBudget(Base):
     used:Mapped[int]=mapped_column(default=0)
     expires_at:Mapped[float]=mapped_column(Float,index=True)
 def init_db():
-    from app.trading import models, fees  # register paper tables before metadata creation
+    from app.trading import models, fees, live_ledger  # register paper and live-order tables before metadata creation
     from app.day_trader import access_models, ai_usage  # register V2.5 tables
     from app.api import device_sessions  # register device session table
     from app.services import disclosures  # register disclosure event/delivery tables

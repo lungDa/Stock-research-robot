@@ -9,7 +9,8 @@ APCode 0 regular / 4 intraday odd lot, TradeKind 0 new / 3 change quantity /
 4 cancel / 7 change price, OrderType "0" cash, PriceFlag " " limit,
 Time_in_force "0" ROD. Two points are NOT stated by the spec and must be
 confirmed in UAT before production use (see UNCONFIRMED):
-  * the OrderQty unit on the regular board (assumed lots of 1000 shares), and
+  * the OrderQty unit on the regular board (lots of 1000 shares; Yuanta's own
+    sample YSendOrder.py sends APCode 0, OrderQty 3 for 2885 at 35), and
   * whether a change-quantity order carries the quantity to cancel
     (assumed) or the quantity that should remain.
 """
@@ -35,12 +36,26 @@ TRADING_WINDOW = (time(9, 0), time(13, 25))
 UNCONFIRMED = ("regular_qty_unit_lots", "change_qty_means_cancel_amount")
 
 
+def required_confirmations(request):
+    """The unconfirmed contract points this request depends on."""
+    needed = []
+    if getattr(request, "board", "") == "regular" and getattr(request, "action", "") in ("new", "change_qty"):
+        needed.append("regular_qty_unit_lots")
+    if getattr(request, "action", "") == "change_qty":
+        needed.append("change_qty_means_cancel_amount")
+    return needed
+
+
 class OrderRejected(ValueError):
     """A refused order. code is safe to log; it never holds order details."""
 
     def __init__(self, code):
         super().__init__(code)
         self.code = code
+
+
+class OrderHalted(Exception):
+    """The caller's last check (right before the SDK call) said stop. Nothing was sent."""
 
 
 @dataclass(frozen=True)
@@ -162,7 +177,7 @@ def validate(request, *, limits, band, usage, now, account, instrument, trading_
     trading_day is the exchange calendar's answer for today; original is the
     broker's own record of the order being changed (required for amendments).
     """
-    if production and not set(UNCONFIRMED) <= set(confirmed):
+    if production and not set(required_confirmations(request)) <= set(confirmed):
         raise OrderRejected("unconfirmed_contract")
     if request.action not in ACTIONS:
         raise OrderRejected("invalid_action")
