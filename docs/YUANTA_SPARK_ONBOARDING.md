@@ -27,7 +27,7 @@
 - 已登入不可重複登入，登入失敗 4 秒才能再試，每帳號每日登入次數有上限。轉接層一次連線只登入一次，失敗不自動重試；workflow 拒絕「Re-run」。
 
 ## 設定步驟（需要帳號持有人操作）
-SDK 由 workflow 直接從元大官方網址下載 `YuantaSparkAPI_linux-x64_Python.zip`，並比對 workflow 內固定的 SHA-256（2026-12-12 版本：`19e9db4f…aac045853`）。元大更新 SDK 時網址不變、SHA-256 會變，workflow 會停下來，確認新版後再更新 SHA-256。不需要本機電腦。
+SDK 由 workflow 直接從元大官方網址下載 `YuantaSparkAPI_linux-x64_Python.zip`，並比對 workflow 內固定的 SHA-256（2026-12-16 版本：`55dcf83c…6da73`；只有 macOS 用的 dylib 與 2026-12-12 版不同）。元大更新 SDK 時網址不變、SHA-256 會變，workflow 會停下來，確認新版後再更新 SHA-256。不需要本機電腦。
 
 1. GitHub repo → Settings → Environments 建立 `YUANTA_SPARK`，限定 `main` 分支，建議開啟 Required reviewers。
 2. 在該 Environment 新增 secrets：
