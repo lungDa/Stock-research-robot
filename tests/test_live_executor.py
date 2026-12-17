@@ -1,6 +1,6 @@
 """Live LINE-card order executor against a fake broker (no SDK, nothing sent anywhere)."""
 import json
-from datetime import date, datetime
+from datetime import date, timedelta, datetime
 from decimal import Decimal
 
 import pytest
@@ -162,15 +162,36 @@ def test_full_lifecycle_buy_then_sell_from_next_session():
     sells = [r for r in broker.sent if r.side == 'sell']
     assert [(r.board, r.shares, r.price) for r in sells] == [('regular', 2000, Decimal('990.00')),
                                                              ('odd', 100, Decimal('990.00'))]
+    rebuy = broker.sent[-1]  # The 250 odd-lot shares not bought yesterday are placed again.
+    assert (rebuy.side, rebuy.board, rebuy.shares, rebuy.price) == ('buy', 'odd', 250, Decimal('940.00'))
     run(ex2, at(DAY2, 9, 5))
-    assert len([r for r in broker.sent if r.side == 'sell']) == 2
+    assert len([r for r in broker.sent if r.side == 'sell']) == 2 and len(broker.sent) == 5
     broker.fill(sells[0], 2000, 990.0)
     broker.fill(sells[1], 100, 991.0)
     close(ex2, DAY2)
     row = ledger.get_intent('i' * 20)
-    assert row.state == 'done' and row.sold == 2100
+    assert row.state == 'holding' and row.sold == 2100  # Still buying the last 250.
+    assert any('沒買到的 250 股下個交易日開盤繼續' in t for _, t, _ in notices)
+    new_day(broker, DAY3)
+    ex3 = make(broker, notices=notices)
+    run(ex3, at(DAY3, 9, 0, 5))
+    rebuy = broker.sent[-1]
+    assert (rebuy.side, rebuy.shares) == ('buy', 250) and len(broker.sent) == 6  # Nothing left to sell today.
+    broker.fill(rebuy, 250, 940.0)
+    close(ex3, DAY3)
+    row = ledger.get_intent('i' * 20)
+    assert row.state == 'holding' and row.bought == 2350
+    new_day(broker, DAY3 + timedelta(days=1))
+    broker.store['StkStoreList'][0]['TradingQty'] = 250
+    ex4 = make(broker, notices=notices)
+    run(ex4, at(DAY3 + timedelta(days=1), 9, 0, 5))
+    last = broker.sent[-1]
+    assert (last.side, last.board, last.shares) == ('sell', 'odd', 250) and len(broker.sent) == 7
+    broker.fill(last, 250, 990.0)
+    close(ex4, DAY3 + timedelta(days=1))
+    assert ledger.get_intent('i' * 20).state == 'done'
     texts = [t for _, t, _ in notices]
-    assert any('已全部賣出 2100 股' in t for t in texts) and any('委託書號' in t for t in texts)
+    assert any('已全部賣出 2350 股' in t for t in texts) and any('委託書號' in t for t in texts)
     assert len({k for _, _, k in notices}) == len(notices)  # Each notice once.
 
 
@@ -954,3 +975,240 @@ def test_two_of_our_orders_with_one_number_both_freeze():
     del broker.orders[1]  # The report shows one row for that number.
     run(ex, at(DAY1, 9, 5), mono=at(DAY1, 9, 5).timestamp() + 100)
     assert ledger.get_intent('i' * 20).reason == 'report_claimed_twice'
+
+
+def odd_unfilled_day(notices=None):
+    """One odd-lot buy of 10 shares on DAY1 that does not fill; returns the broker."""
+    arm(legs=[{'board': 'odd', 'shares': 10}], shares=10, notional='9400.00')
+    broker = Broker()
+    ex = make(broker, notices=notices)
+    run(ex, at(DAY1, 9, 0, 5))
+    close(ex, DAY1)
+    ex.release()
+    return broker
+
+
+def test_unfilled_buy_is_placed_again_every_session_until_cancelled():
+    notices = []
+    broker = odd_unfilled_day(notices)
+    row = ledger.get_intent('i' * 20)
+    assert row.state == 'active' and row.reconciled_through == DAY1.isoformat()
+    assert any('買單今天沒有成交，沒買到的 10 股下個交易日開盤繼續以 940 掛買單' in t for _, t, _ in notices)
+    for day in (DAY2, DAY3):
+        new_day(broker, day)
+        ex = make(broker, notices=notices)
+        run(ex, at(day, 9, 0, 5))
+        run(ex, at(day, 9, 5), mono=at(day, 9, 5).timestamp() + 100)
+        assert (broker.sent[-1].side, broker.sent[-1].shares) == ('buy', 10)
+        close(ex, day)
+        ex.release()
+    assert len(broker.sent) == 3 and ledger.get_intent('i' * 20).state == 'active'
+    new_day(broker, DAY3 + timedelta(days=1))
+    assert ledger.request_cancel('i' * 20, OWNER) == 'cancel_requested'
+    ex = make(broker, notices=notices)
+    run(ex, at(DAY3 + timedelta(days=1), 9, 0, 5))
+    assert len(broker.sent) == 3 and ledger.get_intent('i' * 20).state == 'cancelled'
+
+
+def test_buy_price_outside_todays_band_skips_the_day_without_freezing():
+    notices = []
+    broker = odd_unfilled_day(notices)
+    new_day(broker, DAY2)
+    broker.band = {'limit_up': 1100.0, 'limit_down': 950.0}  # 940 is below today's limit-down.
+    ex = make(broker, notices=notices)
+    run(ex, at(DAY2, 9, 0, 5))
+    assert len(broker.sent) == 1 and any('不在今日漲跌停' in t for _, t, _ in notices)
+    close(ex, DAY2)
+    assert ledger.get_intent('i' * 20).state == 'active'
+
+
+def test_buy_deleted_in_the_yuanta_app_is_not_placed_again():
+    notices = []
+    arm(legs=[{'board': 'odd', 'shares': 10}], shares=10, notional='9400.00')
+    broker = Broker()
+    ex = make(broker, notices=notices)
+    run(ex, at(DAY1, 9, 0, 5))
+    broker.orders[0]['OrderStatus'] = 30  # The owner deleted it in the App.
+    close(ex, DAY1)
+    row = ledger.get_intent('i' * 20)
+    assert row.state == 'done' and row.reason == 'buy_deleted_at_broker'
+    assert any('買單在元大被刪除' in t for _, t, _ in notices)
+
+
+def test_partly_bought_then_deleted_in_the_app_keeps_selling_but_stops_buying():
+    arm(legs=[{'board': 'odd', 'shares': 10}], shares=10, notional='9400.00')
+    broker = Broker()
+    ex = make(broker)
+    run(ex, at(DAY1, 9, 0, 5))
+    broker.fill(broker.sent[0], 4, 940.0)
+    broker.orders[0]['OrderStatus'] = 30
+    close(ex, DAY1)
+    ex.release()
+    assert ledger.get_intent('i' * 20).state == 'holding'
+    new_day(broker, DAY2)
+    broker.store['StkStoreList'][0]['TradingQty'] = 4
+    run(make(broker), at(DAY2, 9, 0, 5))
+    assert [(r.side, r.shares) for r in broker.sent[1:]] == [('sell', 4)]
+
+
+def test_buy_failed_at_the_broker_ends_the_intent():
+    arm(legs=[{'board': 'odd', 'shares': 10}], shares=10, notional='9400.00')
+    broker = Broker()
+    ex = make(broker)
+    run(ex, at(DAY1, 9, 0, 5))
+    broker.orders[0]['OrderStatus'] = 10
+    close(ex, DAY1)
+    assert ledger.get_intent('i' * 20).reason == 'buy_rejected'
+
+
+def test_daily_buy_limit_skips_the_day_and_tries_again():
+    notices = []
+    broker = odd_unfilled_day(notices)
+    assert ledger.create_intent(KEY, 'j' * 20, OWNER, intent(legs=[{'board': 'odd', 'shares': 10}], shares=10,
+                                                             notional='9400.00', session=DAY2.isoformat()),
+                                now=1_765_000_000)
+    new_day(broker, DAY2)
+    ex = make(broker, notices=notices, env={'SPARK_MAX_NOTIONAL_PER_DAY': '15000'})
+    run(ex, at(DAY2, 9, 0, 5))
+    run(ex, at(DAY2, 9, 1), mono=at(DAY2, 9, 1).timestamp() + 100)
+    assert len(broker.sent) == 2 and any('今天的買進額度已用完' in t for _, t, _ in notices)
+    close(ex, DAY2)
+    assert {ledger.get_intent(k * 20).state for k in 'ij'} == {'active'}  # Both try again tomorrow.
+
+
+def test_buy_too_big_for_any_day_freezes_instead_of_retrying_forever():
+    broker = odd_unfilled_day()
+    new_day(broker, DAY2)
+    run(make(broker, env={'SPARK_MAX_NOTIONAL_PER_DAY': '5000'}), at(DAY2, 9, 0, 5))
+    assert len(broker.sent) == 1 and ledger.get_intent('i' * 20).state == 'frozen'
+
+
+def test_first_session_price_outside_band_retries_tomorrow():
+    arm(legs=[{'board': 'odd', 'shares': 10}], shares=10, notional='9400.00')
+    broker = Broker()
+    broker.band = {'limit_up': 1100.0, 'limit_down': 950.0}
+    ex = make(broker)
+    run(ex, at(DAY1, 9, 0, 5))
+    assert broker.sent == [] and ledger.get_intent('i' * 20).state == 'active'
+    close(ex, DAY1)
+    ex.release()
+    new_day(broker, DAY2)
+    broker.band = {'limit_up': 1034.0, 'limit_down': 846.0}
+    run(make(broker), at(DAY2, 9, 0, 5))
+    assert len(broker.sent) == 1
+
+
+def test_refused_first_leg_stops_the_second_and_all_later_buys():
+    arm()
+    broker = Broker()
+    broker.outcome = lambda request: ys.OrderOutcome('rejected', 'no_funds')
+    ex = make(broker)
+    run(ex, at(DAY1, 9, 0, 5))
+    run(ex, at(DAY1, 9, 5), mono=at(DAY1, 9, 5).timestamp() + 100)
+    assert len(broker.sent) == 1
+    close(ex, DAY1)
+    assert ledger.get_intent('i' * 20).reason == 'buy_rejected'
+
+
+def test_refusal_after_a_partial_fill_stops_buying_but_keeps_selling():
+    arm(legs=[{'board': 'odd', 'shares': 10}], shares=10, notional='9400.00')
+    broker = Broker()
+    ex = make(broker)
+    run(ex, at(DAY1, 9, 0, 5))
+    broker.fill(broker.sent[0], 4, 940.0)
+    close(ex, DAY1)
+    ex.release()
+    new_day(broker, DAY2)
+    broker.store['StkStoreList'][0]['TradingQty'] = 4
+    original = broker.place_stock_order
+
+    def place(request, **kw):
+        broker.outcome = (lambda r: ys.OrderOutcome('rejected', 'no_funds')) if request.side == 'buy' else None
+        return original(request, **kw)
+    broker.place_stock_order = place
+    ex = make(broker)
+    run(ex, at(DAY2, 9, 0, 5))
+    close(ex, DAY2)
+    ex.release()
+    row = ledger.get_intent('i' * 20)
+    assert row.state == 'holding' and row.reason == 'buy_rejected'
+    new_day(broker, DAY3)
+    broker.store['StkStoreList'][0]['TradingQty'] = 4
+    sent = len(broker.sent)
+    broker.place_stock_order = original
+    run(make(broker), at(DAY3, 9, 0, 5))
+    assert [(r.side, r.shares) for r in broker.sent[sent:]] == [('sell', 4)]
+
+
+def test_sell_never_includes_shares_bought_today():
+    arm(legs=[{'board': 'odd', 'shares': 20}], shares=20, notional='18800.00')
+    broker = Broker()
+    ex = make(broker)
+    run(ex, at(DAY1, 9, 0, 5))
+    broker.fill(broker.sent[0], 5, 940.0)
+    close(ex, DAY1)
+    ex.release()
+    new_day(broker, DAY2)
+    broker.store['StkStoreList'][0]['TradingQty'] = 5
+    ex = make(broker)
+    original = ex.sell
+    ex.sell = lambda *a: None  # Hold the sell back until the re-buy has filled.
+    run(ex, at(DAY2, 9, 0, 5))
+    rebuy = broker.sent[-1]
+    assert (rebuy.side, rebuy.shares) == ('buy', 15)
+    broker.fill(rebuy, 15, 940.0)
+    run(ex, at(DAY2, 9, 5), mono=at(DAY2, 9, 5).timestamp() + 100)
+    ex.sell = original
+    run(ex, at(DAY2, 9, 6), mono=at(DAY2, 9, 6).timestamp() + 200)
+    assert (broker.sent[-1].side, broker.sent[-1].shares) == ('sell', 5)
+
+
+def test_buy_too_big_for_any_day_freezes_even_when_others_used_the_day():
+    broker = odd_unfilled_day()
+    assert ledger.create_intent(KEY, 'j' * 20, OWNER, intent(legs=[{'board': 'odd', 'shares': 1}], shares=1,
+                                                             notional='940.00', session=DAY2.isoformat()),
+                                now=1_765_000_000)
+    new_day(broker, DAY2)
+    ex = make(broker, env={'SPARK_MAX_NOTIONAL_PER_DAY': '5000'})
+    run(ex, at(DAY2, 9, 0, 5))
+    run(ex, at(DAY2, 9, 1), mono=at(DAY2, 9, 1).timestamp() + 100)
+    assert ledger.get_intent('i' * 20).state == 'frozen'
+
+
+def test_sold_out_then_partial_rebuy_deleted_in_app_still_sells_the_new_shares():
+    arm(legs=[{'board': 'odd', 'shares': 10}], shares=10, notional='9400.00')
+    broker = Broker()
+    ex = make(broker)
+    run(ex, at(DAY1, 9, 0, 5))
+    broker.fill(broker.sent[0], 4, 940.0)
+    close(ex, DAY1)
+    ex.release()
+    new_day(broker, DAY2)
+    broker.store['StkStoreList'][0]['TradingQty'] = 4
+    ex = make(broker)
+    run(ex, at(DAY2, 9, 0, 5))
+    sell = next(r for r in broker.sent if r.side == 'sell')
+    broker.fill(sell, 4, 990.0)
+    close(ex, DAY2)
+    ex.release()
+    row = ledger.get_intent('i' * 20)
+    assert row.state == 'holding' and row.sold == 4  # 6 shares still to buy.
+    new_day(broker, DAY3)
+    ex = make(broker)
+    run(ex, at(DAY3, 9, 0, 5))
+    rebuy = broker.sent[-1]
+    assert (rebuy.side, rebuy.shares) == ('buy', 6)
+    broker.fill(rebuy, 2, 940.0)
+    broker.orders[-1]['OrderStatus'] = 30  # Deleted in the App after 2 filled.
+    run(ex, at(DAY3, 9, 5), mono=at(DAY3, 9, 5).timestamp() + 100)
+    run(ex, at(DAY3, 9, 6), mono=at(DAY3, 9, 6).timestamp() + 200)
+    assert ledger.get_intent('i' * 20).state == 'holding'  # Not finished in the middle of the day.
+    close(ex, DAY3)
+    ex.release()
+    row = ledger.get_intent('i' * 20)
+    assert row.state == 'holding' and row.bought == 6 and row.reason == 'buy_deleted_at_broker'
+    new_day(broker, DAY3 + timedelta(days=1))
+    broker.store['StkStoreList'][0]['TradingQty'] = 2
+    sent = len(broker.sent)
+    run(make(broker), at(DAY3 + timedelta(days=1), 9, 0, 5))
+    assert [(r.side, r.shares) for r in broker.sent[sent:]] == [('sell', 2)]
