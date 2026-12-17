@@ -38,7 +38,7 @@ jobs:
           # The pinned digest makes the job stop when Yuanta ships a new SDK, so
           # each release is reviewed before it receives the credentials.
           SDK_URL: https://ys.yuanta.com.tw/quartet/api/YuantaSparkAPI_linux-x64_Python.zip
-          SDK_SHA256: 19e9db4f236dbcf8b1b69a52301cc3c4c56d645285697684c100746aac045853
+          SDK_SHA256: 55dcf83cd4d402c682cd536d9efe0ce017e9e71b17a42241497018bfa366da73
         run: |
           curl -fsSL --proto '=https' --max-filesize 314572800 -o "$RUNNER_TEMP/spark.zip" "$SDK_URL"
           sdk=$(python -I scripts/spark_unpack.py "$RUNNER_TEMP/spark.zip" "$SDK_SHA256" "$RUNNER_TEMP/spark-sdk")
