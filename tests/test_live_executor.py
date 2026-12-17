@@ -595,9 +595,10 @@ def test_report_identity_rules():
     run(ex, at(DAY1, 13, 40))
     run(ex, at(DAY1, 13, 55))
     assert ledger.get_intent('i' * 20).state == 'active'
-    row['OrderNo'], row['BasketNo'] = 'A0001', 'someoneelse'  # Our order number, another basket.
+    row['OrderNo'], row['BasketNo'] = 'A0001', 'someoneelse'  # Our order number; Yuanta rewrote the basket.
     run(ex, at(DAY1, 14, 0))
-    assert ledger.get_intent('i' * 20).reason == 'report_basket'
+    assert ledger.get_intent('i' * 20).state == 'active'  # The number from our own send decides.
+    assert ex.counters.basket_shapes == {'other11'}
 
 
 def test_fractional_quantities_are_refused():
@@ -831,3 +832,125 @@ def test_transient_reservation_read_cannot_shrink_the_budget(monkeypatch):
     with pytest.raises(lx.Halt):
         run(make(broker), at(DAY1, 9, 0, 5))
     assert broker.sent == []
+
+
+def test_yuanta_rewrites_basket_order_is_still_tracked_and_sold_next_day():
+    """2026-12-17 PROD: the report carried our order number but another BasketNo."""
+    arm(legs=[{'board': 'odd', 'shares': 10}], shares=10, notional='9400.00')
+    broker = Broker()
+    ex = make(broker)
+    run(ex, at(DAY1, 9, 0, 5))
+    broker.orders[0]['BasketNo'] = 'Z9'  # What Yuanta returns instead of our id.
+    broker.fill(type('R', (), {'request_id': 'Z9'})(), 10, 939.0)
+    close(ex, DAY1)
+    row = ledger.get_intent('i' * 20)
+    assert row.state == 'holding' and row.bought == 10 and ex.counters.frozen == 0
+    assert ex.counters.basket_shapes == {'other2'}
+    new_day(broker, DAY2)
+    broker.store['StkStoreList'][0]['TradingQty'] = 10
+    ex2 = make(broker)
+    run(ex2, at(DAY2, 9, 0, 5))
+    assert [(r.side, r.shares) for r in broker.sent if r.side == 'sell'] == [('sell', 10)]
+
+
+def test_report_with_another_order_number_is_not_ours():
+    arm(legs=[{'board': 'odd', 'shares': 10}], shares=10, notional='9400.00')
+    broker = Broker()
+    ex = make(broker)
+    run(ex, at(DAY1, 9, 0, 5))
+    broker.orders[0]['OrderNo'] = 'A0999'  # Same basket, another number: the number we were given wins.
+    broker.orders[0]['OkQty'] = 10
+    close(ex, DAY1)
+    row = ledger.get_intent('i' * 20)
+    assert row.bought == 0 and row.reason == 'order_unresolved'
+
+
+@pytest.mark.parametrize('cut,matches', [(lambda r: r.upper(), True), (lambda r: r[:10], False),
+                                         (lambda r: r[:19], False), (lambda r: r + 'x', False),
+                                         (lambda r: 'f' * 20, False), (lambda r: '', False)])
+def test_unknown_send_matches_rewritten_basket_only_when_clearly_ours(cut, matches):
+    arm(legs=[{'board': 'odd', 'shares': 10}], shares=10, notional='9400.00')
+    broker = Broker()
+    ex = make(broker)
+
+    def lost(request):
+        broker.outcome = None
+        broker.orders.append({'TradeDate': {'ushtYear': 2026, 'bytMon': 12, 'bytDay': 15},
+                              'BasketNo': cut(request.request_id), 'OrderNo': 'B0001', 'CompanyNo': '2330',
+                              'BS': 'B', 'Account': ACCOUNT, 'OrderType': 0, 'MarketNo': 'TWSE', 'APCode': 99,
+                              'Price': 940.0, 'OR_QTY': 10, 'OkQty': 0, 'OrderStatus': 30})
+        return ys.OrderOutcome('unknown', 'reply_failed')
+    broker.outcome = lost
+    run(ex, at(DAY1, 9, 0, 5))
+    close(ex, DAY1)
+    order = ledger.orders_for('i' * 20)[0]
+    assert (order.order_no == 'B0001') is matches
+    assert (ledger.get_intent('i' * 20).reason == 'order_unresolved') is not matches
+
+
+def test_basket_shape_labels_hold_no_values():
+    rid = 'ab' * 10
+    assert lx.basket_shape('', rid) == 'empty' and lx.basket_shape(rid, rid) == 'equal'
+    assert lx.basket_shape(rid.upper(), rid) == 'case' and lx.basket_shape(rid[:12], rid) == 'prefix12'
+    assert lx.basket_shape('J00K2', rid) == 'other5'
+
+
+def test_report_row_pointing_at_our_other_order_freezes():
+    arm()
+    broker = Broker()
+    ex = make(broker)
+    run(ex, at(DAY1, 9, 0, 5))
+    assert len(broker.orders) == 2
+    broker.orders[0]['BasketNo'] = broker.orders[1]['BasketNo']  # Number of leg 1, basket of leg 2.
+    run(ex, at(DAY1, 9, 5), mono=at(DAY1, 9, 5).timestamp() + 100)
+    assert ledger.get_intent('i' * 20).reason == 'report_claimed_twice'
+
+
+def test_unknown_send_whose_number_appears_twice_freezes():
+    arm(legs=[{'board': 'odd', 'shares': 10}], shares=10, notional='9400.00')
+    broker = Broker()
+    ex = make(broker)
+
+    def lost(request):
+        broker.outcome = None
+        base = {'TradeDate': {'ushtYear': 2026, 'bytMon': 12, 'bytDay': 15}, 'OrderNo': 'B0001',
+                'CompanyNo': '2330', 'BS': 'B', 'Account': ACCOUNT, 'OrderType': 0, 'MarketNo': 'TWSE',
+                'APCode': 99, 'Price': 940.0, 'OR_QTY': 10, 'OkQty': 0, 'OrderStatus': 20}
+        broker.orders += [dict(base, BasketNo=request.request_id), dict(base, BasketNo='manual')]
+        return ys.OrderOutcome('unknown', 'reply_failed')
+    broker.outcome = lost
+    run(ex, at(DAY1, 9, 0, 5))
+    run(ex, at(DAY1, 9, 5), mono=at(DAY1, 9, 5).timestamp() + 100)
+    assert ledger.get_intent('i' * 20).reason == 'duplicate_report'
+
+
+def test_cancel_works_after_yuanta_rewrote_the_basket():
+    arm(legs=[{'board': 'odd', 'shares': 10}], shares=10, notional='9400.00')
+    broker, notices = Broker(), []
+    ex = make(broker, notices=notices)
+    run(ex, at(DAY1, 9, 0, 5))
+    broker.orders[0]['BasketNo'] = 'Z9'
+    run(ex, at(DAY1, 9, 5), mono=at(DAY1, 9, 5).timestamp() + 100)
+    assert ledger.request_cancel('i' * 20, OWNER) == 'cancel_requested'
+    run(ex, at(DAY1, 9, 10), mono=at(DAY1, 9, 10).timestamp() + 200)
+    cancel = broker.sent[-1]
+    assert cancel.action == 'cancel' and cancel.order_no == 'A0001'
+    close(ex, DAY1)
+    assert ledger.get_intent('i' * 20).state == 'cancelled'
+
+
+def test_two_of_our_orders_with_one_number_both_freeze():
+    arm()
+    broker = Broker()
+    ex = make(broker)
+    original = broker.place_stock_order
+
+    def same_number(request, **kw):
+        outcome = original(request, **kw)
+        broker.orders[-1]['OrderNo'] = 'A0001'
+        return ys.OrderOutcome('accepted', '', 'A0001')
+    broker.place_stock_order = same_number
+    run(ex, at(DAY1, 9, 0, 5))
+    del broker.orders[1]  # The report shows one row for that number.
+    run(ex, at(DAY1, 9, 5), mono=at(DAY1, 9, 5).timestamp() + 100)
+    assert ledger.get_intent('i' * 20).reason == 'report_claimed_twice'

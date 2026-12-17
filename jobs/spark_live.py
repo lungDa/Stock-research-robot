@@ -165,7 +165,8 @@ def run(env=None, *, session_factory=ys.SparkSession, clock=time.time, sleep=tim
             counts = executor.counters
             result['orders'] = {'sent': counts.sent, 'accepted': counts.accepted, 'rejected': counts.rejected,
                                 'unknown': counts.unknown, 'frozen': counts.frozen,
-                                'closed_days': counts.closed_days, 'notices_sent': counts.notices_sent}
+                                'closed_days': counts.closed_days, 'notices_sent': counts.notices_sent,
+                                'basket_shapes': sorted(getattr(counts, 'basket_shapes', ()) or ())}
 
         if failures:
             result['cleanup_failed'] = sorted(set(failures))

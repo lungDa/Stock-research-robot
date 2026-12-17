@@ -30,7 +30,7 @@ import json
 import logging
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, time as clock_time, timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 
@@ -73,6 +73,7 @@ class Counters:
     closed_days: int = 0
     notices_sent: int = 0
     halted: int = 0
+    basket_shapes: set = field(default_factory=set)  # How the report's BasketNo relates to ours (no values).
 
 
 class Halt(Exception):
@@ -113,6 +114,24 @@ def _trade_day(value):
 
 # enumMarketType (SDK manual): TWSE 1, TWOTC 2, TWSEODD 5, TWOTCODD 6; reports carry the name.
 MARKETS = {"TW": {"TWSE", "TWSEODD", "1", "5"}, "TWO": {"TWOTC", "TWOTCODD", "2", "6"}}
+
+
+def basket_matches(reported, request_id):
+    """Only for orders without a number yet: exactly our id (letter case aside). Nothing looser."""
+    return bool(reported) and reported.lower() == request_id.lower()
+
+
+def basket_shape(reported, request_id):
+    """A value-free label for how a reported BasketNo relates to ours (for the run summary)."""
+    if not reported:
+        return "empty"
+    if reported == request_id:
+        return "equal"
+    if reported.lower() == request_id.lower():
+        return "case"
+    if request_id.lower().startswith(reported.lower()):
+        return f"prefix{len(reported)}"
+    return f"other{len(reported)}"
 
 
 def market_ok(value, market):
@@ -629,17 +648,41 @@ class Executor:
                 by_basket.setdefault(basket, []).append(item)
             if number:
                 by_no.setdefault(number, []).append(item)
-        for order in self.orders_on(today.isoformat()):
-            if order.state in ("rejected", "closed"):
-                continue
+        todays = [o for o in self.orders_on(today.isoformat()) if o.state not in ("rejected", "closed")]
+        ours = {o.request_id.lower(): o.request_id for o in todays}
+        matched, claims = {}, {}
+        for order in todays:
+            if order.order_no:
+                # The number came from our own accepted send (or an earlier basket match). Yuanta
+                # rewrites BasketNo on its side, so the number decides; every other field is checked below.
+                found = by_no.get(order.order_no) or []
+            else:
+                found = [i for basket, items in by_basket.items() if basket_matches(basket, order.request_id)
+                         for i in items]
+                for item in found:  # The number the basket points at must name exactly that one row.
+                    number = str(item.get("OrderNo") or "").strip()
+                    if number and len(by_no.get(number, [])) != 1:
+                        found = found + [i for i in by_no[number] if i is not item]
+            matched[order.request_id] = found
+            for item in found:
+                number = str(item.get("OrderNo") or "").strip()
+                if number:
+                    claims.setdefault(number, set()).add(order.request_id)
+        for order in todays:
             row = self.intent(order.intent_id)
-            found = by_basket.get(order.request_id)
-            if not found and order.order_no:
-                found = by_no.get(order.order_no)
-                if found and any(str(i.get("BasketNo") or "").strip() not in ("", order.request_id) for i in found):
-                    self.freeze(row, "report_basket", "委託回報的單號屬於別的委託")
-                    continue
+            found = matched[order.request_id]
             if not found:
+                continue
+            for item in found:
+                basket = str(item.get("BasketNo") or "").strip()
+                self.counters.basket_shapes.add(basket_shape(basket, order.request_id))
+                number = str(item.get("OrderNo") or "").strip()
+                other = ours.get(basket.lower())
+                if (number and len(claims.get(number, ())) != 1) or (other and other != order.request_id):
+                    found = None
+                    break
+            if found is None:  # Two of our orders point at one report row: trust neither.
+                self.freeze(row, "report_claimed_twice", "委託回報同時對到兩筆委託")
                 continue
             if not ledger.intact(order):
                 self.freeze(row, "ledger_changed", "委託紀錄被改動過")
