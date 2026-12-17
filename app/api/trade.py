@@ -777,7 +777,7 @@ def form():
     # ready() already limits LIFF_ID to [0-9A-Za-z-]; escaping '<' keeps the JSON inert in <script> anyway.
     liff_id = json.dumps(config()['liff_id']).replace('<', '\\u003c')
     live = live_orders_on()
-    note = ('正式下單：確認後會在指定交易日開盤後由系統向元大送出限價買單，成交後隔一個交易日起每天掛賣單。'
+    note = ('正式下單：確認後會在指定交易日開盤後由系統向元大送出限價買單，沒買到的股數每天續掛；買到的隔一個交易日起每天掛賣單。'
             if live else '測試階段：這張卡片只儲存下單條件，還沒接上元大自動送單，元大帳戶不會出現委託或成交。')
     page = (FORM_HTML.replace('__LIFF_ID__', liff_id).replace('__NONCE__', nonce)
             .replace('__LIVE__', 'true' if live else 'false').replace('__NOTE__', note)
@@ -875,14 +875,14 @@ $("preview").addEventListener("click",async()=>{err("");resetPreview();const seq
   const i=d.intent;if(i.execution!==(LIVE?"live_v1":"save_only")){err("下單模式已變更，請關閉卡片重新開啟");return}
   confirmToken=d.confirm;
   const legs=i.legs.map(l=>(l.board==="regular"?"一般盤 ":"盤中零股 ")+l.shares+" 股").join("、");
-  $("sum").textContent=`儲存的條件：${i.symbol} 買進價 ${i.buy_price}，${i.shares} 股（約 ${Number(i.notional).toLocaleString()} 元，${legs}）；賣出價 ${i.sell_price}${i.sell_gain_pct?`，或比成交均價漲 ${i.sell_gain_pct}%（以 ${i.buy_price} 成交約 ${i.gain_target_at_buy}）`:""}；${LIVE?`${i.session} 開盤後掛限價買單（當日有效；開盤沒掛上時最晚 13:20 前補掛），成交後隔一個交易日起每天掛限價賣單，直到賣完或傳「取消 編號」。`:`適用 ${i.session}。測試階段只儲存條件，不會自動送單。`}`;
+  $("sum").textContent=`儲存的條件：${i.symbol} 買進價 ${i.buy_price}，${i.shares} 股（約 ${Number(i.notional).toLocaleString()} 元，${legs}）；賣出價 ${i.sell_price}${i.sell_gain_pct?`，或比成交均價漲 ${i.sell_gain_pct}%（以 ${i.buy_price} 成交約 ${i.gain_target_at_buy}）`:""}；${LIVE?`${i.session} 起每個交易日開盤掛限價買單，沒買到的股數隔天續掛，直到買滿；買到的股數隔一個交易日起每天掛限價賣單，直到賣完。買賣都可以傳「取消 編號」停止。`:`適用 ${i.session}。測試階段只儲存條件，不會自動送單。`}`;
   $("sum").style.display="block";$("pinbox").style.display="block"}catch(e){if(seq===previewSeq)err(e.message)}});
 const FIELDS=["code","buy","sell","gain","mode","qty","preview","confirm"];
 function lock(on){for(const id of FIELDS)$(id).disabled=on}
 $("confirm").addEventListener("click",async()=>{err("");const token=confirmToken,pin=$("pin").value;$("pin").value="";
  if(!token){err("請先預覽");return}lock(true);  // No edits or new previews until this answer is in.
  try{const d=await api("/trade/intents",{method:"POST",body:JSON.stringify({confirm:token,pin:pin})});
-  confirmToken="";$("sum").textContent=d.execution_status==="scheduled"?"已排定（編號 "+d.id.slice(0,8)+"）："+d.session+" 開盤後由系統送出買單（開盤前確認的在 09:00 送出；開盤沒掛上時最晚 13:20 前補掛，過了就不送），送出與成交都會用 LINE 通知。":d.execution_status==="ended"?"這筆下單（編號 "+d.id.slice(0,8)+"）已結束或已取消，傳「查單」看狀態。":"已儲存下單條件（編號 "+d.id+"）。不會自動送單，元大帳戶不會有這筆委託。";$("pinbox").style.display="none"}
+  confirmToken="";$("sum").textContent=d.execution_status==="scheduled"?"已排定（編號 "+d.id.slice(0,8)+"）："+d.session+" 開盤後由系統送出買單（開盤前確認的在 09:00 送出；當天最晚 13:20 前補掛），沒成交的股數每個交易日續掛，直到買滿或傳「取消 編號」，送出與成交都會用 LINE 通知。":d.execution_status==="ended"?"這筆下單（編號 "+d.id.slice(0,8)+"）已結束或已取消，傳「查單」看狀態。":"已儲存下單條件（編號 "+d.id+"）。不會自動送單，元大帳戶不會有這筆委託。";$("pinbox").style.display="none"}
  catch(e){err(e.message)}finally{lock(false)}});
 start();
 </script></body></html>"""
