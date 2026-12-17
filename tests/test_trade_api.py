@@ -252,10 +252,14 @@ def test_pin_hash_roundtrip():
     assert not trade.pin_matches('123456', 'garbage')
 
 
-def test_line_order_command_only_for_owner(client):
+def test_line_order_command_only_for_owner(client, monkeypatch):
     from app.channels.commands import handle
     assert handle(OWNER, '下單') == '開啟下單卡片（測試階段：只儲存條件，不會送單）：https://liff.line.me/1234567890-AbCdEfGh'
     assert handle(OTHER, '下單') == '目前沒有開放下單。'
+    monkeypatch.setenv('TRADE_LIVE_ORDERS', 'true')
+    monkeypatch.setenv('TRADE_SIGNING_KEY', 's' * 40)
+    monkeypatch.setenv('GITHUB_DISPATCH_TOKEN', 'token')
+    assert handle(OWNER, '下單').startswith('開啟下單卡片（正式下單：確認後於指定交易日開盤後向元大送出委託）：https://liff.line.me/')
 
 
 def year_rows(days=200, until=date(2026, 12, 14)):

@@ -108,7 +108,7 @@ def run(env=None, *, clock=time.time, sleep=time.sleep, is_session=None, has_wor
         if not reserve(f'trade:wake:restart:{now.date().isoformat()}', SAME_DAY_RESTARTS):
             if alert:
                 alert(f'restart_cap:{now.date().isoformat()}',
-                      '下單排程：元大連線程式今天已重啟多次仍沒有完成，今天不再自動重啟，請到元大 App 確認委託。')
+                      '下單排程：元大連線程式今天的自動重啟次數已用完，這次沒有自動重啟，請到元大 App 確認委託。')
             return {'state': 'failed', 'error': 'restart_cap'}
         sleep(RESTART_DELAY)
     if not has_work(datetime.fromtimestamp(clock(), sl.TAIPEI).date()):
