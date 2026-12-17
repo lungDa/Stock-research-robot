@@ -1,3 +1,4 @@
+import json
 from datetime import datetime
 
 import pytest
@@ -210,6 +211,7 @@ class FakeExecutor:
 
     def step(self, local, mono):
         self.steps.append(local)
+        self.counters.basket_shapes.update({'other5', 'equal'})
 
     def settling_done(self, day):
         return True
@@ -225,6 +227,8 @@ def test_job_runs_executor_when_orders_are_due_even_without_quote_wants():
     assert result['state'] == 'ok' and result['orders_due'] is True and result['orders_allowed'] is False
     assert len(made) == 1 and len(made[0].steps) == result['polls']
     assert result['orders']['sent'] == 0 and '2330' not in str(result)
+    assert result['orders']['basket_shapes'] == ['equal', 'other5']  # Labels only, JSON-safe.
+    json.dumps(result)
 
 
 def test_job_starts_executor_for_an_order_confirmed_mid_run():
