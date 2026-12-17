@@ -95,10 +95,11 @@ def format_quote(d):
 def order_card_link(user):
     """Only the configured owner gets the order card link; others get the normal unknown reply."""
     import os
-    from app.api.trade import ready
+    from app.api.trade import live_orders_on, ready
     if not ready() or user != os.getenv('TRADE_OWNER_LINE_ID', '').strip():
         return '目前沒有開放下單。'
-    return '開啟下單卡片（測試階段：只儲存條件，不會送單）：https://liff.line.me/' + os.getenv('LIFF_ID', '').strip()
+    mode = '正式下單：確認後於指定交易日開盤後向元大送出委託' if live_orders_on() else '測試階段：只儲存條件，不會送單'
+    return f'開啟下單卡片（{mode}）：https://liff.line.me/' + os.getenv('LIFF_ID', '').strip()
 
 def order_command(user, command, arg):
     """Owner-only: list live card orders, or cancel one by the id prefix shown in LINE notices."""
