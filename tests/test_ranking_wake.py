@@ -275,7 +275,7 @@ def test_uncertain_post_is_treated_like_a_started_run():
         raise rw.UncertainDispatchError('read_timeout')
     fake.on_send = unclear
     fake.run()
-    assert [s[0] for s in fake.sent[:2]] == ['11:30:00', '12:00:00']
+    assert [s[0] for s in fake.sent[:2]] == ['11:30:00', '11:40:00']
 
 
 def test_fresh_run_keeps_the_pacing_of_the_previous_one():
@@ -303,3 +303,25 @@ def test_second_copy_too_early_holiday():
     assert fake.run() == {'state': 'already_waiting'}
     assert Fake(at(5, 59)).run() == {'state': 'too_early'}
     assert Fake(at(9, 0), session=False).run()['state'] == 'closed'
+
+
+def test_slot_that_starts_during_a_status_check_goes_first():
+    fake = Fake(at(19, 29, 59))
+    fake.store[f'ranking:wake:last:{DAY}:morning'] = {'at': at(19, 18).timestamp(), 'run_id': 3, 'accepted': True}
+
+    def slow_status(run_id, env):
+        fake.sleep(3)
+        return True
+    fake.finished_run = slow_status
+    fake.on_send = succeed
+    fake.run()
+    assert fake.workers()[0] == ('19:30:02', 'evening')
+
+
+def test_unknown_status_of_our_run_keeps_waiting_despite_other_failures():
+    fake = Fake(at(19, 30))
+    morning_done(fake)
+    fake.finished_run = lambda run_id, env: None  # GitHub cannot be read.
+    fake.on_send = lambda f, wf, inputs: f.result('evening', 'failed', delay=60)
+    fake.chain()
+    assert [w[0] for w in fake.workers()][:2] == ['19:30:00', '20:00:00']

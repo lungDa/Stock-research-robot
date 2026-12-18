@@ -72,10 +72,8 @@ def dispatch(workflow, inputs, env):  # pragma: no cover - calls GitHub
                               json=body, timeout=(5, 15), headers=headers)
     except requests.exceptions.ConnectTimeout:
         raise RuntimeError('connect_timeout') from None   # Never reached GitHub.
-    except requests.exceptions.ConnectionError:
-        raise RuntimeError('connect_failed') from None
-    except requests.exceptions.Timeout:
-        raise UncertainDispatchError('read_timeout') from None
+    except (requests.exceptions.ConnectionError, requests.exceptions.Timeout):
+        raise UncertainDispatchError('no_reply') from None   # The request may have arrived.
     if reply.status_code in (401, 403, 404, 422):
         raise PermanentDispatchError(f'http_{reply.status_code}')
     if reply.status_code not in (200, 204):
@@ -177,11 +175,12 @@ def run(env=None, *, clock=time.time, sleep=time.sleep, session=None, read=None,
         mark = last['at']
         if last.get('accepted') is False or clock() >= mark + RESULT_WAIT:
             return mark, False
+        if last.get('accepted') is None:
+            return mark, clock() < mark + RETRY_EVERY
         if type(last.get('run_id')) is int:
             # Our own run's status decides; another run's failure says nothing about it.
-            status = finished_run(last['run_id'], env)
-            if status is not None:
-                return mark, not status
+            # Unknown status: keep waiting (at most RESULT_WAIT).
+            return mark, finished_run(last['run_id'], env) is not True
         record = read(github_latest_key(slot, iso), None)
         if isinstance(record, dict) and isinstance(record.get('at'), (int, float)) and record['at'] >= mark:
             return mark, False
@@ -190,8 +189,12 @@ def run(env=None, *, clock=time.time, sleep=time.sleep, session=None, read=None,
     def ready_at(slot):
         """When this slot may be dispatched again (<= now: at once)."""
         last = read(last_key(slot), None)
-        if isinstance(last, dict) and last.get('accepted') is False and isinstance(last.get('at'), (int, float)):
-            return last['at'] + FAILED_POST_RETRY
+        if isinstance(last, dict) and isinstance(last.get('at'), (int, float)):
+            if last.get('accepted') is False:
+                return last['at'] + FAILED_POST_RETRY
+            if last.get('accepted') is None and not complete(slot):
+                # No reply: a duplicate run would only end as already_sent, so retry at the normal pace.
+                return last['at'] + RETRY_EVERY
         info = last_run(slot)
         if info is None:
             return 0
@@ -225,7 +228,7 @@ def run(env=None, *, clock=time.time, sleep=time.sleep, session=None, read=None,
             errors[slot] = errors.get(slot, 0) + 1
             return result('dispatch_refused', slot=slot)  # Settings problem: retrying cannot help.
         except UncertainDispatchError:
-            accepted = None   # Maybe started: wait like for a run, never re-POST at once.
+            accepted = None   # Maybe started: never re-POST at once.
         except Exception:
             accepted = False  # GitHub did not take it: try again shortly.
         write(last_key(slot), {'at': mark, 'run_id': run_id, 'accepted': accepted})
@@ -266,6 +269,9 @@ def run(env=None, *, clock=time.time, sleep=time.sleep, session=None, read=None,
             acted = False
             for slot in open_slots:
                 when = ready_at(slot)
+                if any(moment < start_of[s] <= clock() for s, _ in SLOTS):
+                    acted = True  # A slot started while checking: plan again so it goes first.
+                    break
                 if when <= clock():
                     stop = start_worker(slot)
                     if stop is not None:
