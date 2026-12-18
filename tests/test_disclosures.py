@@ -347,3 +347,20 @@ def test_gift_to_several_transferees_is_several_stable_events():
     twin = {**a, "revision": "other"}
     first = d.ingest([a, twin])
     assert d.ingest([a, twin]) == [] and len(first) <= 1
+
+
+def test_loop_rides_out_a_database_blip_while_waiting():
+    clock = Clock(7 * 60)
+    calls = {"n": 0}
+
+    def renew(key, owner, seconds):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("db blip")
+        return True
+    passes = []
+    out = job.loop(seconds=1800, relay=False, env={}, clock=clock, sleep=clock.sleep,
+                   once=lambda: passes.append(1) or {"status": "finished"}, maintenance=lambda: False,
+                   lease=(lambda k, s: "me", renew, lambda k, o: (_ for _ in ()).throw(RuntimeError("down"))),
+                   state=fresh_state(clock))
+    assert len(passes) == 2 and out["status"] == "done"

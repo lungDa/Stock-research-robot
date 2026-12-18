@@ -133,6 +133,12 @@ def loop(*, seconds=LOOP_SECONDS, relay=False, env=None, clock=time.time, sleep=
     started = clock()
     deadline = started + seconds
     passes, partial, stop = 0, 0, ""
+
+    def still_ours():
+        try:
+            return renew(LOOP_KEY, owner, LOOP_LEASE)
+        except Exception:
+            return True  # A DB blip: keep going; a lapsed lease shows up as False once it is back.
     try:
         while True:
             try:
@@ -149,17 +155,20 @@ def loop(*, seconds=LOOP_SECONDS, relay=False, env=None, clock=time.time, sleep=
             if slot >= deadline:
                 break
             while clock() < slot:  # Wait in steps so the lease never lapses.
-                if not renew(LOOP_KEY, owner, LOOP_LEASE):
+                if not still_ours():
                     stop = "lease_lost"
                     break
                 sleep(min(300, max(1, slot - clock())))
             if stop:
                 break
-            if not renew(LOOP_KEY, owner, LOOP_LEASE):
+            if not still_ours():
                 stop = "lease_lost"
                 break
     finally:
-        release(LOOP_KEY, owner)
+        try:
+            release(LOOP_KEY, owner)
+        except Exception:
+            pass  # It expires on its own within LOOP_LEASE.
     relayed = False
     if relay and not stop:
         for attempt in range(3):
@@ -170,7 +179,10 @@ def loop(*, seconds=LOOP_SECONDS, relay=False, env=None, clock=time.time, sleep=
             except Exception:
                 if attempt < 2:
                     sleep(5 * 4 ** attempt)
-    stale = [] if stop == "maintenance" else stale_feeds(clock(), state)
+    try:
+        stale = [] if stop == "maintenance" else stale_feeds(clock(), state)
+    except Exception:
+        stale = ["unknown"]
     result = {"status": stop or "done", "passes": passes, "partial_passes": partial,
               "minutes": int((clock() - started) // 60), "relayed": relayed, "stale": stale}
     print(result)
