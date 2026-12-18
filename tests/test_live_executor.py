@@ -1174,6 +1174,26 @@ def test_a_failing_last_check_inside_the_provider_counts_nothing_and_freezes_not
     assert ledger.get_intent('i' * 20).state == 'active'
 
 
+def test_a_ledger_error_after_the_reservation_marks_it_not_sent():
+    arm(legs=[{'board': 'odd', 'shares': 1}], shares=1, notional='940.00')
+    broker = Broker()
+    ex = make(broker)
+    real = ex.usage_before
+    failures = []
+
+    def flaky(order, today, orders=None):
+        if not failures:
+            failures.append(1)
+            raise RuntimeError('database is locked')
+        return real(order, today, orders)
+    ex.usage_before = flaky
+    run(ex, at(DAY1, 9, 0, 5))
+    assert broker.sent == [] and ex.usage(DAY1).orders == 0
+    assert [(o.state, o.code) for o in ledger.orders_for('i' * 20)] == [('rejected', 'pre_ledger_read')]
+    close(ex, DAY1)
+    assert ledger.get_intent('i' * 20).state == 'active'
+
+
 @pytest.mark.parametrize('state,code,counts', [
     ('accepted', '', True), ('rejected', 'no_funds', True), ('rejected', 'err_13033', True),
     ('rejected', 'halted', False), ('rejected', 'orders_disabled', False), ('rejected', 'pre_band', False),

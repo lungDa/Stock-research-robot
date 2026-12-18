@@ -1222,7 +1222,11 @@ class SparkSession:
             if not allowed:
                 raise so.OrderHalted()
             try:
-                reply = getattr(self._trader, ORDER_METHOD)(self.settings.account, orders, self._lang())
+                send, lang = getattr(self._trader, ORDER_METHOD), self._lang()
+            except Exception:
+                raise so.OrderNotSent("prepare_failed") from None
+            try:
+                reply = send(self.settings.account, orders, lang)
             except Exception as exc:  # The order may or may not have reached the broker.
                 return OrderOutcome("unknown", "sdk_error")
         return parse_order_reply(reply)

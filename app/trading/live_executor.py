@@ -718,7 +718,14 @@ class Executor:
             self.counters.halted += 1
             return False  # The intent or the lease changed under us: send nothing.
         row.version, row.orders, row.mac = fresh.version, fresh.orders, fresh.mac
-        order = next(o for o in self.orders_for(row.id) if o.request_id == request.request_id)
+        try:
+            order = next(o for o in self.orders_for(row.id) if o.request_id == request.request_id)
+            sent_usage = self.usage_before(order, today)
+        except Halt:
+            raise
+        except Exception:  # E.g. a database error after the reservation: nothing was sent.
+            self.unreserve(row.id, request.request_id)
+            return False
 
         def still_allowed():
             """Last check, called by the provider right before the SDK call (after any waiting)."""
@@ -753,8 +760,6 @@ class Executor:
                          and o.state != "rejected")
             target = self.sell_target(json.loads(latest.payload), bought, cost, today)
             return target is not None and placed <= bought - sold and request.price >= target
-
-        sent_usage = self.usage_before(order, today)
 
         try:
             market = self.market_of(json.loads(row.payload))
@@ -795,6 +800,20 @@ class Executor:
         self.notice(row, f"{order.request_id}:unknown",
                     f"{request.symbol} {self.word(request)} 送出結果不明，系統會用委託回報對帳，不會重送。")
         return False
+
+    def unreserve(self, intent_id, request_id):
+        """Best effort: mark a reservation that never reached the provider as not sent, so it uses
+        no limit and needs no report. If even that fails it stays 'submitting' and the close
+        freezes the intent (fail-closed)."""
+        try:
+            mine = next((o for o in self.orders_for(intent_id) if o.request_id == request_id), None)
+            if mine is not None and mine.state == "submitting":
+                ledger.move_order(mine, state="rejected", code="pre_ledger_read")
+                self.counters.rejected += 1
+        except Halt:
+            raise
+        except Exception:
+            pass
 
     @staticmethod
     def word(request):
