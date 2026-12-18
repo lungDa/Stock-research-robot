@@ -25,7 +25,7 @@ def intent(**kw):
     base = {'version': 5, 'symbol': '2330', 'kind': 'STOCK', 'market': 'TW', 'session': DAY1.isoformat(),
             'buy_price': '940.00', 'sell_price': '990.00', 'shares': 2350, 'notional': '2209000.00',
             'legs': [{'board': 'regular', 'shares': 2000}, {'board': 'odd', 'shares': 350}],
-            'sell_gain_pct': None, 'max_notional': '3000000.00'}
+            'sell_gain_pct': None, 'max_notional': '3000000.00', 'buy_rule': 'until_filled'}
     base.update(kw)
     return base
 
@@ -1212,3 +1212,113 @@ def test_sold_out_then_partial_rebuy_deleted_in_app_still_sells_the_new_shares()
     sent = len(broker.sent)
     run(make(broker), at(DAY3 + timedelta(days=1), 9, 0, 5))
     assert [(r.side, r.shares) for r in broker.sent[sent:]] == [('sell', 2)]
+
+
+# -- buy rule versions -------------------------------------------------------
+def arm_rule(created, rule='absent', **kw):
+    """An intent signed at `created`; rule 'absent' leaves the field out (orders confirmed before it existed)."""
+    payload = intent(**kw)
+    if rule == 'absent':
+        payload.pop('buy_rule')
+    else:
+        payload['buy_rule'] = rule
+    assert ledger.create_intent(KEY, 'i' * 20, OWNER, payload, now=created)
+    return ledger.get_intent('i' * 20)
+
+
+ODD10 = dict(legs=[{'board': 'odd', 'shares': 10}], shares=10, notional='9400.00')
+
+
+def test_buy_rule_by_field_and_signed_creation_time():
+    old, new = lx.LEGACY_CUTOFF - 1, lx.LEGACY_CUTOFF
+    row = type('R', (), {'created_at': old})()
+    assert lx.buy_rule(row, {}) == 'session_day'
+    assert lx.buy_rule(type('R', (), {'created_at': new})(), {}) == 'until_filled'
+    assert lx.buy_rule(row, {'buy_rule': 'until_filled'}) == 'until_filled'
+    assert lx.buy_rule(row, {'buy_rule': 'session_day'}) == 'session_day'
+    assert lx.buy_rule(row, {'buy_rule': 'every_day_forever'}) is None
+    assert lx.buy_rule(type('R', (), {'created_at': None})(), {}) is None
+
+
+def test_order_confirmed_before_the_rule_change_is_not_placed_again():
+    arm_rule(lx.LEGACY_CUTOFF - 1, **ODD10)
+    broker, notices = Broker(), []
+    ex = make(broker, notices=notices)
+    run(ex, at(DAY1, 9, 0, 5))
+    assert [(r.side, r.shares) for r in broker.sent] == [('buy', 10)]  # Its own session: placed as before.
+    close(ex, DAY1)
+    row = ledger.get_intent('i' * 20)
+    assert (row.state, row.reason) == ('done', 'not_filled')
+    assert any('買單今天沒有成交，這筆已結束' in t for _, t, _ in notices)
+    assert not lx.needs_run(DAY2)
+    new_day(broker, DAY2)
+    run(make(broker, notices=notices), at(DAY2, 9, 0, 5))
+    assert len(broker.sent) == 1  # Nothing the next day.
+
+
+def test_old_order_out_of_band_on_its_session_ends_at_the_close_with_a_notice():
+    arm_rule(lx.LEGACY_CUTOFF - 1, **ODD10)
+    broker, notices = Broker(), []
+    broker.band = {'limit_up': 1034.0, 'limit_down': 950.0}  # Buy price 940 below limit-down.
+    ex = make(broker, notices=notices)
+    run(ex, at(DAY1, 9, 0, 5))
+    close(ex, DAY1)
+    row = ledger.get_intent('i' * 20)
+    assert broker.sent == [] and (row.state, row.reason) == ('done', 'not_sent')
+    assert any('今天沒有送出買單，這筆已結束' in t for _, t, _ in notices)
+
+
+def test_old_order_partly_bought_only_sells_afterwards():
+    arm_rule(lx.LEGACY_CUTOFF - 1, **ODD10)
+    broker, notices = Broker(), []
+    ex = make(broker, notices=notices)
+    run(ex, at(DAY1, 9, 0, 5))
+    broker.fill(broker.sent[0], 4, 940.0)
+    close(ex, DAY1)
+    row = ledger.get_intent('i' * 20)
+    assert row.state == 'holding' and row.bought == 4
+    assert not any('沒買到的' in t for _, t, _ in notices)
+    new_day(broker, DAY2)
+    broker.store['StkStoreList'][0].update(TradingQty=4, OddTradingQty=4)
+    ex = make(broker, notices=notices)
+    run(ex, at(DAY2, 9, 0, 5))
+    assert [(r.side, r.shares) for r in broker.sent] == [('buy', 10), ('sell', 4)]  # No buy for the other 6.
+    broker.fill(broker.sent[-1], 4, 990.0)
+    close(ex, DAY2)
+    assert ledger.get_intent('i' * 20).state == 'done'
+
+
+def test_old_order_left_active_by_the_newer_executor_ends_without_sending(monkeypatch):
+    arm_rule(lx.LEGACY_CUTOFF - 1, **ODD10)
+    broker, notices = Broker(), []
+    with monkeypatch.context() as m:  # Settled on DAY1 by an executor that knew only the new rule.
+        m.setattr(lx, 'buy_rule', lambda row, intent: 'until_filled')
+        ex = make(broker, notices=notices)
+        run(ex, at(DAY1, 9, 0, 5))
+        close(ex, DAY1)
+    assert ledger.get_intent('i' * 20).state == 'active'
+    new_day(broker, DAY2)
+    run(make(broker, notices=notices), at(DAY2, 9, 0, 5))
+    row = ledger.get_intent('i' * 20)
+    assert len(broker.sent) == 1 and (row.state, row.reason) == ('done', 'not_filled')
+    assert any('不會續掛，已結束' in t for _, t, _ in notices)
+
+
+def test_order_without_field_signed_after_the_change_keeps_buying():
+    arm_rule(lx.LEGACY_CUTOFF, **ODD10)  # Confirmed on the new card text before Render stored the field.
+    broker = Broker()
+    ex = make(broker)
+    run(ex, at(DAY1, 9, 0, 5))
+    close(ex, DAY1)
+    assert ledger.get_intent('i' * 20).state == 'active'
+    new_day(broker, DAY2)
+    run(make(broker), at(DAY2, 9, 0, 5))
+    assert [(r.side, r.shares) for r in broker.sent] == [('buy', 10), ('buy', 10)]
+
+
+def test_unknown_buy_rule_freezes_and_sends_nothing():
+    arm_rule(lx.LEGACY_CUTOFF + 10, rule='buy_forever', **ODD10)
+    broker, notices = Broker(), []
+    run(make(broker, notices=notices), at(DAY1, 9, 0, 5))
+    row = ledger.get_intent('i' * 20)
+    assert broker.sent == [] and (row.state, row.reason) == ('frozen', 'unknown_buy_rule')

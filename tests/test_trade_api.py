@@ -715,11 +715,13 @@ def test_live_mode_arms_a_signed_order_and_wakes_the_executor(client, monkeypatc
     stale = client.post('/trade/preview', headers=headers, json=FORM)
     assert stale.status_code == 409 and '重新開啟' in stale.json()['detail']
     body = client.post('/trade/preview', headers=headers, json=LIVE_FORM).json()
-    assert body['intent']['market'] == 'TW'
+    assert body['intent']['market'] == 'TW' and body['intent']['buy_rule'] == 'until_filled'
     r = client.post('/trade/intents', headers=headers, json={'confirm': body['confirm'], 'pin': PIN})
     assert r.status_code == 200 and r.json()['execution_status'] == 'scheduled' and r.json()['sent_to_broker'] is False
     row = live_ledger.get_intent(r.json()['id'])
     assert row.state == 'armed' and live_ledger.verify('s' * 40, row) and row.owner == OWNER
+    import json as _json
+    assert _json.loads(row.payload)['buy_rule'] == 'until_filled'  # The confirmed rule is signed with the order.
     assert spawned == [('token', 'lungDa/Stock-research-robot', 'trade-wake.yml')]
     again = client.post('/trade/intents', headers=headers, json={'confirm': body['confirm'], 'pin': PIN})
     assert again.json()['execution_status'] == 'scheduled' and len(spawned) == 1  # No second order, no second wake.
@@ -756,7 +758,7 @@ def test_save_only_preview_cannot_be_confirmed_as_a_live_order(client, monkeypat
     monkeypatch.setattr(spark_live, '_spawn', lambda *a: None)
     headers = login(client, monkeypatch)
     body = client.post('/trade/preview', headers=headers, json=FORM).json()
-    assert body['intent']['execution'] == 'save_only'
+    assert body['intent']['execution'] == 'save_only' and 'buy_rule' not in body['intent']
     monkeypatch.setenv('TRADE_LIVE_ORDERS', 'true')  # Switched on while the card is open.
     monkeypatch.setenv('TRADE_SIGNING_KEY', 's' * 40)
     monkeypatch.setenv('GITHUB_DISPATCH_TOKEN', 'token')
@@ -800,3 +802,50 @@ def test_swapped_live_confirmation_record_is_refused(client, monkeypatch):
     put(key, swapped)
     r = client.post('/trade/intents', headers=headers, json={'confirm': shown['confirm'], 'pin': PIN})
     assert r.status_code == 410 and live_ledger.live_intents() == []
+
+
+def test_card_order_end_to_end_keeps_buying_under_the_confirmed_rule(client, monkeypatch):
+    """LINE card -> signed ledger row -> executor with a fake broker, over two sessions. Nothing real is sent."""
+    from app.services import spark_live
+    from app.trading import live_executor as lx
+    from app.trading import live_ledger
+    from tests.test_live_executor import Broker, at, close, new_day, run
+    monkeypatch.setenv('TRADE_LIVE_ORDERS', 'true')
+    monkeypatch.setenv('TRADE_SIGNING_KEY', 's' * 40)
+    monkeypatch.setenv('SPARK_MAX_SHARES_PER_ORDER', '2000')
+    monkeypatch.setenv('GITHUB_DISPATCH_TOKEN', 'token')
+    monkeypatch.setattr(spark_live, '_spawn', lambda *a: None)
+    headers = login(client, monkeypatch)
+    form = {**LIVE_FORM, 'quantity': '10'}
+    body = client.post('/trade/preview', headers=headers, json=form).json()
+    r = client.post('/trade/intents', headers=headers, json={'confirm': body['confirm'], 'pin': PIN})
+    assert r.status_code == 200, r.text
+    session = date.fromisoformat(r.json()['session'])
+    env = {'TRADE_SIGNING_KEY': 's' * 40, 'TRADE_OWNER_LINE_ID': OWNER, 'SPARK_MAX_SHARES_PER_ORDER': '2000',
+           'SPARK_MAX_NOTIONAL_PER_ORDER': '3000000', 'SPARK_MAX_NOTIONAL_PER_DAY': '5000000'}
+    broker, notices = Broker(), []
+    broker.today = session
+
+    def executor():
+        return lx.Executor(broker, env=env, is_session=lambda day: day.weekday() < 5,
+                           notify_send=lambda owner, text, key: notices.append(text))
+    try:
+        ex = executor()
+        run(ex, at(session, 9, 0, 5))
+        assert [(o.side, o.board, o.shares, o.price) for o in broker.sent] == [('buy', 'odd', 10, Decimal('940.00'))]
+        broker.fill(broker.sent[0], 3, 939.0)
+        close(ex, session)
+        row = live_ledger.get_intent(r.json()['id'])
+        assert (row.state, row.bought) == ('holding', 3)
+        nxt = session + timedelta(days=1)
+        while nxt.weekday() >= 5:
+            nxt += timedelta(days=1)
+        new_day(broker, nxt)
+        broker.store['StkStoreList'][0].update(TradingQty=3, OddTradingQty=3)
+        run(executor(), at(nxt, 9, 0, 5))
+        assert [(o.side, o.shares) for o in broker.sent[1:]] == [('sell', 3), ('buy', 7)]
+    finally:
+        live_ledger.use_key(None)
+        from app.db import Lease, Session
+        with Session.begin() as s:
+            s.query(Lease).delete()

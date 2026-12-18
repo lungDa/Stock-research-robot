@@ -632,6 +632,10 @@ def _build(data):
     # The execution mode is part of what the owner confirms: a card previewed as "save only"
     # can never be confirmed as a real order after the switch flips (the fingerprint changes).
     intent['execution'] = 'live_v1' if live_orders_on() else 'save_only'
+    if intent['execution'] == 'live_v1':
+        # The buy rule the card text promised, signed with the order: a later rule change
+        # never applies to an order confirmed under an older one (see live_executor.buy_rule).
+        intent['buy_rule'] = oi.BUY_RULE
     return intent
 
 

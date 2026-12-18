@@ -36,7 +36,7 @@ from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 
 from app.providers import yuanta_spark_orders as so
 from app.trading import live_ledger as ledger
-from app.trading.order_intents import gain_target
+from app.trading.order_intents import BUY_RULE, LEGACY_BUY_RULE, gain_target
 from app.trading.sizing import on_tick_grid
 from app.services.freshness import TAIPEI
 
@@ -60,6 +60,12 @@ CONFIRMED = frozenset({"regular_qty_unit_lots"})  # Yuanta sample: APCode 0 Orde
 ODD_APCODES = (4, 99)          # 盤中零股 is reported as 4 or 99
 DAY_LIMIT_CODES = ("over_orders_per_day", "over_notional_per_day")  # Tomorrow is a new day.
 TERMINAL_STATUS = (10, 24, 25, 30)  # failed, expired, price-stabilisation expired, cancelled
+# PR #119 (re-place unfilled buys every session) went live on Render at 2026-12-17T07:57:54Z.
+# Orders signed before then, plus the 300 s a confirmation stays open, were confirmed under the
+# earlier rule (buy on the order's session only); they carry no buy_rule field. A wrong guess
+# here can only mean fewer orders, never more. created_at is covered by the signature.
+LEGACY_CUTOFF = 1_797_494_580      # 2026-12-17T08:03:00Z
+FINAL = frozenset(ledger.FINAL_STATES)
 SELL_LIMITS = so.OrderLimits(max_shares_per_order=999_000, max_notional_per_order=Decimal("1000000000"),
                              max_orders_per_day=200, max_notional_per_day=Decimal("100000000000"))
 
@@ -165,13 +171,29 @@ def buy_stop(orders):
     return ""
 
 
-def buy_left(intent, orders):
+def buy_rule(row, intent):
+    """The buy rule the owner confirmed this order under, or None when it is not one we know.
+
+    BUY_RULE: unfilled shares are placed again every session. LEGACY_BUY_RULE: the order's
+    session only (09:00-13:20); unfilled at that close, the buying ends."""
+    rule = intent.get("buy_rule")
+    if rule is None:
+        try:
+            created = int(row.created_at)
+        except (TypeError, ValueError):
+            return None
+        return LEGACY_BUY_RULE if created < LEGACY_CUTOFF else BUY_RULE
+    return rule if rule in (BUY_RULE, LEGACY_BUY_RULE) else None
+
+
+def buy_left(intent, orders, rule, today=None):
     """Per board, the shares the intent still has to buy: its leg minus settled buy fills on that board.
 
-    None at all once a buy order was refused or failed at Yuanta, or deleted in the App (see buy_stop)."""
+    None at all once a buy order was refused or failed at Yuanta, or deleted in the App (see buy_stop),
+    and none after the order's session for an order confirmed under the session-only rule."""
     left = {}
-    if buy_stop(orders):
-        return {leg["board"]: 0 for leg in intent["legs"]}  # Refused, failed or deleted in the App: stop buying.
+    if buy_stop(orders) or (rule != BUY_RULE and (today is None or today.isoformat() != intent["session"])):
+        return {leg["board"]: 0 for leg in intent["legs"]}  # Stop buying.
     for leg in intent["legs"]:
         filled = sum(o.filled for o in orders if o.state == "closed" and o.side == "buy" and o.board == leg["board"])
         left[leg["board"]] = max(0, int(leg["shares"]) - filled)
@@ -372,6 +394,10 @@ class Executor:
             return
         intent = json.loads(row.payload)
         session = date.fromisoformat(intent["session"])
+        rule = buy_rule(row, intent)
+        if rule is None:
+            self.freeze(row, "unknown_buy_rule", "買進規則無法辨識")
+            return
         if row.state == "cancel_requested":
             self.cancel(row, today, window)
             return
@@ -381,13 +407,21 @@ class Executor:
             return
         if session == today and row.state == "armed":
             if window:
-                self.buy(row, intent, local)
+                self.buy(row, intent, local, rule)
             return
         if row.state in ("active", "holding") and session <= today:
             if session < today:
                 prev = self.previous_session(today)
                 if prev is None or row.reconciled_through < prev.isoformat():
                     self.freeze(row, "missed_close", f"{prev or '前一交易日'} 收盤後沒有完成對帳")
+                    return
+                if rule != BUY_RULE and row.state == "active":
+                    # Confirmed under the session-only rule and nothing bought (it may have been
+                    # settled as "active" by a newer executor): end it, send nothing.
+                    if ledger.move_intent(row, state="done", reason="not_filled"):
+                        self.notice(row, f"{row.id}:legacy_end",
+                                    f"{intent['symbol']} 買單在買進日 {session} 沒有成交；這筆是依「只在買進日掛買單」"
+                                    "的規則確認的，不會續掛，已結束。需要的話請重新下單。")
                     return
             if not window:
                 return
@@ -399,14 +433,15 @@ class Executor:
                     return
                 if row is None or row.state not in ("active", "holding") or not self.trusted(row):
                     return
-            # Unfilled buy shares are placed again every session until bought in full or cancelled.
-            self.buy(row, intent, local)
+            # Unfilled buy shares are placed again every session until bought in full or cancelled
+            # (orders confirmed under the session-only rule: on their session only, see buy_left).
+            self.buy(row, intent, local, rule)
 
-    def buy(self, row, intent, local):
+    def buy(self, row, intent, local, rule):
         today = local.date()
         orders = self.orders_for(row.id)
         existing = {o.board for o in orders if o.side == "buy" and o.trade_date == today.isoformat()}
-        left = buy_left(intent, orders)
+        left = buy_left(intent, orders, rule, today)
         todo = [{"board": board, "shares": shares} for board, shares in left.items()
                 if shares > 0 and board not in existing]
         if not todo or self.kill_switch_on():
@@ -868,13 +903,18 @@ class Executor:
                 self.settle(row, intent, today_iso, orders)
 
     def settle(self, row, intent, today_iso, orders):
+        rule = buy_rule(row, intent)
+        if rule is None:
+            self.freeze(row, "unknown_buy_rule", "買進規則無法辨識")
+            return
         bought, cost, sold = position(self.orders_for(row.id))
         values = {"reconciled_through": today_iso, "bought": bought, "cost": f"{cost:.4f}", "sold": sold}
         buys = [o for o in orders if o.side == "buy"]
         if row.state == "cancel_requested":
             values.update(state="cancelled", reason="owner_cancel")
             text = f"下單 {row.id[:8]} 已取消。目前這筆持有 {bought - sold} 股，之後不會再掛單。"
-        left = sum(buy_left(intent, self.orders_for(row.id)).values())
+        # At the close a session-only order has nothing left to buy (no day given: no buying day left).
+        left = sum(buy_left(intent, self.orders_for(row.id), rule).values())
         stop = buy_stop(self.orders_for(row.id))
         later = f"沒買到的 {left} 股下個交易日開盤繼續以 {money(Decimal(intent['buy_price']))} 掛買單"
         stop_word = {"buy_rejected": "買單被元大拒絕或失敗", "buy_deleted_at_broker": "買單在元大被刪除"}.get(stop, "")
@@ -888,6 +928,11 @@ class Executor:
             values.update(state="holding", reason=stop)
             text = (f"{intent['symbol']} {stop_word}，之後不再掛買單；已買 {bought} 股、已賣 {sold} 股，"
                     f"剩 {bought - sold} 股下個交易日開盤掛賣單。")
+        elif bought == 0 and rule != BUY_RULE:
+            sent_any = [o for o in buys if o.state != "rejected"]
+            values.update(state="done", reason="not_filled" if sent_any else "not_sent")
+            text = (f"{intent['symbol']} 買單今天沒有成交，這筆已結束。" if sent_any
+                    else f"{intent['symbol']} 今天沒有送出買單，這筆已結束，請重新下單。")
         elif bought == 0:
             values["state"] = "active"
             text = f"{intent['symbol']} 買單今天沒有成交，{later}。"
@@ -900,7 +945,8 @@ class Executor:
             text = (f"{intent['symbol']} 今日收盤：買進 {bought} 股（均價 {money(avg)}），已賣 {sold} 股"
                     + (f"，剩 {bought - sold} 股，下個交易日開盤掛賣單" if bought > sold else ""))
             text += f"；{later}。" if left else "。"
-        quiet = row.state in ("active", "holding") and not orders  # Nothing happened today (e.g. out of range).
+        # Nothing happened today (e.g. out of range) and nothing ended: no message.
+        quiet = row.state in ("active", "holding") and not orders and values.get("state") not in FINAL
         if ledger.move_intent(row, **values):
             self.counters.closed_days += 1
             if not quiet:

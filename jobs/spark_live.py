@@ -45,6 +45,27 @@ def line_send(owner, text, event_id):  # pragma: no cover - calls LINE
     line.push(owner, text, str(uuid.uuid5(uuid.NAMESPACE_URL, 'trade:' + event_id)))
 
 
+def safety(env, read):
+    """Order switches and limits this run works with, as booleans and numbers only (public log)."""
+    from app.providers import yuanta_spark_orders as so
+    try:
+        limits = so.OrderLimits.from_env(env)
+        caps = {'shares_per_order': limits.max_shares_per_order,
+                'notional_per_order': int(limits.max_notional_per_order),
+                'orders_per_day': limits.max_orders_per_day,
+                'notional_per_day': int(limits.max_notional_per_day)}
+    except so.OrderRejected:
+        caps = 'invalid'
+    try:
+        kill = bool(read('trade:kill', False))
+    except Exception:
+        kill = 'unreadable'  # The executor treats an unreadable switch as on.
+    return {'prod_orders': env.get('YUANTA_SPARK_ALLOW_PROD_ORDERS', '').strip() == 'true',
+            'signing_key': len(env.get('TRADE_SIGNING_KEY', '')) >= 32,
+            'owner_set': bool(env.get('TRADE_OWNER_LINE_ID', '').strip()),
+            'kill_switch': kill, 'limits': caps}
+
+
 def run(env=None, *, session_factory=ys.SparkSession, clock=time.time, sleep=time.sleep,
         read=None, write=None, trading_day=None, reserve=None, executor_factory=None, needs_orders=None,
         monotonic=time.monotonic):
@@ -85,6 +106,7 @@ def run(env=None, *, session_factory=ys.SparkSession, clock=time.time, sleep=tim
             allow = env.get('YUANTA_SPARK_ALLOW_PROD_ORDERS', '').strip() == 'true'
             session = session_factory(settings, log_dir=log_dir, allow_orders=allow)
             result['orders_allowed'] = allow
+            result['safety'] = safety(env, read)
             with session:
                 result['state'] = 'running'
                 if executor_factory is None:

@@ -228,7 +228,25 @@ def test_job_runs_executor_when_orders_are_due_even_without_quote_wants():
     assert len(made) == 1 and len(made[0].steps) == result['polls']
     assert result['orders']['sent'] == 0 and '2330' not in str(result)
     assert result['orders']['basket_shapes'] == ['equal', 'other5']  # Labels only, JSON-safe.
+    assert result['safety']['prod_orders'] is False and result['safety']['kill_switch'] is False
+    assert set(result['safety']['limits']) == {'shares_per_order', 'notional_per_order', 'orders_per_day',
+                                               'notional_per_day'}
     json.dumps(result)
+
+
+def test_safety_summary_has_switches_and_limits_only():
+    secret = 'k' * 40
+    env = {'YUANTA_SPARK_ALLOW_PROD_ORDERS': 'true', 'TRADE_SIGNING_KEY': secret, 'TRADE_OWNER_LINE_ID': 'U' + 'c' * 32,
+           'SPARK_MAX_NOTIONAL_PER_ORDER': '10000', 'SPARK_MAX_NOTIONAL_PER_DAY': '20000'}
+    out = job.safety(env, lambda key, default=None: True)
+    assert out == {'prod_orders': True, 'signing_key': True, 'owner_set': True, 'kill_switch': True,
+                   'limits': {'shares_per_order': 1000, 'notional_per_order': 10000, 'orders_per_day': 5,
+                              'notional_per_day': 20000}}
+    assert secret not in json.dumps(out) and 'ccc' not in json.dumps(out)
+    def broken(key, default=None):
+        raise RuntimeError('db down')
+    bad = job.safety({'SPARK_MAX_SHARES_PER_ORDER': 'x'}, broken)
+    assert bad['limits'] == 'invalid' and bad['kill_switch'] == 'unreadable' and bad['prod_orders'] is False
 
 
 def test_job_starts_executor_for_an_order_confirmed_mid_run():

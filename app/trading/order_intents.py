@@ -24,6 +24,11 @@ LIMIT_RATE = Decimal("0.10")
 CODE = re.compile(r"[0-9]{4,6}[A-Z]?")
 MAX_SHARES = 999_000
 VALIDATION_VERSION = 5
+# Buy rule of live orders, stored in the signed payload (owner, 2026-12-17): unfilled shares are
+# placed again every session until bought in full or cancelled. Orders confirmed before that rule
+# carry no field and keep the rule they were confirmed under (live_executor.buy_rule).
+BUY_RULE = "until_filled"
+LEGACY_BUY_RULE = "session_day"
 
 
 class IntentRejected(ValueError):
