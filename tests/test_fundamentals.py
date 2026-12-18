@@ -219,3 +219,25 @@ def test_tpex_request_starts_only_when_its_worst_case_fits(monkeypatch):
                         {'records':[row(年度='115',季別='3',**{'基本每股盈餘（元）':'4'})],'complete':True})
     job._run()
     assert calls==['https://f0']
+
+
+def test_a_trickling_download_is_abandoned_and_nothing_else_starts(monkeypatch):
+    import threading
+    monkeypatch.setattr(job,'FEEDS',[('TW','eps','https://f0'),('TW','eps','https://f1')])
+    monkeypatch.setattr(job,'_budget',lambda market,url='': (6,(2,2),0.2))
+    release=threading.Event(); calls=[]
+    def fetch(u,**kw):
+        calls.append(u); release.wait(5)
+        return {'records':[],'complete':True}
+    monkeypatch.setattr(job,'fetch_json',fetch)
+    out=job._run()
+    release.set()
+    assert calls==['https://f0'] and out[0]['status']=='failed:HardTimeout'
+    assert get('fundamentals:feed:https://f0')['retry'] and get('fundamentals:cursor')['value']==1
+
+
+def test_large_reports_get_a_bigger_cap_and_budget():
+    from app.providers.fundamentals import OTC, TW
+    assert job.max_bytes(TW+'opendata/t187ap06_L_ci')==3145728 and job.max_bytes(TW+'opendata/t187ap29_C_L')==3145728
+    assert job._budget('TW',TW+'opendata/t187ap29_C_L')==(12,(3,5),17)
+    assert job._budget('TW',TW+'opendata/t187ap47_L')==(6,(2,2),10)

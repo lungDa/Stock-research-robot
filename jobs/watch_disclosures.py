@@ -74,6 +74,7 @@ def _run_owned(owner, *, dry_run, loader, push, quota):
         baseline = not state.get("baselined")
         if baseline and not complete:
             # A partial first answer would make the rest look new next time.
+            source_health.record(f"disclosures:{kind}:{market}", "partial")
             feeds[f"{kind}:{market}"] = {"status": "waiting_complete_baseline", "events": len(events)}
             continue
         keep()  # The fetch may have taken minutes.

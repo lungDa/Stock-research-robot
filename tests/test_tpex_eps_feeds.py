@@ -87,9 +87,9 @@ def test_populated_row_with_invalid_eps_is_broken(monkeypatch):
     assert step_health(entry_for(result)) == 'broken'
 
 
-def test_ci_feed_uses_two_mib_budget_and_variant_too(monkeypatch):
+def test_ci_feed_uses_three_mib_budget_and_variant_too(monkeypatch):
     from jobs.refresh_fundamentals import max_bytes
-    assert max_bytes(CI) == 2097152
+    assert max_bytes(CI) == 3145728
     assert max_bytes(BASI) == 1048576
     today = local_now().date()
     rows = [{'Date': str(today), 'SecuritiesCompanyCode': '8299', 'CompanyName': '群聯',
@@ -97,7 +97,7 @@ def test_ci_feed_uses_two_mib_budget_and_variant_too(monkeypatch):
     put('fundamentals:feed:' + CI, {'next_attempt': 0, 'source': CI + 'A'})
     _, loader, _ = run_job(monkeypatch, CI, lambda s, **k: {'records': rows, 'complete': True})
     assert loader.call_args_list[0].args[0] == CI + 'A'
-    assert loader.call_args_list[0].kwargs['max_bytes'] == 2097152
+    assert loader.call_args_list[0].kwargs['max_bytes'] == 3145728
 
 
 def test_truncated_feed_with_rows_is_degraded_not_ok(monkeypatch):

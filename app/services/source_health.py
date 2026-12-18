@@ -21,7 +21,7 @@ OUTCOMES = ("ok", "partial", "fail", "stale_fallback")
 # (name prefix, consecutive failures that warn, hours without a full success that warn)
 RULES = (
     ("disclosures:", 3, 2),
-    ("fundamentals:", 2, 72),
+    ("fundamentals:", 2, 120),  # 17 feeds rotate a few per run; a full lap can take ~4 days.
     ("universe:", 2, 7 * 24 + 12),  # A complete list is reused for 7 days before it is refreshed.
     ("catalog:", 2, 72),
 )

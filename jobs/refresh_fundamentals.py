@@ -1,12 +1,13 @@
 """最多兩次串流下載、40秒軟預算；失敗保留資料並繼續輪替，暫時性失敗一小時後優先補抓。"""
 import logging
+import threading
 import time
 
 import requests
 from app.db import init_db,get,put
 from app.providers.bounded_http import (RETRY_REASONS, TPEX_BACKGROUND_SECONDS, TPEX_BACKGROUND_TIMEOUT,
                                         NoRecordsError, ResourceLimitError, fetch_json, is_transient)
-from app.providers.fundamentals import FEEDS,OTC,is_empty_placeholder,merge
+from app.providers.fundamentals import FEEDS,OTC,TW,is_empty_placeholder,merge
 from app.providers.source_errors import describe
 from app.services import source_health
 
@@ -22,10 +23,14 @@ def run():
         return result
 
 
+LARGE_FEEDS = {OTC+'mopsfin_t187ap06_O_ci', TW+'opendata/t187ap06_L_ci',
+               OTC+'mopsfin_t187ap29_C_O', TW+'opendata/t187ap29_C_L'}
+
+
 def max_bytes(url):
-    # The TPEx general-industry EPS feed is ~1.2 MB (2026-12); a 1 MiB cap
-    # silently dropped the last companies. Other feeds stay at 1 MiB.
-    return 2097152 if url==OTC+'mopsfin_t187ap06_O_ci' else 1048576
+    # General-industry EPS and ROE reports run 0.4-1.4 MB depending on the season (2026-12:
+    # TWSE EPS 1.43 MB, ROE 1.23 MB); a 1 MiB cap silently dropped the last companies.
+    return 3145728 if url in LARGE_FEEDS else 1048576
 
 
 RUN_BUDGET = 40          # Soft budget; the daily step allows 60 s.
@@ -36,14 +41,43 @@ DAY = 86400
 MAX_ATTEMPTS = 3         # Per feed in a rolling 24 h, retries included.
 
 
-def _budget(market):
+def _budget(market, url=''):
     """(seconds, socket_timeout, seconds that must be left to start). TPEx needs the patient budget.
 
     fetch_json checks its time budget between chunks, so one request can take up to its budget
     plus one read timeout (20 + 15 s for TPEx). A request starts only if that worst case fits."""
     if market == 'TWO':
         return TPEX_BACKGROUND_SECONDS, TPEX_BACKGROUND_TIMEOUT, TPEX_BACKGROUND_SECONDS + TPEX_BACKGROUND_TIMEOUT[1]
+    if url in LARGE_FEEDS:
+        return 12, (3, 5), 17
     return 6, (2, 2), 10
+
+
+def _hard_limit(call, seconds):
+    """Run a download in a daemon thread and stop waiting after ``seconds``.
+
+    A trickling stream can keep fetch_json between its time checks; this bounds the wait so the
+    job finishes inside its step limit. The thread only downloads (no database), and the caller
+    starts nothing else after an abandoned download."""
+    box = {}
+
+    def target():
+        try:
+            box['value'] = call()
+        except BaseException as exc:  # re-raised below
+            box['error'] = exc
+    worker = threading.Thread(target=target, daemon=True)
+    worker.start()
+    worker.join(seconds)
+    if worker.is_alive():
+        raise HardTimeout('下載超過時間上限')
+    if 'error' in box:
+        raise box['error']
+    return box['value']
+
+
+class HardTimeout(TimeoutError):
+    pass
 
 
 def _recent(state, now):
@@ -89,7 +123,7 @@ def _run():
                                                               for k in range(MAX_REQUESTS - (retry is not None))]
     for i, rotates in plan:
         market,category,url=FEEDS[i]
-        seconds, socket_timeout, needed = _budget(market)
+        seconds, socket_timeout, needed = _budget(market, url)
         if RUN_BUDGET - (time.monotonic()-start) < needed: break
         key='fundamentals:feed:'+url
         state=get(key,{})
@@ -113,8 +147,8 @@ def _run():
             state = {**{k: v for k, v in state.items() if k not in ('retry', 'failed_at')}, 'attempts': attempts}
             put(key,{**state, 'next_attempt':now+RETRY_AFTER*2})
             try:
-                payload=fetch_json(source,max_bytes=max_bytes(url),seconds=seconds,array=True,
-                                   socket_timeout=socket_timeout)
+                payload=_hard_limit(lambda: fetch_json(source,max_bytes=max_bytes(url),seconds=seconds,array=True,
+                                                       socket_timeout=socket_timeout), needed)
                 if is_empty_placeholder(payload,source):
                     # Official "no OTC company in this sector": not a format
                     # failure. Keep existing data; return to the documented URL.
@@ -170,6 +204,12 @@ def _run():
                     put(key,{**state,'next_attempt':now+DAY})
                 source_health.record(_health_name(url), 'fail', type(exc).__name__, now=now)
                 logging.warning('基本面來源暫不可用，保留既有資料：%s %s',market,category)
+                if isinstance(exc, HardTimeout):
+                    # The abandoned download may still be running: start nothing else this run.
+                    results.append({'market':market,'category':category,'status':status,'failure':detail,
+                                    **({} if rotates else {'retry':True})})
+                    if rotates: put('fundamentals:cursor',{'value':(i+1)%len(FEEDS)})
+                    break
         results.append({'market':market,'category':category,'status':status, **({'failure':detail} if detail else {}),
                         **({} if rotates else {'retry':True})})
         if rotates: put('fundamentals:cursor',{'value':(i+1)%len(FEEDS)})
