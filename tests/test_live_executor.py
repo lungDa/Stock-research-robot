@@ -25,7 +25,7 @@ def intent(**kw):
     base = {'version': 5, 'symbol': '2330', 'kind': 'STOCK', 'market': 'TW', 'session': DAY1.isoformat(),
             'buy_price': '940.00', 'sell_price': '990.00', 'shares': 2350, 'notional': '2209000.00',
             'legs': [{'board': 'regular', 'shares': 2000}, {'board': 'odd', 'shares': 350}],
-            'sell_gain_pct': None, 'max_notional': '3000000.00'}
+            'sell_gain_pct': None, 'max_notional': '3000000.00', 'buy_rule': 'until_filled'}
     base.update(kw)
     return base
 
@@ -1212,3 +1212,284 @@ def test_sold_out_then_partial_rebuy_deleted_in_app_still_sells_the_new_shares()
     sent = len(broker.sent)
     run(make(broker), at(DAY3 + timedelta(days=1), 9, 0, 5))
     assert [(r.side, r.shares) for r in broker.sent[sent:]] == [('sell', 2)]
+
+
+# -- buy rule versions -------------------------------------------------------
+def arm_rule(created, rule='absent', **kw):
+    """An intent signed at `created`; rule 'absent' leaves the field out (orders confirmed before it existed)."""
+    payload = intent(**kw)
+    if rule == 'absent':
+        payload.pop('buy_rule')
+    else:
+        payload['buy_rule'] = rule
+    assert ledger.create_intent(KEY, 'i' * 20, OWNER, payload, now=created)
+    return ledger.get_intent('i' * 20)
+
+
+ODD10 = dict(legs=[{'board': 'odd', 'shares': 10}], shares=10, notional='9400.00')
+
+
+def test_buy_rule_by_field_and_missing_field_is_session_only():
+    early, late = type('R', (), {'created_at': 1_797_000_000})(), type('R', (), {'created_at': 1_797_600_000})()
+    assert lx.buy_rule(early, {}) == lx.buy_rule(late, {}) == 'session_day'  # Whenever it was signed.
+    assert lx.buy_rule(early, {'buy_rule': 'until_filled'}) == 'until_filled'
+    assert lx.buy_rule(late, {'buy_rule': 'session_day'}) == 'session_day'
+    assert lx.buy_rule(late, {'buy_rule': 'every_day_forever'}) is None
+
+def test_order_confirmed_before_the_rule_change_is_not_placed_again():
+    arm_rule(1_797_000_000, **ODD10)
+    broker, notices = Broker(), []
+    ex = make(broker, notices=notices)
+    run(ex, at(DAY1, 9, 0, 5))
+    assert [(r.side, r.shares) for r in broker.sent] == [('buy', 10)]  # Its own session: placed as before.
+    close(ex, DAY1)
+    row = ledger.get_intent('i' * 20)
+    assert (row.state, row.reason) == ('done', 'not_filled')
+    assert any('只在買進日掛買單，已結束' in t for _, t, _ in notices)
+    assert not lx.needs_run(DAY2)
+    new_day(broker, DAY2)
+    run(make(broker, notices=notices), at(DAY2, 9, 0, 5))
+    assert len(broker.sent) == 1  # Nothing the next day.
+
+
+def test_old_order_out_of_band_on_its_session_ends_at_the_close_with_a_notice():
+    arm_rule(1_797_000_000, **ODD10)
+    broker, notices = Broker(), []
+    broker.band = {'limit_up': 1034.0, 'limit_down': 950.0}  # Buy price 940 below limit-down.
+    ex = make(broker, notices=notices)
+    run(ex, at(DAY1, 9, 0, 5))
+    close(ex, DAY1)
+    row = ledger.get_intent('i' * 20)
+    assert broker.sent == [] and (row.state, row.reason) == ('done', 'not_sent')
+    assert any('今天沒有送出買單，這筆已結束' in t for _, t, _ in notices)
+
+
+def test_old_order_partly_bought_only_sells_afterwards():
+    arm_rule(1_797_000_000, **ODD10)
+    broker, notices = Broker(), []
+    ex = make(broker, notices=notices)
+    run(ex, at(DAY1, 9, 0, 5))
+    broker.fill(broker.sent[0], 4, 940.0)
+    close(ex, DAY1)
+    row = ledger.get_intent('i' * 20)
+    assert row.state == 'holding' and row.bought == 4
+    assert not any('沒買到的' in t for _, t, _ in notices)
+    new_day(broker, DAY2)
+    broker.store['StkStoreList'][0].update(TradingQty=4, OddTradingQty=4)
+    ex = make(broker, notices=notices)
+    run(ex, at(DAY2, 9, 0, 5))
+    assert [(r.side, r.shares) for r in broker.sent] == [('buy', 10), ('sell', 4)]  # No buy for the other 6.
+    broker.fill(broker.sent[-1], 4, 990.0)
+    close(ex, DAY2)
+    assert ledger.get_intent('i' * 20).state == 'done'
+
+
+def test_old_order_left_active_by_the_newer_executor_ends_without_sending(monkeypatch):
+    arm_rule(1_797_000_000, **ODD10)
+    broker, notices = Broker(), []
+    with monkeypatch.context() as m:  # Settled on DAY1 by an executor that knew only the new rule.
+        m.setattr(lx, 'buy_rule', lambda row, intent: 'until_filled')
+        ex = make(broker, notices=notices)
+        run(ex, at(DAY1, 9, 0, 5))
+        close(ex, DAY1)
+    assert ledger.get_intent('i' * 20).state == 'active'
+    new_day(broker, DAY2)
+    run(make(broker, notices=notices), at(DAY2, 9, 0, 5))
+    row = ledger.get_intent('i' * 20)
+    assert len(broker.sent) == 1 and (row.state, row.reason) == ('done', 'not_filled')
+    assert any('不續掛，已結束' in t for _, t, _ in notices)
+
+
+def test_order_without_field_signed_after_the_change_is_not_placed_again():
+    arm_rule(1_797_600_000, **ODD10)  # Signed after #119 went live, before cards stored the field.
+    broker, notices = Broker(), []
+    ex = make(broker, notices=notices)
+    run(ex, at(DAY1, 9, 0, 5))
+    close(ex, DAY1)
+    assert (ledger.get_intent('i' * 20).state, ledger.get_intent('i' * 20).reason) == ('done', 'not_filled')
+    new_day(broker, DAY2)
+    run(make(broker), at(DAY2, 9, 0, 5))
+    assert [(r.side, r.shares) for r in broker.sent] == [('buy', 10)]
+
+def test_unknown_buy_rule_freezes_and_sends_nothing():
+    arm_rule(1_797_600_000, rule='buy_forever', **ODD10)
+    broker, notices = Broker(), []
+    run(make(broker, notices=notices), at(DAY1, 9, 0, 5))
+    row = ledger.get_intent('i' * 20)
+    assert broker.sent == [] and (row.state, row.reason) == ('frozen', 'unknown_buy_rule')
+
+
+@pytest.mark.parametrize('value', [None, '', 1, True, [], {}, 'UNTIL_FILLED', 'until_filled_v2'])
+def test_buy_rule_present_but_not_a_known_name_is_unknown(value):
+    row = type('R', (), {'created_at': 1_797_600_0000})()
+    assert lx.buy_rule(row, {'buy_rule': value}) is None
+
+
+def test_signed_null_buy_rule_freezes_and_sends_nothing():
+    arm_rule(1_797_600_000, rule=None, **ODD10)
+    broker = Broker()
+    run(make(broker), at(DAY1, 9, 0, 5))
+    row = ledger.get_intent('i' * 20)
+    assert broker.sent == [] and (row.state, row.reason) == ('frozen', 'unknown_buy_rule')
+
+
+def test_cancel_goes_out_even_when_this_executor_does_not_know_the_rule(monkeypatch):
+    arm(**ODD10)
+    broker, notices = Broker(), []
+    ex = make(broker, notices=notices)
+    run(ex, at(DAY1, 9, 0, 5))
+    assert ledger.request_cancel('i' * 20, OWNER) == 'cancel_requested'
+    monkeypatch.setattr(lx, 'BUY_RULES', frozenset())  # e.g. rolled back to a version without this rule
+    run(ex, at(DAY1, 9, 10), mono=at(DAY1, 9, 10).timestamp() + 100)
+    assert broker.sent[-1].action == 'cancel'
+    close(ex, DAY1)
+    assert ledger.get_intent('i' * 20).state == 'cancelled'
+
+
+def test_cancel_after_the_last_buy_time_still_goes_out_until_1325():
+    arm(**ODD10)
+    broker = Broker()
+    ex = make(broker)
+    run(ex, at(DAY1, 9, 0, 5))
+    ledger.request_cancel('i' * 20, OWNER)
+    run(ex, at(DAY1, 13, 22), mono=at(DAY1, 13, 22).timestamp() + 100)
+    assert broker.sent[-1].action == 'cancel'
+
+
+def test_cancel_too_late_tells_the_owner_to_delete_it_in_the_app():
+    arm(**ODD10)
+    broker, notices = Broker(), []
+    ex = make(broker, notices=notices)
+    run(ex, at(DAY1, 9, 0, 5))
+    ledger.request_cancel('i' * 20, OWNER)
+    run(ex, at(DAY1, 13, 26), mono=at(DAY1, 13, 26).timestamp() + 100)
+    run(ex, at(DAY1, 13, 27), mono=at(DAY1, 13, 27).timestamp() + 200)
+    assert all(r.action == 'new' for r in broker.sent)
+    late = [t for _, t, _ in notices if '撤單截止' in t]
+    assert len(late) == 1 and '元大 App' in late[0] and '已送出撤單' not in late[0]
+
+
+def test_refused_cancel_tells_the_owner_at_once():
+    arm(**ODD10)
+    broker, notices = Broker(), []
+    ex = make(broker, notices=notices)
+    run(ex, at(DAY1, 9, 0, 5))
+    ledger.request_cancel('i' * 20, OWNER)
+    broker.outcome = lambda request: ys.OrderOutcome('rejected', 'refused', '')
+    run(ex, at(DAY1, 9, 10), mono=at(DAY1, 9, 10).timestamp() + 100)
+    assert broker.sent[-1].action == 'cancel'
+    assert any('撤單被元大拒絕' in t for _, t, _ in notices)
+
+
+def test_rebuy_is_skipped_when_our_own_sell_would_trade_with_it():
+    arm(sell_gain_pct='2.00', **ODD10)
+    broker, notices = Broker(), []
+    ex = make(broker, notices=notices)
+    run(ex, at(DAY1, 9, 0, 5))
+    broker.fill(broker.sent[0], 4, 900.0)  # Low fill: 900 * 1.02 = 918, under the 940 buy price.
+    close(ex, DAY1)
+    new_day(broker, DAY2)
+    broker.store['StkStoreList'][0].update(TradingQty=4, OddTradingQty=4)
+    ex = make(broker, notices=notices)
+    run(ex, at(DAY2, 9, 0, 5))
+    run(ex, at(DAY2, 9, 1))
+    assert [(r.side, r.shares, r.price) for r in broker.sent[1:]] == [('sell', 4, Decimal('918'))]
+    assert len([t for _, t, _ in notices if '互相成交' in t]) == 1
+    # The sell fills: nothing to trade with any more, so the held-back buy goes out (a new executor too).
+    broker.fill(broker.sent[1], 4, 918.0)
+    ex.release()
+    ex = make(broker, notices=notices)
+    run(ex, at(DAY2, 9, 30), mono=at(DAY2, 9, 30).timestamp() + 100)
+    assert [(r.side, r.shares, r.price) for r in broker.sent[2:]] == [('buy', 6, Decimal('940.00'))]
+    assert len([t for _, t, _ in notices if '互相成交' in t]) == 1  # Said once.
+
+
+def test_sell_is_skipped_when_another_orders_resting_buy_would_trade_with_it():
+    arm(sell_gain_pct='2.00', **ODD10)
+    broker, notices = Broker(), []
+    ex = make(broker, notices=notices)
+    run(ex, at(DAY1, 9, 0, 5))
+    broker.fill(broker.sent[0], 10, 900.0)
+    close(ex, DAY1)
+    payload = intent(session=DAY2.isoformat(), **ODD10)
+    assert ledger.create_intent(KEY, 'j' * 20, OWNER, payload, now=1_765_000_001)
+    new_day(broker, DAY2)
+    broker.store['StkStoreList'][0].update(TradingQty=10, OddTradingQty=10)
+    ex = make(broker, notices=notices)
+    original = ex.live_rows
+    ex.live_rows = lambda: sorted(original(), key=lambda r: r.id != 'j' * 20)  # The other order's buy goes first.
+    run(ex, at(DAY2, 9, 0, 5))
+    assert [(r.side, r.price) for r in broker.sent[1:]] == [('buy', Decimal('940.00'))]
+    assert any('賣單先不掛' in t for _, t, _ in notices)
+    broker.fill(broker.sent[1], 10, 940.0)  # The other order's buy is filled: the sell goes out now.
+    run(ex, at(DAY2, 9, 5), mono=at(DAY2, 9, 5).timestamp() + 100)
+    assert [(r.side, r.shares, r.price) for r in broker.sent[2:]] == [('sell', 10, Decimal('918'))]
+
+
+def test_old_order_day_quota_notice_does_not_promise_tomorrow():
+    arm_rule(1_797_000_000, **ODD10)
+    broker, notices = Broker(), []
+    ex = make(broker, notices=notices, env={'SPARK_MAX_NOTIONAL_PER_DAY': '9500'})
+    usage = so.DayUsage(orders=0, notional=Decimal('9000'))
+    ex.usage = lambda today, orders=None: usage
+    run(ex, at(DAY1, 9, 0, 5))
+    texts = [t for _, t, _ in notices if '額度已用完' in t]
+    assert broker.sent == [] and texts and '收盤後結束' in texts[0] and '下個交易日再掛' not in texts[0]
+
+
+def test_old_active_order_with_a_missed_close_freezes_instead_of_ending(monkeypatch):
+    arm_rule(1_797_000_000, **ODD10)
+    broker = Broker()
+    with monkeypatch.context() as m:
+        m.setattr(lx, 'buy_rule', lambda row, intent: 'until_filled')
+        ex = make(broker)
+        run(ex, at(DAY1, 9, 0, 5))
+        close(ex, DAY1)
+    new_day(broker, DAY3)  # DAY2 never closed.
+    run(make(broker), at(DAY3, 9, 0, 5))
+    row = ledger.get_intent('i' * 20)
+    assert (row.state, row.reason) == ('frozen', 'missed_close') and len(broker.sent) == 1
+
+
+def test_only_the_crossing_board_is_held_back():
+    arm(sell_gain_pct='2.00', legs=[{'board': 'regular', 'shares': 1000}, {'board': 'odd', 'shares': 10}],
+        shares=1010, notional='949400.00')
+    broker, notices = Broker(), []
+    ex = make(broker, notices=notices)
+    run(ex, at(DAY1, 9, 0, 5))
+    broker.fill(broker.sent[1], 4, 900.0)  # Only the odd lot fills, low.
+    close(ex, DAY1)
+    new_day(broker, DAY2)
+    broker.store['StkStoreList'][0].update(TradingQty=4, OddTradingQty=4)
+    ex = make(broker, notices=notices)
+    run(ex, at(DAY2, 9, 0, 5))
+    assert [(r.side, r.board, r.shares) for r in broker.sent[2:]] == [('sell', 'odd', 4), ('buy', 'regular', 1000)]
+    assert any('零股買單先不掛' in t for _, t, _ in notices)
+
+
+def test_cancel_accepted_but_not_confirmed_by_1325_is_still_warned():
+    arm(**ODD10)
+    broker, notices = Broker(), []
+    ex = make(broker, notices=notices)
+    run(ex, at(DAY1, 9, 0, 5))
+    ledger.request_cancel('i' * 20, OWNER)
+    run(ex, at(DAY1, 13, 24), mono=at(DAY1, 13, 24).timestamp() + 100)
+    assert broker.sent[-1].action == 'cancel'  # Accepted; the report still shows the order as 20.
+    run(ex, at(DAY1, 13, 26), mono=at(DAY1, 13, 26).timestamp() + 200)
+    late = [t for _, t, _ in notices if '撤單截止' in t]
+    assert len(late) == 1 and '已送出撤單但元大還沒回報撤銷' in late[0]
+
+
+def test_refused_cancel_then_deadline_warns_twice_to_the_owner_only():
+    arm(**ODD10)
+    broker, notices = Broker(), []
+    ex = make(broker, notices=notices)
+    run(ex, at(DAY1, 9, 0, 5))
+    ledger.request_cancel('i' * 20, OWNER)
+    broker.outcome = lambda request: ys.OrderOutcome('rejected', 'refused', '')
+    run(ex, at(DAY1, 9, 10), mono=at(DAY1, 9, 10).timestamp() + 100)
+    run(ex, at(DAY1, 13, 26), mono=at(DAY1, 13, 26).timestamp() + 200)
+    run(ex, at(DAY1, 13, 27), mono=at(DAY1, 13, 27).timestamp() + 300)
+    warned = [(o, t) for o, t, _ in notices if '撤單' in t]
+    assert len(warned) == 2 and {o for o, _ in warned} == {OWNER}
+    assert len([1 for _, t in warned if '撤單截止' in t]) == 1

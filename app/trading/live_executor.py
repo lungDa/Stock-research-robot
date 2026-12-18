@@ -36,7 +36,7 @@ from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 
 from app.providers import yuanta_spark_orders as so
 from app.trading import live_ledger as ledger
-from app.trading.order_intents import gain_target
+from app.trading.order_intents import BUY_RULE_SESSION_DAY, BUY_RULE_UNTIL_FILLED, BUY_RULES, gain_target
 from app.trading.sizing import on_tick_grid
 from app.services.freshness import TAIPEI
 
@@ -44,6 +44,7 @@ LOG = logging.getLogger(__name__)
 LOT = 1000
 OPEN = clock_time(9, 0)
 LAST_SEND = clock_time(13, 20)
+CANCEL_END = so.TRADING_WINDOW[1]  # The provider's own end (13:25); cancels only.
 CLOSE_OUT = clock_time(13, 31)
 SETTLE_FROM = clock_time(13, 40)   # Reports read from here on may settle the day.
 SETTLE_BY = clock_time(14, 15)     # Still unsettled then: freeze, never guess.
@@ -60,6 +61,7 @@ CONFIRMED = frozenset({"regular_qty_unit_lots"})  # Yuanta sample: APCode 0 Orde
 ODD_APCODES = (4, 99)          # 盤中零股 is reported as 4 or 99
 DAY_LIMIT_CODES = ("over_orders_per_day", "over_notional_per_day")  # Tomorrow is a new day.
 TERMINAL_STATUS = (10, 24, 25, 30)  # failed, expired, price-stabilisation expired, cancelled
+FINAL = frozenset(ledger.FINAL_STATES)
 SELL_LIMITS = so.OrderLimits(max_shares_per_order=999_000, max_notional_per_order=Decimal("1000000000"),
                              max_orders_per_day=200, max_notional_per_day=Decimal("100000000000"))
 
@@ -165,13 +167,29 @@ def buy_stop(orders):
     return ""
 
 
-def buy_left(intent, orders):
+def buy_rule(row, intent):
+    """The buy rule the owner confirmed this order under, or None when it is not one we know.
+
+    BUY_RULE_UNTIL_FILLED: unfilled shares are placed again every session. BUY_RULE_SESSION_DAY:
+    the order's session only (09:00-13:20); unfilled at that close, the buying ends. A field that
+    is present but not a known name (null included) is None: the caller freezes. Orders signed
+    before cards stored the field cannot prove which card text the owner saw, so they keep the
+    session-only rule (owner's choice, 2026-12-18): never more buying than certainly confirmed."""
+    if "buy_rule" not in intent:
+        return BUY_RULE_SESSION_DAY
+    rule = intent["buy_rule"]
+    return rule if isinstance(rule, str) and rule in BUY_RULES else None
+
+
+def buy_left(intent, orders, rule, today=None):
     """Per board, the shares the intent still has to buy: its leg minus settled buy fills on that board.
 
-    None at all once a buy order was refused or failed at Yuanta, or deleted in the App (see buy_stop)."""
+    None at all once a buy order was refused or failed at Yuanta, or deleted in the App (see buy_stop),
+    and none after the order's session for an order confirmed under the session-only rule."""
     left = {}
-    if buy_stop(orders):
-        return {leg["board"]: 0 for leg in intent["legs"]}  # Refused, failed or deleted in the App: stop buying.
+    session_only = rule == BUY_RULE_SESSION_DAY and (today is None or today.isoformat() != intent["session"])
+    if buy_stop(orders) or session_only or rule not in BUY_RULES:
+        return {leg["board"]: 0 for leg in intent["legs"]}  # Stop buying.
     for leg in intent["legs"]:
         filled = sum(o.filled for o in orders if o.state == "closed" and o.side == "buy" and o.board == leg["board"])
         left[leg["board"]] = max(0, int(leg["shares"]) - filled)
@@ -373,7 +391,11 @@ class Executor:
         intent = json.loads(row.payload)
         session = date.fromisoformat(intent["session"])
         if row.state == "cancel_requested":
-            self.cancel(row, today, window)
+            self.cancel(row, local)  # Taking orders back never depends on the buy rule.
+            return
+        rule = buy_rule(row, intent)
+        if rule is None:
+            self.freeze(row, "unknown_buy_rule", "買進規則無法辨識")
             return
         if row.state == "armed" and session < today:
             if ledger.move_intent(row, state="expired", reason="session_passed"):
@@ -381,13 +403,21 @@ class Executor:
             return
         if session == today and row.state == "armed":
             if window:
-                self.buy(row, intent, local)
+                self.buy(row, intent, local, rule)
             return
         if row.state in ("active", "holding") and session <= today:
             if session < today:
                 prev = self.previous_session(today)
                 if prev is None or row.reconciled_through < prev.isoformat():
                     self.freeze(row, "missed_close", f"{prev or '前一交易日'} 收盤後沒有完成對帳")
+                    return
+                if rule == BUY_RULE_SESSION_DAY and row.state == "active":
+                    # Confirmed under the session-only rule and nothing bought (it may have been
+                    # settled as "active" by a newer executor): end it, send nothing.
+                    if ledger.move_intent(row, state="done", reason="not_filled"):
+                        self.notice(row, f"{row.id}:legacy_end",
+                                    f"{intent['symbol']} 買單在買進日 {session} 沒有成交；這筆是系統更新前建立的委託，"
+                                    "沒有記錄續掛規則，所以不續掛，已結束。需要的話請重新下單。")
                     return
             if not window:
                 return
@@ -399,14 +429,15 @@ class Executor:
                     return
                 if row is None or row.state not in ("active", "holding") or not self.trusted(row):
                     return
-            # Unfilled buy shares are placed again every session until bought in full or cancelled.
-            self.buy(row, intent, local)
+            # Unfilled buy shares are placed again every session until bought in full or cancelled
+            # (orders confirmed under the session-only rule: on their session only, see buy_left).
+            self.buy(row, intent, local, rule)
 
-    def buy(self, row, intent, local):
+    def buy(self, row, intent, local, rule):
         today = local.date()
         orders = self.orders_for(row.id)
         existing = {o.board for o in orders if o.side == "buy" and o.trade_date == today.isoformat()}
-        left = buy_left(intent, orders)
+        left = buy_left(intent, orders, rule, today)
         todo = [{"board": board, "shares": shares} for board, shares in left.items()
                 if shares > 0 and board not in existing]
         if not todo or self.kill_switch_on():
@@ -423,6 +454,20 @@ class Executor:
             self.notice(row, f"{row.id}:buyband:{today.isoformat()}",
                         f"{intent['symbol']} 買進價 {money(price)} 不在今日漲跌停 {money(band.down)}～{money(band.up)} 之間，今天不掛買單。")
             return  # A later session may bring the price back into range.
+        crossed = [leg for leg in todo if self.crossing(intent["symbol"], leg["board"], "buy", price, today)]
+        if crossed:
+            # A sell at or below this price is resting today (e.g. a gain target under the buy price
+            # after a low fill): the account would trade with itself. Hold those legs back; a later
+            # pass places them once that sell is filled or gone (until 13:20).
+            todo = [leg for leg in todo if leg not in crossed]
+            self.notice(row, f"{row.id}:cross_buy:{today.isoformat()}",
+                        f"{intent['symbol']} 今天已有 {money(price)} 以下的賣單，為避免自己的買單和賣單互相成交，"
+                        f"{'、'.join('整股' if leg['board'] == 'regular' else '零股' for leg in crossed)}買單先不掛，"
+                        "等那筆賣單成交或撤銷後再掛（最晚 13:20）。")
+            if not todo:
+                if row.state == "armed":
+                    ledger.move_intent(row, state="active")
+                return
         def checked(usage):
             """Every leg validated before any is sent; usage grows leg by leg."""
             requests = []
@@ -444,7 +489,8 @@ class Executor:
             if row.state == "armed":
                 ledger.move_intent(row, state="active")
             self.notice(row, f"{row.id}:daylimit:{today.isoformat()}",
-                        f"{intent['symbol']} 今天的買進額度已用完，這筆今天不掛買單，下個交易日再掛。")
+                        f"{intent['symbol']} 今天的買進額度已用完，這筆今天不掛買單，"
+                        + ("下個交易日再掛。" if rule == BUY_RULE_UNTIL_FILLED else "這筆只在今天買進，收盤後結束。"))
             return
         if row.state == "armed" and not ledger.move_intent(row, state="active"):
             return  # Someone else moved it; the next pass rereads.
@@ -501,6 +547,14 @@ class Executor:
             parts.append(("regular", whole))
         if remaining - whole:
             parts.append(("odd", remaining - whole))
+        if any(self.crossing(intent["symbol"], board, "sell", price, today) for board, _ in parts):
+            # Another order's buy at or above this price is resting today: no self-trade. The whole
+            # sell waits (all boards, so a day never ends with one board placed and the other
+            # skipped); a later pass places it once that buy is filled or gone (until 13:20).
+            self.notice(row, f"{row.id}:cross_sell:{today_iso}",
+                        f"{intent['symbol']} 今天已有 {money(price)} 以上的買單，為避免自己的買單和賣單互相成交，"
+                        "賣單先不掛，等那筆買單成交或撤銷後再掛（最晚 13:20）。")
+            return
         requests = []
         for board, shares in parts:
             request = so.OrderRequest(action="new", symbol=intent["symbol"], side="sell", board=board,
@@ -512,6 +566,19 @@ class Executor:
         for request in requests:
             if not self.send(row, request, instrument, SELL_LIMITS, today, allowed=("holding",)):
                 break
+
+    def crossing(self, symbol, board, side, price, today):
+        """True when one of our orders on the other side (same symbol and board, today, maybe still
+        resting) would trade with an order at `price`. Unclear rows count as resting."""
+        for o in self.orders_on(today.isoformat()):
+            if o.symbol != symbol or o.board != board or o.side == side or o.state == "rejected":
+                continue
+            if o.report_status in TERMINAL_STATUS or o.filled >= o.shares:
+                continue
+            other = Decimal(o.price)
+            if (side == "buy" and other <= price) or (side == "sell" and other >= price):
+                return True
+        return False
 
     def unplaced_needs(self, symbol, today_iso):
         """Shares (and their odd-lot part) that holding intents on symbol have not placed today, and those intents."""
@@ -649,8 +716,12 @@ class Executor:
         return ("買進" if request.side == "buy" else "賣出") + board
 
     # -- cancel ------------------------------------------------------------
-    def cancel(self, row, today, window):
-        """Cancel today's open orders once each; the intent ends at the close (or when none was sent)."""
+    def cancel(self, row, local):
+        """Cancel today's open orders once each; the intent ends at the close (or when none was sent).
+
+        Cancels go out until CANCEL_END (the provider's own limit), later than new orders. Anything
+        not taken back by then, or a cancel refused or unclear, is told to the owner at once."""
+        today = local.date()
         today_iso = today.isoformat()
         orders = [o for o in self.orders_for(row.id) if o.trade_date == today_iso]
         if not [o for o in orders if o.state != "rejected"]:
@@ -658,7 +729,17 @@ class Executor:
             if ledger.move_intent(row, state="cancelled", reason="owner_cancel"):
                 self.notice(row, f"{row.id}:cancelled", f"下單 {row.id[:8]} 已取消，目前這筆持有 {bought - sold} 股，之後不會再掛單。")
             return  # Orders sent today are settled at the close, which then finishes the cancel.
-        if not window:
+        if not OPEN <= local.time() < CANCEL_END:
+            # Still at risk: not ended at the broker and not fully filled, whatever we sent. A cancel
+            # the broker accepted is not proof the order is gone until the report says so.
+            still = [o for o in orders if o.state != "rejected"
+                     and o.report_status not in TERMINAL_STATUS and o.filled < o.shares]
+            if local.time() >= CANCEL_END and still:
+                pending = sum(1 for o in still if o.cancel_state == "sent")
+                detail = (f"其中 {pending} 筆已送出撤單但元大還沒回報撤銷，" if pending else "")
+                self.notice(row, f"{row.id}:cancel_late:{today_iso}",
+                            f"下單 {row.id[:8]} 到 {CANCEL_END:%H:%M} 撤單截止時，還有 {len(still)} 筆今天的委託"
+                            f"沒有確認撤掉，{detail}可能還會成交，請到元大 App 確認並自行刪單。收盤後系統會結束這筆。")
             return
         kind = json.loads(row.payload).get("kind", "STOCK")
         for order in orders:
@@ -691,6 +772,10 @@ class Executor:
             except Exception:
                 state = "unknown"
             ledger.move_order(order, cancel_state=state)
+            if state != "sent":  # One attempt only: the owner has to look now.
+                word = "被元大拒絕" if state == "rejected" else "結果不明"
+                self.notice(row, f"{order.request_id}:cancel_{state}",
+                            f"{order.symbol} 委託 {order.order_no} 的撤單{word}，可能還會成交，請到元大 App 確認並自行刪單。")
 
     # -- reconciliation ------------------------------------------------------
     def reconcile(self, today, settling=False, local=None):
@@ -868,13 +953,18 @@ class Executor:
                 self.settle(row, intent, today_iso, orders)
 
     def settle(self, row, intent, today_iso, orders):
+        rule = buy_rule(row, intent)
+        if rule is None and row.state != "cancel_requested":  # A cancel finishes whatever the rule.
+            self.freeze(row, "unknown_buy_rule", "買進規則無法辨識")
+            return
         bought, cost, sold = position(self.orders_for(row.id))
         values = {"reconciled_through": today_iso, "bought": bought, "cost": f"{cost:.4f}", "sold": sold}
         buys = [o for o in orders if o.side == "buy"]
         if row.state == "cancel_requested":
             values.update(state="cancelled", reason="owner_cancel")
             text = f"下單 {row.id[:8]} 已取消。目前這筆持有 {bought - sold} 股，之後不會再掛單。"
-        left = sum(buy_left(intent, self.orders_for(row.id)).values())
+        # At the close a session-only order has nothing left to buy (no day given: no buying day left).
+        left = sum(buy_left(intent, self.orders_for(row.id), rule).values())
         stop = buy_stop(self.orders_for(row.id))
         later = f"沒買到的 {left} 股下個交易日開盤繼續以 {money(Decimal(intent['buy_price']))} 掛買單"
         stop_word = {"buy_rejected": "買單被元大拒絕或失敗", "buy_deleted_at_broker": "買單在元大被刪除"}.get(stop, "")
@@ -888,6 +978,11 @@ class Executor:
             values.update(state="holding", reason=stop)
             text = (f"{intent['symbol']} {stop_word}，之後不再掛買單；已買 {bought} 股、已賣 {sold} 股，"
                     f"剩 {bought - sold} 股下個交易日開盤掛賣單。")
+        elif bought == 0 and rule == BUY_RULE_SESSION_DAY:
+            sent_any = [o for o in buys if o.state != "rejected"]
+            values.update(state="done", reason="not_filled" if sent_any else "not_sent")
+            text = (f"{intent['symbol']} 買單今天沒有成交，這筆只在買進日掛買單，已結束。" if sent_any
+                    else f"{intent['symbol']} 今天沒有送出買單，這筆已結束，請重新下單。")
         elif bought == 0:
             values["state"] = "active"
             text = f"{intent['symbol']} 買單今天沒有成交，{later}。"
@@ -900,7 +995,8 @@ class Executor:
             text = (f"{intent['symbol']} 今日收盤：買進 {bought} 股（均價 {money(avg)}），已賣 {sold} 股"
                     + (f"，剩 {bought - sold} 股，下個交易日開盤掛賣單" if bought > sold else ""))
             text += f"；{later}。" if left else "。"
-        quiet = row.state in ("active", "holding") and not orders  # Nothing happened today (e.g. out of range).
+        # Nothing happened today (e.g. out of range) and nothing ended: no message.
+        quiet = row.state in ("active", "holding") and not orders and values.get("state") not in FINAL
         if ledger.move_intent(row, **values):
             self.counters.closed_days += 1
             if not quiet:

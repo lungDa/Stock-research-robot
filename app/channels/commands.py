@@ -112,7 +112,7 @@ def order_command(user, command, arg):
     if command == '查單':
         if not rows:
             return '目前沒有系統下單。'
-        words = {'armed': '待買進', 'active': '每日掛買單中', 'holding': '持有中，每日掛賣單（未買滿的續掛買單）', 'cancel_requested': '取消中',
+        words = {'armed': '待買進', 'active': '掛買單中', 'holding': '持有中，掛賣單', 'cancel_requested': '取消中',
                  'done': '已結束', 'cancelled': '已取消', 'frozen': '已暫停（需人工確認）', 'expired': '已過期未送'}
         lines = []
         for row in rows[:10]:
