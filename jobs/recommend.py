@@ -344,7 +344,12 @@ def run(slot,dry_run=True,now=None,catch_up=False,*,observe_top10_acceptance=Non
                 progress[kind]+=accepted[0]
                 unsure=isinstance(exc,RankingBlocked) and exc.reason in UNCERTAIN_PUSH
                 progress['remaining']=before-accepted[0]-(1 if unsure else 0)
-                raise
+                if _is_global(exc):
+                    raise
+                # One person's failed send must not keep the others from theirs: keep the
+                # error, raise it once all the work this run can do is done.
+                errors.append(exc)
+                return
             progress[kind]+=before-after if not dry_run else 0
             progress['remaining']=after
 

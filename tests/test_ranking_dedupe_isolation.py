@@ -184,3 +184,32 @@ def test_rejected_top10_push_does_not_use_up_quota_for_four(worker, monkeypatch)
         recommend.run('evening', dry_run=False, now=NOW)
     assert exc.value.reason == 'line_push_request_rejected'
     assert [p[0] for p in pushes] == ['four-mode report']
+
+
+@pytest.mark.parametrize('prefix,setting', [('four_rankings', 'four'), ('recommendations', 'top10')])
+def test_one_rejected_stored_message_does_not_block_other_people(worker, monkeypatch, prefix, setting):
+    store, pushes = worker
+    from requests import HTTPError, Response
+    monkeypatch.setattr(recommend, 'member_users', lambda: ['alice', 'bob'])
+    if setting == 'four':
+        monkeypatch.setattr(recommend, 'preferences', lambda user: {'enabled': False})
+    else:
+        monkeypatch.setattr(reporting, 'preferences', lambda user: {'enabled': False})
+    store[f'{prefix}:outbox:{NOW.date()}:evening:bob'] = {
+        'created_at': __import__('time').time(),
+        'messages': [{'text': 'bad stored message', 'retry_key': 'kb', 'sent': False}]}
+    real_push = recommend.push
+
+    def push(user, message, key):
+        if message == 'bad stored message':
+            response = Response()
+            response.status_code = 400
+            raise HTTPError(response=response)
+        return real_push(user, message, key)
+    monkeypatch.setattr(recommend, 'push', push)
+    for _ in range(2):
+        with pytest.raises(recommend.RankingBlocked) as exc:
+            recommend.run('evening', dry_run=False, now=NOW)
+        assert exc.value.reason == 'line_push_request_rejected'
+    sent = [p[0] for p in pushes]
+    assert sent == ['four-mode report' if setting == 'four' else 'top10 report']  # Alice once, not blocked.
