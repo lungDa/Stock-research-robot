@@ -324,3 +324,18 @@ def test_no_retry_right_before_the_next_slot():
                                                   else 'already_sent')
     fake.run()
     assert fake.workers()[:3] == [('19:30:00', 'evening'), ('19:30:00', 'morning'), ('19:40:00', 'morning')]
+
+
+def test_failed_evening_post_is_retried_before_any_morning_retry():
+    fake = Fake(at(19, 30))
+    fake.run_done = True
+    calls = []
+
+    def answer(f, wf, inputs):
+        calls.append(inputs['slot'])
+        if len(calls) == 1:
+            raise RuntimeError('http_503')
+        f.result(inputs['slot'], 'already_sent')
+    fake.on_send = answer
+    fake.run()
+    assert fake.workers()[:3] == [('19:30:00', 'evening'), ('19:31:00', 'evening'), ('19:31:00', 'morning')]

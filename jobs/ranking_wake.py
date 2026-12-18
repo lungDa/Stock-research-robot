@@ -282,6 +282,9 @@ def run(env=None, *, clock=time.time, sleep=time.sleep, session=None, read=None,
                     acted = True
                     break
                 wake.append(when)
+                last = read(last_key(slot), None)
+                if isinstance(last, dict) and last.get('accepted') is False:
+                    break  # Its POST failed and retries in a minute: an older slot must not take the queue first.
             if acted:
                 continue
             # No more dispatches for these, but a run already started may still complete them.
