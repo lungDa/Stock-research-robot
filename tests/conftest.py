@@ -79,6 +79,8 @@ def verified_actions():
 def no_live_tpex_dated_report(monkeypatch):
     """The dated TPEx supplement is a live request; tests opt in by patching it."""
     from app.providers import taiwan_official
+    real = taiwan_official.dated_tpex_snapshot
     def offline(day):
         raise RuntimeError('offline test: dated TPEx report not stubbed')
     monkeypatch.setattr(taiwan_official, 'dated_tpex_snapshot', offline)
+    return real   # a test requesting this fixture can restore the real one

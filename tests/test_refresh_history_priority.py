@@ -159,8 +159,10 @@ def test_official_month_still_lacking_the_session_is_unresolved_not_finished(mon
     result = job.run()
     assert result['still_missing'] == 1 and result['repaired'] == 0 and result['unresolved'] == 1
     assert result['state'] == 'partial'
-    # Fetched after the close: it waits for ordinary expiry, no loop.
-    assert job.run()['attempted'] == 0
+    # Fetched after the close: it waits for ordinary expiry (no loop), and
+    # the gap is still reported, so the run stays partial.
+    second = job.run()
+    assert second['attempted'] == 0 and second['unresolved'] == 1 and second['state'] == 'partial'
 
 
 def test_ordinary_expiry_of_a_complete_month_is_not_a_repair(monkeypatch):
@@ -210,3 +212,31 @@ def test_cooling_symbols_keep_the_run_partial(monkeypatch):
     assert result['attempted'] == 0 and result['cooling_symbols'] == 1 and result['state'] == 'partial'
 
 
+
+
+def test_run_killed_after_the_month_write_still_rebuilds_next_time(monkeypatch):
+    """The flag is written before month() can write the cache."""
+    import pytest
+    from app.db import get
+    now, today, plan, want, served, calls, rebuilt, seed = _setup(monkeypatch, '9991.TW', want_for_current=False)
+    seed(plan[0], [], 0)
+    for first in plan[1:]:
+        seed(first, [first.isoformat()], now)
+    real = job.month
+    def killed(*args, **options):
+        real(*args, **options)          # cache written ...
+        raise KeyboardInterrupt         # ... then the process stops
+    monkeypatch.setattr(job, 'month', killed)
+    with pytest.raises(KeyboardInterrupt):
+        job.run()
+    assert get('history:state:9991.TW')['rebuild'] is True
+    monkeypatch.setattr(job, 'month', real)
+    result = job.run()
+    assert result['attempted'] == 0 and rebuilt == ['9991.TW'] and result['state'] == 'finished'
+
+
+def test_rebuild_reports_why_nothing_changed():
+    from app.db import put
+    assert job._rebuild('9990.TW') == 'no_quote'
+    put('quote:9990.TW', {'symbol': '9990.TW', 'date': '2026-12-14', 'price': 1.0})
+    assert job._rebuild('9990.TW') == 'months_incomplete'

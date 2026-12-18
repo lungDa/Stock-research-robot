@@ -192,12 +192,9 @@ def ranking_snapshots(target):
         # In-memory diagnostics for missing-price reasons (not persisted):
         # codes listed without a close on the target date, and 4-digit codes
         # the official file listed only under another date.
-        diagnostics={'no_close':sorted(code for code,day in ((quotes.get('_meta') or {}).get('no_close') or {}).items() if day==str(target)),
-                     'other_dates':{},'snapshot_error':None}
+        diagnostics={'no_close':[],'other_dates':{},'snapshot_error':None}
         try:
             latest=snapshot(market,background=True)
-            for code,day in ((latest.get('_meta') or {}).get('no_close') or {}).items():
-                if day==str(target) and code not in diagnostics['no_close']:diagnostics['no_close'].append(code)
             diagnostics['other_dates']={code:row['date'] for code,row in latest.items()
                                         if code!='_meta' and isinstance(row,dict) and len(str(code))==4
                                         and row.get('date') and row.get('date')!=str(target)}
@@ -226,6 +223,10 @@ def ranking_snapshots(target):
             except Exception as exc:
                 print({'stage':'ranking_dated_backup','market':market,'error_type':type(exc).__name__},flush=True)
         rows=date_rows(quotes,target)
+        # From the final merged evidence: a complete response that replaced
+        # an older no-close list is not overridden by stale entries.
+        diagnostics['no_close']=sorted(code for code,day in ((quotes.get('_meta') or {}).get('no_close') or {}).items()
+                                       if day==str(target) and code not in rows)
         snapshots[market]={**rows,'_meta':{**(quotes.get('_meta') or {}),'diagnostics':diagnostics}} if rows else {'_meta':{'complete':False,'diagnostics':diagnostics}}
     return snapshots
 

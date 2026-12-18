@@ -86,13 +86,24 @@ def month_priority(plan, records, expected, now_ts):
 
 
 def _rebuild(symbol):
+    """Rebuild the cached quote's technicals from the month caches.
+
+    Returns rebuilt, up_to_date, quote_behind (the quote's own refresh reads
+    the months later), months_incomplete (months still to fetch) or no_quote."""
     from app.providers.taiwan_official import refresh_cached_history
     from app.providers.fundamentals import attach
     from app.services.analysis import enrich
     cached_quote=get('quote:'+symbol)
-    if cached_quote:
-        rebuilt=refresh_cached_history(cached_quote)
-        if rebuilt!=cached_quote:put('quote:'+symbol,enrich(attach(rebuilt)))
+    if not cached_quote:return 'no_quote'
+    rebuilt=refresh_cached_history(cached_quote)
+    if rebuilt!=cached_quote:
+        put('quote:'+symbol,enrich(attach(rebuilt)));return 'rebuilt'
+    code,market=symbol.rsplit('.',1)
+    today=datetime.now(ZoneInfo('Asia/Taipei')).date()
+    records=get_many([f'official:month:{market}:{code}:{first:%Y%m}' for first in months(today)])
+    if len(records)<len(months(today)) or not all(records.values()):return 'months_incomplete'
+    if max(r.get('at',0) for r in records.values())<=cached_quote.get('history_cache_stamp',0):return 'up_to_date'
+    return 'quote_behind'
 
 
 def _has(rows, day):
@@ -153,6 +164,13 @@ def run():
         counts={'network':0,'cache_hits':0,'repaired':0,'still_missing':0,'verified_empty':0,'failed':0}
         attempted=0;by_rank={};done=set();unresolved=set();failed=set()
         rebuild={s for s in ordered if state(s).get('rebuild')}   # left over from earlier runs
+        queued={(item[3],item[4]) for item in work}
+        # Gaps that are not work this run: a month fetched after the close
+        # that still lacks its expected session waits for ordinary expiry
+        # (no refetch loop) but stays reported until the row appears.
+        waiting={(s,d) for s in ordered if s not in cooling for d in plan
+                 if expected.get(d) and cached.get(keys[(s,d)]) and (s,d) not in queued
+                 and not _has((cached.get(keys[(s,d)]) or {}).get('data'),expected[d])}
         for item in work:
             rank,turn,position,symbol,first=item
             # Leave room for the quote rebuilds below within the step's 65 s.
@@ -165,6 +183,12 @@ def run():
             floor=published_at(want) if rank in (0,1) and want else None
             attempted+=1;by_rank[rank]=by_rank.get(rank,0)+1
             report={}
+            if symbol not in rebuild:
+                # Persisted before the call: month() may write the cache and
+                # the run may then stop; the next run still rebuilds.
+                rebuild.add(symbol)
+                states['history:state:'+symbol]={**state(symbol),'rebuild':True}
+                put('history:state:'+symbol,states['history:state:'+symbol])
             try:
                 rows=month(code,market,first,today,min_fetched_at=floor,report=report)
             except Exception:
@@ -176,11 +200,6 @@ def run():
             if report.get('source')=='network':
                 counts['network']+=1
                 if not rows:counts['verified_empty']+=1
-                if not rebuild.__contains__(symbol):
-                    # Persist before rebuilding so a cut-short run resumes it.
-                    rebuild.add(symbol)
-                    states['history:state:'+symbol]={**state(symbol),'rebuild':True}
-                    put('history:state:'+symbol,states['history:state:'+symbol])
             else:
                 counts['cache_hits']+=1
             if want and not _has(rows,want):
@@ -191,23 +210,27 @@ def run():
                 if want and not _has(report.get('previous'),want):counts['repaired']+=1
                 done.add(item)
             put('history:cursor',{'cursor':(cursor+position+1)%len(symbols)})
-        rebuilt=0
+        rebuilt=0;outcomes={}
         for symbol in sorted(rebuild,key=lambda s:(s not in watched,s)):
             if late(15):break   # the persisted flag lets the next run resume
-            _rebuild(symbol);rebuilt+=1
-            states['history:state:'+symbol]={**state(symbol),'rebuild':False}
-            put('history:state:'+symbol,states['history:state:'+symbol])
+            outcome=_rebuild(symbol);outcomes[outcome]=outcomes.get(outcome,0)+1
+            if outcome=='rebuilt':rebuilt+=1
+            # months_incomplete keeps the flag: those months are still work.
+            if outcome!='months_incomplete':
+                states['history:state:'+symbol]={**state(symbol),'rebuild':False}
+                put('history:state:'+symbol,states['history:state:'+symbol])
         rebuild_pending=sum(1 for s in rebuild if state(s).get('rebuild'))
-        remaining={item[3] for item in work if item not in done}
+        remaining={item[3] for item in work if item not in done}|{s for s,d in waiting}
         for symbol in ordered:
             old=state(symbol)
             label='partial' if symbol in remaining or symbol in failed or old.get('rebuild') or symbol in cooling else 'finished'
             if old.get('state')!=label and symbol not in cooling:
                 put('history:state:'+symbol,{**old,'state':label,'next_attempt':old.get('next_attempt',0) if symbol in failed else 0})
         pending=len(work)-len(done)-len(unresolved)
-        finished=not (pending or failed or cooling or rebuild_pending or unresolved)
+        finished=not (pending or failed or cooling or rebuild_pending or unresolved or waiting)
         result={'state':'finished' if finished else 'partial','attempted':attempted,
-                'completed':len(done),'pending':pending,'unresolved':len(unresolved),
+                'completed':len(done),'pending':pending,'unresolved':len(unresolved)+len(waiting),
+                'rebuild_outcomes':outcomes,
                 'cooling_symbols':len(cooling),'rebuilt':rebuilt,'rebuild_pending':rebuild_pending,**counts,
                 'by_priority':{str(k):v for k,v in sorted(by_rank.items())},
                 'latest_session':latest.isoformat() if latest else None}

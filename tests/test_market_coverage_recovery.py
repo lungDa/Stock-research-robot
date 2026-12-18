@@ -319,3 +319,65 @@ def test_partial_merge_keeps_same_day_no_close_across_rounds():
     assert 'no_close' not in traded['_meta']
     full=merge_date_snapshot(again,{'2330':quote('2330'),'_meta':{'complete':True}},DAY)
     assert 'no_close' not in full['_meta']
+
+
+def tpex_report(day, rows, managed_date=None):
+    roc = f'{day.year - 1911}/{day.month:02d}/{day.day:02d}'
+    fields = ['代號', '名稱', '收盤', '漲跌']
+    return {'date': day.strftime('%Y%m%d'), 'stat': 'ok', 'tables': [
+        {'title': '上櫃股票行情', 'date': roc, 'totalCount': len(rows), 'fields': fields,
+         'data': [[c, 'N' + c, p, '+0.1'] for c, p in rows]},
+        {'title': '管理股票', 'date': managed_date or roc, 'totalCount': 1, 'fields': fields,
+         'data': [['5556', 'M', '12.00', '0']]}]}
+
+
+def test_real_dated_tpex_path_into_collect(monkeypatch, no_live_tpex_dated_report):
+    """HTTP payload -> parse_tpex_rows -> dated_tpex_snapshot -> ranking_snapshots
+    -> collect. Primary close wins on overlap; no-close rows are kept as
+    evidence; the managed-stock table is used only with the same date."""
+    from jobs import recommend
+    from app.providers import taiwan_official as provider, year_end_close as yc
+    from app.services.market_recommendations import collect
+    monkeypatch.setattr(provider, 'dated_tpex_snapshot', no_live_tpex_dated_report)
+    seed_registry(('2330',), ('6488', '7402', '5555', '5556', '8069'))
+    payloads = [tpex_report(DAY, [('6488', '999.00'), ('7402', '68.30'), ('5555', '---')])]
+    monkeypatch.setattr(yc, '_get_json', lambda url, params, session=None: payloads[0])
+    two = {'6488': quote('6488', close=500), '_meta': {'complete': False}}
+    monkeypatch.setattr(provider, 'snapshot', lambda m, **k: {'2330': quote('2330'), '_meta': {'complete': True}} if m == 'TW' else two)
+    snaps = recommend.ranking_snapshots(DAY)
+    assert snaps['TWO']['6488']['close'] == 500 and snaps['TWO']['7402']['close'] == 68.3
+    assert snaps['TWO']['5556']['close'] == 12.0
+    items, stats = collect(['6488.TWO', '7402.TWO', '5555.TWO', '5556.TWO', '8069.TWO'], snaps, DAY, 'public', time.monotonic() + 10)
+    assert stats['snapshot_quotes'] == 3
+    assert stats['missing_price_reasons'] == {'TWO:no_close_on_target': 1, 'TWO:absent_from_snapshot': 1}
+
+
+def test_dated_tpex_rejects_other_dates_and_does_not_cache_an_empty_day(monkeypatch, no_live_tpex_dated_report):
+    import pytest
+    from app.providers import year_end_close as yc
+    other = date(2026, 11, 26)
+    roc_other = f'{other.year - 1911}/{other.month:02d}/{other.day:02d}'
+    monkeypatch.setattr(yc, '_get_json', lambda url, params, session=None: tpex_report(DAY, [('7402', '68.30')], managed_date=roc_other))
+    with pytest.raises(ValueError):
+        no_live_tpex_dated_report(DAY)
+    put('official:dated_tpex_snapshot:' + str(DAY) + ':failure', {'until': 0})
+    empty = tpex_report(DAY, [])
+    empty['tables'][0]['totalCount'] = 0
+    empty['tables'][1]['data'] = []
+    monkeypatch.setattr(yc, '_get_json', lambda url, params, session=None: empty)
+    with pytest.raises(ValueError):
+        no_live_tpex_dated_report(DAY)    # not published yet: nothing cached
+    assert get('official:dated_tpex_snapshot:' + str(DAY)) is None
+    put('official:dated_tpex_snapshot:' + str(DAY) + ':failure', {'until': 0})
+    monkeypatch.setattr(yc, '_get_json', lambda url, params, session=None: tpex_report(DAY, [('7402', '68.30')]))
+    assert no_live_tpex_dated_report(DAY)['7402']['close'] == 68.3
+
+
+def test_complete_primary_replaces_stale_no_close_in_diagnostics(monkeypatch):
+    from jobs import recommend
+    from app.providers import taiwan_official as provider
+    from app.services.market_recommendations import missing_price_reason
+    put('recommendations:prices:TW:' + str(DAY), {'2330': quote('2330'), '_meta': {'complete': True, 'no_close': {'2412': str(DAY)}}})
+    monkeypatch.setattr(provider, 'snapshot', lambda m, **k: {'2330': quote('2330'), '_meta': {'complete': True}} if m == 'TW' else {'_meta': {}})
+    snaps = recommend.ranking_snapshots(DAY)
+    assert missing_price_reason(snaps['TW'], '2412', DAY, {'2412': {}}) == ('absent_from_snapshot', 'in_registry')

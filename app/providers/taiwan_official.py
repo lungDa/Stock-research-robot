@@ -225,12 +225,17 @@ def dated_tpex_snapshot(day):
 
     The whole-market openapi file also lists ~12,000 warrants (~5.3 MB) and
     TPEx often stalls mid-stream, so it can arrive cut short; this report is
-    the supplement, never an override. None-session days give no rows."""
-    from app.providers.year_end_close import fetch_day
+    the supplement, never an override. A report with no session yet (not
+    published, or a closed day) raises instead of caching an empty day, so a
+    later run can still fill it (the failure cooldown is 5 minutes)."""
+    from app.providers.year_end_close import TPEX_URL, _get_json, parse_tpex_rows
     def load():
-        closes=fetch_day('otc',day) or {}
-        out={code:{'date':day.isoformat(),'close':close,'name':code} for code,close in closes.items()}
-        out['_meta']={'complete':False,'source':'TPEX_DAILY_QUOTES'}
+        parsed=parse_tpex_rows(_get_json(TPEX_URL,{'date':day.strftime('%Y/%m/%d'),'id':'','response':'json'}),day)
+        if parsed is None:
+            raise ValueError('TPEx dated report has no session rows yet')
+        closes,names,no_close=parsed
+        out={code:{'date':day.isoformat(),'close':close,'name':names.get(code,code)} for code,close in closes.items()}
+        out['_meta']={'complete':False,'source':'TPEX_DAILY_QUOTES','no_close':{code:day.isoformat() for code in no_close}}
         return out
     return cached('dated_tpex_snapshot:'+day.isoformat(),86400,load)
 
