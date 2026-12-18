@@ -1,8 +1,11 @@
 name: Yuanta SPARK live quotes
 # Started on demand by the Render order card (workflow_dispatch from a token
-# that can only run workflows). Logs in once and stores intraday quotes for
-# the symbols the card asked for until 13:35 Taipei. Read-only: places no
-# orders. Prints counts only, because this repository's Actions logs are public.
+# that can only run workflows) or by trade-wake.yml. Logs in once and stores
+# intraday quotes for the symbols the card asked for until 13:35 Taipei. When
+# armed LINE-card orders need work today, the same login runs the order
+# executor; orders are sent only when the environment variable
+# YUANTA_SPARK_ALLOW_PROD_ORDERS is 'true'. Prints counts only, because this
+# repository's Actions logs are public; order details go to the owner's LINE.
 on:
   workflow_dispatch:
 permissions:
@@ -15,7 +18,7 @@ jobs:
     if: github.ref == 'refs/heads/main' && github.run_attempt == 1
     runs-on: ubuntu-24.04
     environment: YUANTA_SPARK
-    timeout-minutes: 330
+    timeout-minutes: 355
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -35,7 +38,7 @@ jobs:
           # The pinned digest makes the job stop when Yuanta ships a new SDK, so
           # each release is reviewed before it receives the credentials.
           SDK_URL: https://ys.yuanta.com.tw/quartet/api/YuantaSparkAPI_linux-x64_Python.zip
-          SDK_SHA256: 19e9db4f236dbcf8b1b69a52301cc3c4c56d645285697684c100746aac045853
+          SDK_SHA256: 55dcf83cd4d402c682cd536d9efe0ce017e9e71b17a42241497018bfa366da73
         run: |
           curl -fsSL --proto '=https' --max-filesize 314572800 -o "$RUNNER_TEMP/spark.zip" "$SDK_URL"
           sdk=$(python -I scripts/spark_unpack.py "$RUNNER_TEMP/spark.zip" "$SDK_SHA256" "$RUNNER_TEMP/spark-sdk")
@@ -43,7 +46,7 @@ jobs:
           # The SDK may try to replace its own DLLs on Open(); keep it read-only.
           chmod -R a-w "$RUNNER_TEMP/spark-sdk"
           echo "YUANTA_SPARK_SDK_DIR=$sdk" >> "$GITHUB_ENV"
-      - name: Watch quotes (read-only)
+      - name: Watch quotes and run armed LINE-card orders
         env:
           YUANTA_SPARK_ENV: ${{ vars.YUANTA_SPARK_ENV || 'PROD' }}
           YUANTA_SPARK_ACCOUNT: ${{ secrets.YUANTA_SPARK_ACCOUNT }}
@@ -51,4 +54,32 @@ jobs:
           YUANTA_SPARK_PFX_B64: ${{ secrets.YUANTA_SPARK_PFX_B64 }}
           YUANTA_SPARK_PFX_PASSWORD: ${{ secrets.YUANTA_SPARK_PFX_PASSWORD }}
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          YUANTA_SPARK_ALLOW_PROD_ORDERS: ${{ vars.YUANTA_SPARK_ALLOW_PROD_ORDERS }}
+          TRADE_SIGNING_KEY: ${{ secrets.TRADE_SIGNING_KEY }}
+          TRADE_OWNER_LINE_ID: ${{ secrets.TRADE_OWNER_LINE_ID }}
+          LINE_CHANNEL_ACCESS_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
+          SPARK_MAX_SHARES_PER_ORDER: ${{ vars.SPARK_MAX_SHARES_PER_ORDER }}
+          SPARK_MAX_NOTIONAL_PER_ORDER: ${{ vars.SPARK_MAX_NOTIONAL_PER_ORDER }}
+          SPARK_MAX_ORDERS_PER_DAY: ${{ vars.SPARK_MAX_ORDERS_PER_DAY }}
+          SPARK_MAX_NOTIONAL_PER_DAY: ${{ vars.SPARK_MAX_NOTIONAL_PER_DAY }}
         run: python -m jobs.spark_live
+  next-wake:
+    # Separate job without Yuanta credentials: hand over to trade-wake.yml, which
+    # checks the ledger and sleeps until the next session that has order work.
+    needs: watch
+    if: always() && github.ref == 'refs/heads/main' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    permissions:
+      actions: write
+    steps:
+      - name: Dispatch the next wake-up
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          code=$(curl -s -o /dev/null -w '%{http_code}' -X POST \
+            -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$REPO/actions/workflows/trade-wake.yml/dispatches" -d '{"ref":"main"}')
+          echo "dispatch status=$code"
+          test "$code" = "204"

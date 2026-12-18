@@ -51,7 +51,17 @@ def config():
     return {'liff_id': os.getenv('LIFF_ID', '').strip(),
             'owner': os.getenv('TRADE_OWNER_LINE_ID', '').strip(),
             'pin_hash': os.getenv('TRADE_PIN_HASH', '').strip(),
-            'max_notional': os.getenv('SPARK_MAX_NOTIONAL_PER_ORDER', '50000').strip()}
+            'max_notional': os.getenv('SPARK_MAX_NOTIONAL_PER_ORDER', '50000').strip(),
+            'max_shares': os.getenv('SPARK_MAX_SHARES_PER_ORDER', '1000').strip()}
+
+
+def live_orders_on():
+    """True when confirmed cards become real orders.
+
+    Needs TRADE_LIVE_ORDERS=true, a signing key and the token that wakes the executor.
+    """
+    return (os.getenv('TRADE_LIVE_ORDERS', '').strip() == 'true' and len(os.getenv('TRADE_SIGNING_KEY', '')) >= 32
+            and bool(os.getenv('GITHUB_DISPATCH_TOKEN', '').strip()))
 
 
 def ready(cfg=None):
@@ -598,12 +608,31 @@ def _form_fields(data):
     return {key: '' if data.get(key) is None else str(data[key])[:32] for key in FORM_FIELDS}
 
 
-def _build(data):
-    reference, _ = lookup(data.get('symbol'))
+def _max_shares():
     try:
-        return oi.build(data, reference, max_notional=_max_notional())
+        value = int(config()['max_shares'])
+    except ValueError:
+        value = 0
+    if value <= 0:
+        raise HTTPException(503, '下單上限設定錯誤')
+    return value
+
+
+def _build(data):
+    reference, quote = lookup(data.get('symbol'))
+    try:
+        intent = oi.build(data, reference, max_notional=_max_notional())
     except oi.IntentRejected as exc:
         raise HTTPException(422, exc.code)
+    # The executor checks each leg against the per-order share cap; refuse here what it would refuse.
+    if live_orders_on() and any(leg['shares'] > _max_shares() for leg in intent['legs']):
+        raise HTTPException(422, 'over_shares_per_order')
+    # Market for the broker's quote (watchlist); fingerprinted, so it is bound to the confirmation.
+    intent['market'] = 'TWO' if str((quote or {}).get('symbol', '')).upper().endswith('.TWO') else 'TW'
+    # The execution mode is part of what the owner confirms: a card previewed as "save only"
+    # can never be confirmed as a real order after the switch flips (the fingerprint changes).
+    intent['execution'] = 'live_v1' if live_orders_on() else 'save_only'
+    return intent
 
 
 @router.post('/preview')
@@ -611,10 +640,16 @@ async def preview(request: Request, authorization: str = Header(default='')):
     owner = owner_from(authorization)
     data = await body_json(request)
     intent = _build(data)
+    # The page shows the mode it was opened in; a page opened in another mode must be reopened,
+    # so what the owner reads is always what the server will do.
+    if data.get('execution') != intent['execution']:
+        raise HTTPException(409, '下單模式已變更，請關閉卡片重新開啟')
     nonce = secrets.token_urlsafe(32)
-    put('trade:confirm:' + digest(nonce), {'owner': owner, 'form': _form_fields(data), 'intent': intent,
-                                           'fingerprint': oi.fingerprint(intent),
-                                           'expires': time.time() + CONFIRM_SECONDS})
+    record = {'owner': owner, 'form': _form_fields(data), 'intent': intent, 'fingerprint': oi.fingerprint(intent),
+              'expires': time.time() + CONFIRM_SECONDS}
+    if intent['execution'] == 'live_v1':
+        record['mac'] = _confirm_mac(digest(nonce), record)  # A database writer cannot swap what was shown.
+    put('trade:confirm:' + digest(nonce), record)
     return {'intent': intent, 'confirm': nonce, 'expires_in': CONFIRM_SECONDS}
 
 
@@ -647,8 +682,16 @@ async def create_intent(request: Request, authorization: str = Header(default=''
         raise HTTPException(403, '下單密碼錯誤')  # The slot stays taken for PIN_WINDOW.
     release_lease(*slot)
     record = get('trade:confirm:' + digest(nonce), {})
+    intent_id = digest(nonce)[:20]
+    done = _already_armed(intent_id, owner, record)
+    if done is not None:
+        return done  # A retry of a confirmation that already armed: answer from the ledger, create nothing.
     if record.get('owner') != owner or record.get('expires', 0) < time.time() \
             or record.get('fingerprint') != oi.fingerprint(record.get('intent') or {}):
+        raise HTTPException(410, '確認已過期，請重新預覽')
+    from app.trading.live_ledger import same_mac
+    if (record.get('intent') or {}).get('execution') == 'live_v1' and not same_mac(
+            record.get('mac'), _confirm_mac(digest(nonce), record)):
         raise HTTPException(410, '確認已過期，請重新預覽')
     # Rebuild from the same form with today's session and reference: a new session,
     # a changed close or a changed cap all invalidate the confirmation.
@@ -658,15 +701,73 @@ async def create_intent(request: Request, authorization: str = Header(default=''
         raise HTTPException(410, '行情或交易日已變動，請重新預覽')
     if oi.fingerprint(current) != record['fingerprint']:
         raise HTTPException(410, '行情或交易日已變動，請重新預覽')
-    intent_id = digest(nonce)[:20]
-    stored = {'id': intent_id, 'owner': owner, 'status': 'pending_review', 'intent': record['intent'],
-              'fingerprint': record['fingerprint'], 'created_at': time.time(),
+    stored = {'id': intent_id, 'owner': owner, 'status': 'pending_review',
+              'intent': record['intent'], 'fingerprint': record['fingerprint'], 'created_at': time.time(),
               'valid_session': record['intent']['session'], 'expires_at': session_close(record['intent']['session'])}
-    if not claim('trade:intent:' + intent_id, stored):
-        existing = get('trade:intent:' + intent_id, {})
-        if existing.get('fingerprint') != record['fingerprint']:
-            raise HTTPException(409, '確認碼已使用')
-    return {'id': intent_id, 'status': 'pending_review'}
+    live = record['intent'].get('execution') == 'live_v1'
+    if live:
+        # The signed ledger row is the one authoritative record (the executor reads only the
+        # ledger); a retried confirmation finds the same row and creates nothing.
+        from app.trading import live_ledger
+        stored['status'] = 'armed'
+        if not live_ledger.create_intent(os.environ['TRADE_SIGNING_KEY'], intent_id, owner, record['intent']):
+            done = _already_armed(intent_id, owner, record)
+            if done is None:
+                raise HTTPException(409, '確認碼已使用')
+            return done
+        # The order is armed now. Waking the executor and the display copy are best effort:
+        # trade-wake.yml also has a daily schedule as a backstop, and the ledger is what counts.
+        for step in (wake_executor, lambda: claim('trade:intent:' + intent_id, stored)):
+            try:
+                step()
+            except Exception:
+                LOG.warning('trade intent follow-up failed step=%s', getattr(step, '__name__', 'claim'))
+    elif not claim('trade:intent:' + intent_id, stored) and \
+            get('trade:intent:' + intent_id, {}).get('fingerprint') != record['fingerprint']:
+        raise HTTPException(409, '確認碼已使用')
+    # Orders are sent later by the SPARK executor, never by this request.
+    return {'id': intent_id, 'status': 'armed' if live else 'pending_review', 'sent_to_broker': False,
+            'execution_status': 'scheduled' if live else 'saved_only', 'session': record['intent']['session']}
+
+
+def _confirm_mac(nonce_digest, record):
+    from app.trading import live_ledger
+    fields = {'n': nonce_digest, 'owner': record.get('owner'), 'form': record.get('form'),
+              'intent': record.get('intent'), 'fingerprint': record.get('fingerprint'),
+              'expires': repr(record.get('expires'))}
+    try:
+        key = live_ledger.current_key()
+    except RuntimeError:
+        raise HTTPException(503, '下單設定不完整')
+    return hmac.new(key.encode(), ('confirm' + live_ledger.canonical(fields)).encode(), hashlib.sha256).hexdigest()
+
+
+def _already_armed(intent_id, owner, record):
+    """The answer for a confirmation whose signed ledger row already exists, else None.
+
+    Read from the ledger row itself (signature checked), with its current state."""
+    if not os.environ.get('TRADE_SIGNING_KEY'):
+        return None
+    from app.trading import live_ledger
+    row = live_ledger.get_intent(intent_id)
+    if row is None:
+        return None
+    if row.owner != owner or not live_ledger.verify(live_ledger.current_key(), row):
+        raise HTTPException(409, '確認碼已使用')
+    if not live_ledger.intact(row) or live_ledger.manifest_problem():
+        raise HTTPException(409, '下單紀錄需要人工確認，請傳「查單」或到元大 App 確認')
+    payload = json.loads(row.payload)
+    scheduled = row.state in ('armed', 'active', 'holding')
+    return {'id': intent_id, 'status': row.state, 'sent_to_broker': False,
+            'execution_status': 'scheduled' if scheduled else 'ended', 'session': payload['session']}
+
+
+def wake_executor():
+    """Start trade-wake.yml, which starts the SPARK executor at 08:40 of the order's session."""
+    from app.services import spark_live
+    token = os.getenv('GITHUB_DISPATCH_TOKEN', '').strip()
+    spark_live._spawn(spark_live._dispatch, token, os.getenv('GITHUB_DISPATCH_REPO') or 'lungDa/Stock-research-robot',
+                      'trade-wake.yml')
 
 
 @router.get('/form', response_class=HTMLResponse)
@@ -675,7 +776,12 @@ def form():
     nonce = secrets.token_urlsafe(18)
     # ready() already limits LIFF_ID to [0-9A-Za-z-]; escaping '<' keeps the JSON inert in <script> anyway.
     liff_id = json.dumps(config()['liff_id']).replace('<', '\\u003c')
-    page = FORM_HTML.replace('__LIFF_ID__', liff_id).replace('__NONCE__', nonce)
+    live = live_orders_on()
+    note = ('正式下單：確認後會在指定交易日開盤後由系統向元大送出限價買單，沒買到的股數每天續掛；買到的隔一個交易日起每天掛賣單。'
+            if live else '測試階段：這張卡片只儲存下單條件，還沒接上元大自動送單，元大帳戶不會出現委託或成交。')
+    page = (FORM_HTML.replace('__LIFF_ID__', liff_id).replace('__NONCE__', nonce)
+            .replace('__LIVE__', 'true' if live else 'false').replace('__NOTE__', note)
+            .replace('__CONFIRM__', '確認下單' if live else '確認儲存（不會送單）'))
     return HTMLResponse(page, headers={
         'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer', 'X-Content-Type-Options': 'nosniff',
         'Content-Security-Policy': f"default-src 'none'; script-src 'nonce-{nonce}' https://static.line-scdn.net; "
@@ -696,8 +802,10 @@ input,select{width:100%;box-sizing:border-box;font-size:17px;padding:10px;border
 .quote{margin-top:8px;font-size:14px;color:#5b6270}.price{font-size:26px;font-weight:600;color:#1d2330}
 button{width:100%;margin-top:16px;font-size:17px;padding:12px;border:0;border-radius:10px;background:#06c755;color:#fff}
 button:disabled{background:#b8c0cc}.err{color:#c62828;font-size:14px;margin-top:8px;min-height:18px}
+.note{background:#fff4e5;color:#8a4b00;border-radius:10px;padding:10px;font-size:14px;margin-bottom:4px}
 .sum{background:#f1f8f4;border-radius:10px;padding:10px;font-size:14px;margin-top:12px;display:none}
 </style></head><body><div class="card">
+<div class="note" id="note">__NOTE__</div>
 <label for="code">股票代號</label><input id="code" inputmode="numeric" maxlength="7" placeholder="例如 2330" autocomplete="off">
 <div class="quote" id="quote">輸入代號後顯示股價</div>
 <div class="row"><div><label for="buy">下限買入價</label><input id="buy" inputmode="decimal"></div>
@@ -708,17 +816,17 @@ button:disabled{background:#b8c0cc}.err{color:#c62828;font-size:14px;margin-top:
 <button id="preview" disabled>預覽</button>
 <div class="sum" id="sum"></div>
 <div id="pinbox" style="display:none"><label for="pin">下單密碼</label><input id="pin" type="password" inputmode="numeric" maxlength="12" autocomplete="off">
-<button id="confirm">確認送出</button></div>
+<button id="confirm">__CONFIRM__</button></div>
 <div class="err" id="err"></div>
 </div>
 <script nonce="__NONCE__" src="https://static.line-scdn.net/liff/edge/2/sdk.js"></script>
 <script nonce="__NONCE__">
-const LIFF_ID=__LIFF_ID__;let session="",confirmToken="";
+const LIFF_ID=__LIFF_ID__;const LIVE=__LIVE__;let session="",confirmToken="";
 const $=id=>document.getElementById(id);
 const err=t=>{$("err").textContent=t||""};
 const CODES={sell_must_exceed_buy:"賣出價要高於買入價",sell_outside_band:"賣出價超出漲跌停範圍",invalid_gain_pct:"漲幅請填0.01到20之間的數字",off_tick_grid:"價格不符合升降單位",buy_outside_band:"買入價超出漲跌停範圍",
  invalid_price:"價格格式錯誤",quantity_too_small:"數量太少，換算不到1股",invalid_quantity:"數量格式錯誤",invalid_amount:"金額格式錯誤",
- over_notional_per_order:"超過單筆金額上限",invalid_symbol:"股票代號錯誤",unsupported_instrument:"不支援這類商品"};
+ over_notional_per_order:"超過單筆金額上限",over_shares_per_order:"超過單筆股數上限",invalid_symbol:"股票代號錯誤",unsupported_instrument:"不支援這類商品"};
 async function api(path,opt={}){opt.headers=Object.assign({"Content-Type":"application/json"},opt.headers||{});
  if(session)opt.headers.Authorization="Bearer "+session;
  // Reads time out (headers and body): 45 s for a full quote, which may compute on a cache miss, less for the live loop.
@@ -762,17 +870,19 @@ async function loadQuote(isAgain){clearTimeout(poll);if(isAgain!==true){polls=0;
   clearTimeout(liveT);$("quote").textContent=e.message}}
 $("preview").addEventListener("click",async()=>{err("");resetPreview();const seq=previewSeq;
  try{const d=await api("/trade/preview",{method:"POST",body:JSON.stringify({symbol:$("code").value.trim(),buy_price:$("buy").value.trim(),
-  sell_price:$("sell").value.trim(),sell_gain_pct:$("gain").value.trim(),quantity_mode:$("mode").value,quantity:$("qty").value.trim()})});if(seq!==previewSeq)return;
-  confirmToken=d.confirm;const i=d.intent;
+  sell_price:$("sell").value.trim(),sell_gain_pct:$("gain").value.trim(),quantity_mode:$("mode").value,quantity:$("qty").value.trim(),
+  execution:LIVE?"live_v1":"save_only"})});if(seq!==previewSeq)return;
+  const i=d.intent;if(i.execution!==(LIVE?"live_v1":"save_only")){err("下單模式已變更，請關閉卡片重新開啟");return}
+  confirmToken=d.confirm;
   const legs=i.legs.map(l=>(l.board==="regular"?"一般盤 ":"盤中零股 ")+l.shares+" 股").join("、");
-  $("sum").textContent=`${i.symbol} 跌到 ${i.buy_price} 才送買單，買 ${i.shares} 股（約 ${Number(i.notional).toLocaleString()} 元，${legs}），買進成交後，漲到 ${i.sell_price}${i.sell_gain_pct?`，或比成交均價漲 ${i.sell_gain_pct}%（以 ${i.buy_price} 成交約 ${i.gain_target_at_buy}）`:""}才送賣單，先到先賣。僅限 ${i.session} 當日有效。`;
+  $("sum").textContent=`儲存的條件：${i.symbol} 買進價 ${i.buy_price}，${i.shares} 股（約 ${Number(i.notional).toLocaleString()} 元，${legs}）；賣出價 ${i.sell_price}${i.sell_gain_pct?`，或比成交均價漲 ${i.sell_gain_pct}%（以 ${i.buy_price} 成交約 ${i.gain_target_at_buy}）`:""}；${LIVE?`${i.session} 起每個交易日開盤掛限價買單，沒買到的股數隔天續掛，直到買滿；買到的股數隔一個交易日起每天掛限價賣單，直到賣完。買賣都可以傳「取消 編號」停止。`:`適用 ${i.session}。測試階段只儲存條件，不會自動送單。`}`;
   $("sum").style.display="block";$("pinbox").style.display="block"}catch(e){if(seq===previewSeq)err(e.message)}});
 const FIELDS=["code","buy","sell","gain","mode","qty","preview","confirm"];
 function lock(on){for(const id of FIELDS)$(id).disabled=on}
 $("confirm").addEventListener("click",async()=>{err("");const token=confirmToken,pin=$("pin").value;$("pin").value="";
  if(!token){err("請先預覽");return}lock(true);  // No edits or new previews until this answer is in.
  try{const d=await api("/trade/intents",{method:"POST",body:JSON.stringify({confirm:token,pin:pin})});
-  confirmToken="";$("sum").textContent="已收到，待送出（編號 "+d.id+"）";$("pinbox").style.display="none"}
+  confirmToken="";$("sum").textContent=d.execution_status==="scheduled"?"已排定（編號 "+d.id.slice(0,8)+"）："+d.session+" 開盤後由系統送出買單（開盤前確認的在 09:00 送出；當天最晚 13:20 前補掛），沒成交的股數每個交易日續掛，直到買滿或傳「取消 編號」，送出與成交都會用 LINE 通知。":d.execution_status==="ended"?"這筆下單（編號 "+d.id.slice(0,8)+"）已結束或已取消，傳「查單」看狀態。":"已儲存下單條件（編號 "+d.id+"）。不會自動送單，元大帳戶不會有這筆委託。";$("pinbox").style.display="none"}
  catch(e){err(e.message)}finally{lock(false)}});
 start();
 </script></body></html>"""

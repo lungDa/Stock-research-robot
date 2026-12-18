@@ -57,7 +57,9 @@ def login(client, monkeypatch, prof=None):
     return {'Authorization': 'Bearer ' + r.json()['session']}
 
 
-FORM = {'symbol': '2330', 'buy_price': '940', 'sell_price': '990', 'quantity_mode': 'shares', 'quantity': '2350'}
+FORM = {'symbol': '2330', 'buy_price': '940', 'sell_price': '990', 'quantity_mode': 'shares', 'quantity': '2350',
+        'execution': 'save_only'}
+LIVE_FORM = {**FORM, 'execution': 'live_v1'}
 
 
 def test_not_configured_is_closed(monkeypatch):
@@ -100,10 +102,12 @@ def test_preview_and_intent_flow(client, monkeypatch):
     assert body['intent']['legs'] == [{'board': 'regular', 'shares': 2000}, {'board': 'odd', 'shares': 350}]
     r = client.post('/trade/intents', headers=headers, json={'confirm': body['confirm'], 'pin': PIN})
     assert r.status_code == 200 and r.json()['status'] == 'pending_review'
+    assert r.json()['sent_to_broker'] is False  # Nothing sends intents to Yuanta yet.
     stored = get('trade:intent:' + r.json()['id'])
     assert stored['intent']['shares'] == 2350 and stored['owner'] == OWNER
     again = client.post('/trade/intents', headers=headers, json={'confirm': body['confirm'], 'pin': PIN})
     assert again.json()['id'] == r.json()['id']  # Same confirmation is idempotent, no second intent.
+    assert again.json()['sent_to_broker'] is False
     bad = client.post('/trade/preview', headers=headers, json={**FORM, 'buy_price': '940.5'})
     assert bad.status_code == 422 and bad.json()['detail'] == 'off_tick_grid'
 
@@ -198,10 +202,11 @@ def test_changed_reference_invalidates_confirmation(client, monkeypatch):
     assert r.status_code == 410
 
 
-def test_sell_outside_band(client, monkeypatch):
+def test_sell_price_may_exceed_todays_band(client, monkeypatch):
+    # Sells start on a later session (owner, 2026-12-16): the sell price is not tied to today's band.
     headers = login(client, monkeypatch)
-    r = client.post('/trade/preview', headers=headers, json={**FORM, 'sell_price': '1050'})
-    assert r.status_code == 422 and r.json()['detail'] == 'sell_outside_band'
+    r = client.post('/trade/preview', headers=headers, json={**FORM, 'sell_price': '1050', 'quantity': '10'})
+    assert r.status_code == 200 and r.json()['intent']['sell_price'] == '1050.00'
 
 
 def test_session_rate_limit(client, monkeypatch):
@@ -230,6 +235,10 @@ def test_form_page_headers(client):
     assert r.text.count(f'nonce="{nonce}"') == 2 and '__NONCE__' not in r.text
     # Every form field resets the preview and PIN, and stale responses are dropped.
     assert 'resetPreview' in r.text and 'seq!==previewSeq' in r.text and 'seq!==quoteSeq' in r.text
+    # No order step exists yet: the page must not read as if an order was placed.
+    assert '還沒接上元大自動送單' in r.text and '確認儲存（不會送單）' in r.text and '確認送出' not in r.text
+    assert '才送買單' not in r.text and '才送賣單' not in r.text and '先到先賣' not in r.text
+    assert '待送出' not in r.text and '不會自動送單' in r.text and 'const LIVE=false' in r.text
 
 
 def test_bad_liff_id_keeps_form_closed(client, monkeypatch):
@@ -243,10 +252,14 @@ def test_pin_hash_roundtrip():
     assert not trade.pin_matches('123456', 'garbage')
 
 
-def test_line_order_command_only_for_owner(client):
+def test_line_order_command_only_for_owner(client, monkeypatch):
     from app.channels.commands import handle
-    assert handle(OWNER, '下單') == '開啟下單卡片：https://liff.line.me/1234567890-AbCdEfGh'
+    assert handle(OWNER, '下單') == '開啟下單卡片（測試階段：只儲存條件，不會送單）：https://liff.line.me/1234567890-AbCdEfGh'
     assert handle(OTHER, '下單') == '目前沒有開放下單。'
+    monkeypatch.setenv('TRADE_LIVE_ORDERS', 'true')
+    monkeypatch.setenv('TRADE_SIGNING_KEY', 's' * 40)
+    monkeypatch.setenv('GITHUB_DISPATCH_TOKEN', 'token')
+    assert handle(OWNER, '下單').startswith('開啟下單卡片（正式下單：確認後於指定交易日開盤後向元大送出委託）：https://liff.line.me/')
 
 
 def year_rows(days=200, until=date(2026, 12, 14)):
@@ -684,3 +697,106 @@ def test_light_live_endpoint(client, monkeypatch):
     assert client.get('/trade/live/23%2030', headers=headers).status_code == 400
     assert client.get('/trade/live/2330').status_code == 401
     assert client.get('/trade/quote/2330', headers=headers).json()['market'] == 'TW'
+
+
+def test_live_mode_arms_a_signed_order_and_wakes_the_executor(client, monkeypatch):
+    from app.services import spark_live
+    from app.trading import live_ledger
+    monkeypatch.setenv('TRADE_LIVE_ORDERS', 'true')
+    monkeypatch.setenv('TRADE_SIGNING_KEY', 's' * 40)
+    monkeypatch.setenv('SPARK_MAX_SHARES_PER_ORDER', '2000')
+    monkeypatch.setenv('GITHUB_DISPATCH_TOKEN', 'token')
+    spawned = []
+    monkeypatch.setattr(spark_live, '_spawn', lambda target, *args: spawned.append(args))
+    headers = login(client, monkeypatch)
+    page = client.get('/trade/form').text
+    assert 'const LIVE=true' in page and '確認下單' in page and '正式下單' in page
+    # A page still showing the save-only mode cannot preview a live order.
+    stale = client.post('/trade/preview', headers=headers, json=FORM)
+    assert stale.status_code == 409 and '重新開啟' in stale.json()['detail']
+    body = client.post('/trade/preview', headers=headers, json=LIVE_FORM).json()
+    assert body['intent']['market'] == 'TW'
+    r = client.post('/trade/intents', headers=headers, json={'confirm': body['confirm'], 'pin': PIN})
+    assert r.status_code == 200 and r.json()['execution_status'] == 'scheduled' and r.json()['sent_to_broker'] is False
+    row = live_ledger.get_intent(r.json()['id'])
+    assert row.state == 'armed' and live_ledger.verify('s' * 40, row) and row.owner == OWNER
+    assert spawned == [('token', 'lungDa/Stock-research-robot', 'trade-wake.yml')]
+    again = client.post('/trade/intents', headers=headers, json={'confirm': body['confirm'], 'pin': PIN})
+    assert again.json()['execution_status'] == 'scheduled' and len(spawned) == 1  # No second order, no second wake.
+    assert again.json()['id'] == r.json()['id']
+    # A retry after the confirmation expired still answers from the ledger (and sends nothing new).
+    from app.api import trade as trade_api
+    from app.db import get, put
+    key = 'trade:confirm:' + trade_api.digest(body['confirm'])
+    put(key, {**get(key), 'expires': 0})
+    late = client.post('/trade/intents', headers=headers, json={'confirm': body['confirm'], 'pin': PIN})
+    assert late.status_code == 200 and late.json()['execution_status'] == 'scheduled' and len(spawned) == 1
+    assert live_ledger.request_cancel(r.json()['id'], OWNER) == 'cancelled'
+    ended = client.post('/trade/intents', headers=headers, json={'confirm': body['confirm'], 'pin': PIN}).json()
+    assert ended['status'] == 'cancelled' and ended['execution_status'] == 'ended'
+    # A leg above the per-order share cap is refused at preview, before any confirmation.
+    monkeypatch.setenv('SPARK_MAX_SHARES_PER_ORDER', '1000')
+    r = client.post('/trade/preview', headers=headers, json=LIVE_FORM)
+    assert r.status_code == 422 and r.json()['detail'] == 'over_shares_per_order'
+
+
+def test_live_mode_needs_a_signing_key_and_wake_token(client, monkeypatch):
+    monkeypatch.setenv('TRADE_LIVE_ORDERS', 'true')
+    monkeypatch.delenv('TRADE_SIGNING_KEY', raising=False)
+    monkeypatch.setenv('GITHUB_DISPATCH_TOKEN', 'token')
+    assert 'const LIVE=false' in client.get('/trade/form').text
+    monkeypatch.setenv('TRADE_SIGNING_KEY', 's' * 40)
+    monkeypatch.delenv('GITHUB_DISPATCH_TOKEN')
+    assert 'const LIVE=false' in client.get('/trade/form').text
+
+
+def test_save_only_preview_cannot_be_confirmed_as_a_live_order(client, monkeypatch):
+    from app.services import spark_live
+    from app.trading import live_ledger
+    monkeypatch.setattr(spark_live, '_spawn', lambda *a: None)
+    headers = login(client, monkeypatch)
+    body = client.post('/trade/preview', headers=headers, json=FORM).json()
+    assert body['intent']['execution'] == 'save_only'
+    monkeypatch.setenv('TRADE_LIVE_ORDERS', 'true')  # Switched on while the card is open.
+    monkeypatch.setenv('TRADE_SIGNING_KEY', 's' * 40)
+    monkeypatch.setenv('GITHUB_DISPATCH_TOKEN', 'token')
+    monkeypatch.setenv('SPARK_MAX_SHARES_PER_ORDER', '2000')
+    r = client.post('/trade/intents', headers=headers, json={'confirm': body['confirm'], 'pin': PIN})
+    assert r.status_code == 410 and live_ledger.live_intents() == []
+
+
+def test_line_order_list_and_cancel(client, monkeypatch):
+    from app.channels.commands import handle
+    from app.trading import live_ledger
+    monkeypatch.setenv('TRADE_SIGNING_KEY', 's' * 40)
+    intent = {'symbol': '2330', 'buy_price': '940.00', 'sell_price': '990.00', 'shares': 10, 'session': '2026-12-16'}
+    live_ledger.create_intent('s' * 40, 'abcdef0123456789abcd', OWNER, intent)
+    assert handle(OTHER, '查單') == '目前沒有開放下單。'
+    assert 'abcdef01 2330' in handle(OWNER, '查單') and '待買進' in handle(OWNER, '查單')
+    assert handle(OWNER, '取消 99999999').startswith('找不到')
+    assert handle(OTHER, '取消 abcdef01') == '目前沒有開放下單。'
+    assert handle(OWNER, '取消 abcdef01') == '已取消，不會再送單。'
+    assert live_ledger.get_intent('abcdef0123456789abcd').state == 'cancelled'
+    assert handle(OWNER, '取消追蹤2330') != '已取消，不會再送單。'
+
+
+def test_swapped_live_confirmation_record_is_refused(client, monkeypatch):
+    from app.api import trade as trade_api
+    from app.db import get, put
+    from app.services import spark_live
+    from app.trading import live_ledger, order_intents as oi
+    monkeypatch.setenv('TRADE_LIVE_ORDERS', 'true')
+    monkeypatch.setenv('TRADE_SIGNING_KEY', 's' * 40)
+    monkeypatch.setenv('SPARK_MAX_SHARES_PER_ORDER', '2000')
+    monkeypatch.setenv('GITHUB_DISPATCH_TOKEN', 'token')
+    monkeypatch.setattr(spark_live, '_spawn', lambda *a: None)
+    headers = login(client, monkeypatch)
+    shown = client.post('/trade/preview', headers=headers, json=LIVE_FORM).json()
+    other = client.post('/trade/preview', headers=headers, json={**LIVE_FORM, 'quantity': '10'}).json()
+    # A database writer copies another internally consistent order into the shown confirmation.
+    key = 'trade:confirm:' + trade_api.digest(shown['confirm'])
+    swapped = get('trade:confirm:' + trade_api.digest(other['confirm']))
+    assert swapped['fingerprint'] == oi.fingerprint(swapped['intent'])
+    put(key, swapped)
+    r = client.post('/trade/intents', headers=headers, json={'confirm': shown['confirm'], 'pin': PIN})
+    assert r.status_code == 410 and live_ledger.live_intents() == []

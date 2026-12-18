@@ -173,8 +173,12 @@ def test_trusted_context_is_required():
 
 def test_production_needs_confirmed_contracts():
     rejected("unconfirmed_contract", request(), production=True)
-    rejected("unconfirmed_contract", request(), production=True, confirmed={"regular_qty_unit_lots"})
-    check(request(), production=True, confirmed=set(so.UNCONFIRMED))
+    check(request(), production=True, confirmed={"regular_qty_unit_lots"})
+    # Odd lots and cancels depend on no unconfirmed point; a quantity change needs both.
+    check(request(board="odd", shares=10), production=True)
+    change = request(action="change_qty", shares=1000, price=None, order_no="A1234", trade_date=TODAY)
+    rejected("unconfirmed_contract", change, production=True, confirmed={"regular_qty_unit_lots"}, orig=original())
+    check(change, production=True, confirmed=set(so.UNCONFIRMED), orig=original())
 
 
 def test_confirmation_text_and_ids():

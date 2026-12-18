@@ -1,3 +1,4 @@
+import json
 from datetime import datetime
 
 import pytest
@@ -121,14 +122,15 @@ class FakeSession:
                     'low': 99.0, 'ask': None, 'open': None, 'previous_close': 99.5} for s in symbols}, 0
 
 
-def run_job(start, *, steps=3, wants=None, heartbeat=None, trading_day=True, write=None, reserve=None):
+def run_job(start, *, steps=3, wants=None, heartbeat=None, trading_day=True, write=None, reserve=None,
+            needs_orders=lambda day: False, **extra):
     clock = {'t': start.timestamp()}
     store = {sl.WANT_KEY: wants if wants is not None else {'2330.TW': start.timestamp()},
              sl.HEARTBEAT_KEY: heartbeat or {}}
     writes = []
     sessions = []
 
-    def factory(settings, log_dir=None):
+    def factory(settings, log_dir=None, allow_orders=False):
         sessions.append(FakeSession(settings, log_dir))
         return sessions[-1]
 
@@ -147,7 +149,8 @@ def run_job(start, *, steps=3, wants=None, heartbeat=None, trading_day=True, wri
            'YUANTA_SPARK_PFX_PASSWORD': 'q', 'YUANTA_SPARK_SDK_DIR': '/tmp', 'YUANTA_SPARK_ENV': 'PROD'}
     result = job.run(env, session_factory=factory, clock=lambda: clock['t'], sleep=sleep,
                      read=lambda key, default=None: store.get(key, default), write=write or default_write,
-                     trading_day=trading_day, reserve=reserve or (lambda key, cap: True))
+                     trading_day=trading_day, reserve=reserve or (lambda key, cap: True),
+                     needs_orders=needs_orders, **extra)
     import os
     os.unlink(pfx.name)
     return result, writes, sessions
@@ -198,3 +201,87 @@ def test_job_stops_after_repeated_write_failures():
     result, _, _ = run_job(at(10, 0), steps=10 ** 6, write=flaky)
     assert result['state'] == 'failed' and result['error'] == 'store_unavailable'
     assert result['write_failures'] == job.MAX_WRITE_FAILURES
+
+
+class FakeExecutor:
+    def __init__(self, broker):
+        self.steps = []
+        from app.trading.live_executor import Counters
+        self.counters = Counters()
+
+    def step(self, local, mono):
+        self.steps.append(local)
+        self.counters.basket_shapes.update({'other5', 'equal'})
+
+    def settling_done(self, day):
+        return True
+
+
+def test_job_runs_executor_when_orders_are_due_even_without_quote_wants():
+    made, allow = [], []
+
+    def factory(broker):
+        made.append(FakeExecutor(broker))
+        return made[-1]
+    result, writes, sessions = run_job(at(9, 0), wants={}, needs_orders=lambda day: True, executor_factory=factory)
+    assert result['state'] == 'ok' and result['orders_due'] is True and result['orders_allowed'] is False
+    assert len(made) == 1 and len(made[0].steps) == result['polls']
+    assert result['orders']['sent'] == 0 and '2330' not in str(result)
+    assert result['orders']['basket_shapes'] == ['equal', 'other5']  # Labels only, JSON-safe.
+    json.dumps(result)
+
+
+def test_job_starts_executor_for_an_order_confirmed_mid_run():
+    made, due = [], {'v': False}
+    mono = {'t': 0.0}
+
+    def factory(broker):
+        made.append(FakeExecutor(broker))
+        return made[-1]
+
+    def monotonic():
+        mono['t'] += 30
+        return mono['t']
+
+    def needs(day):
+        return due['v']
+    result, writes, _ = run_job(at(10, 0), steps=6, needs_orders=needs, executor_factory=factory,
+                                monotonic=monotonic)
+    assert not made  # Nothing due at all.
+    due['v'] = True
+    mono['t'] = 0.0
+    calls = {'n': 0}
+
+    def later(day):
+        calls['n'] += 1
+        return calls['n'] > 1  # Not due at start, due at the first re-check.
+    result, writes, _ = run_job(at(10, 0), steps=6, needs_orders=later, executor_factory=factory,
+                                monotonic=monotonic)
+    assert len(made) == 1 and made[0].steps and result['orders_due'] is True
+
+
+def test_job_stops_after_repeated_executor_errors():
+    class Broken(FakeExecutor):
+        def step(self, local, mono):
+            raise ValueError('boom')
+    result, _, _ = run_job(at(10, 0), steps=10 ** 6, needs_orders=lambda day: True,
+                           executor_factory=lambda broker: Broken(broker))
+    assert result['state'] == 'failed' and result['error'] == 'executor_failed'
+    assert result['executor_errors'] == 5
+
+
+def test_executor_keeps_the_session_after_the_close_until_settled():
+    made = []
+
+    class Slow(FakeExecutor):
+        def settling_done(self, day):
+            return len(self.steps) >= 4
+
+    def factory(broker):
+        made.append(Slow(broker))
+        return made[-1]
+    result, writes, sessions = run_job(at(9, 0), steps=1, wants={}, needs_orders=lambda day: True,
+                                       executor_factory=factory)
+    assert result['state'] == 'ok' and len(made[0].steps) == 4
+    after = [w for w in writes[1:] if any(k.startswith(sl.QUOTE_PREFIX) for k in w)]
+    assert after == []  # No quote polling after the close.

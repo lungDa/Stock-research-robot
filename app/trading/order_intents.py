@@ -1,15 +1,12 @@
 """LINE order card: turn a filled form into a stored order intent. Sends nothing.
 
 The card asks for a symbol, a lower buy price, an upper sell price and a
-quantity in shares or in TWD. Both prices are triggers (owner's choice,
-2026-12-15): nothing is sent until the price falls to the buy price; then a
-limit buy at that price is sent. Only after shares fill, and the price rises to
-the sell price, a limit sell for the filled shares is sent. An optional gain
-percentage adds an OR condition (owner, 2026-12-15): the sell also fires once
-the price is that many percent above the average fill price, whichever comes
-first. Triggers are valid for the one target session. This module only
-validates and normalises; execution is a separate, later step that must check
-everything again with the broker's own data.
+quantity in shares or in TWD. Execution (app.trading.live_executor, owner's
+choices of 2026-12-16): on the target session a resting limit ROD buy at the
+buy price; from the next session on, every session, a resting limit ROD sell at
+min(sell price, gain% above the average fill) until sold or cancelled. This
+module only validates and normalises; execution checks everything again with
+the broker's own data.
 """
 from __future__ import annotations
 
@@ -26,7 +23,7 @@ LOT = 1000
 LIMIT_RATE = Decimal("0.10")
 CODE = re.compile(r"[0-9]{4,6}[A-Z]?")
 MAX_SHARES = 999_000
-VALIDATION_VERSION = 4
+VALIDATION_VERSION = 5
 
 
 class IntentRejected(ValueError):
@@ -127,11 +124,8 @@ def build(form, reference, *, max_notional):
             raise IntentRejected("off_tick_grid")
     if not down <= buy <= up:
         raise IntentRejected("buy_outside_band")
-    # The sell is placed after the buy fills, normally in the same session, so it
-    # must fit today's band too. Execution re-checks it against the broker's band
-    # for the day it is actually sent and holds it if it no longer fits.
-    if not down <= sell <= up:
-        raise IntentRejected("sell_outside_band")
+    # Sells start on a later session (owner, 2026-12-16), so the sell price is not
+    # tied to this session's band; execution skips a day whose limit-up is below it.
 
     mode = form.get("quantity_mode")
     if mode == "shares":

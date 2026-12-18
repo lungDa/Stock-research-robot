@@ -53,7 +53,6 @@ def test_amount_mode_rounds_down():
     (dict(buy_price="940.5"), "off_tick_grid"),
     (dict(sell_price="990.5"), "off_tick_grid"),
     (dict(buy_price="850"), "buy_outside_band"),
-    (dict(sell_price="1050"), "sell_outside_band"),
     (dict(buy_price="abc"), "invalid_price"),
     (dict(buy_price="NaN"), "invalid_price"),
     (dict(buy_price="-1"), "invalid_price"),
