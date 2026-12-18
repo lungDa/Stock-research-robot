@@ -6,7 +6,7 @@ on:
   # (workflow_dispatch only works once the file is on main). Remove before merge.
   push:
     branches: [claude/project-thread-fnkcf1]
-    paths: ['.github/workflows/day-trader-evidence.yml']
+    paths: ['.github/workflows/day-trader-evidence.yml', 'scripts/**']
   workflow_dispatch:
     inputs:
       months:
