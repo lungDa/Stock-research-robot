@@ -55,9 +55,21 @@ jobs:
           status=$?
           set -e
           echo "evidence exit code: $status (0 ready, 2 input blocked, 3 insufficient coverage, 4 evaluation blocked)"
+          echo "$status" > evidence-exit-code.txt
+          case "$status" in
+            0) label="研究證據達到描述性報告門檻（不代表策略有效）" ;;
+            2) label="輸入資料被阻擋" ;;
+            3) label="樣本外證據不足（未產出績效）" ;;
+            4) label="回測未完成" ;;
+            *) echo "unexpected evidence exit code $status"; exit 1 ;;
+          esac
+          if [ -n "$INPUT_MONTHS" ]; then label="$label；自訂月份＝探索性分析，不是事先固定的期間"; fi
+          {
+            echo "**執行結果：$label**（exit $status，commit ${GITHUB_SHA::7}，run ${GITHUB_RUN_ID}）"
+            echo
+          } >> "$GITHUB_STEP_SUMMARY"
           python -m scripts.summarize_cross_symbol_evidence evidence-report.json | tee evidence-summary.md
           cat evidence-summary.md >> "$GITHUB_STEP_SUMMARY"
-          echo "$status" > evidence-exit-code.txt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:

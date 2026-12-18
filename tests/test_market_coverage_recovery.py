@@ -52,7 +52,7 @@ def test_taiwan_partial_snapshot_supplemented_without_overwriting_primary(monkey
     from jobs import recommend
     from app.providers import taiwan_official as provider
     put('recommendations:prices:TW:'+str(DAY),{'2412':quote('2412'),'_meta':{'complete':True}})
-    monkeypatch.setattr(provider,'snapshot',lambda m:{'2330':quote('2330',close=110),'_meta':{'complete':False}} if m=='TW' else {})
+    monkeypatch.setattr(provider,'snapshot',lambda m,**k:{'2330':quote('2330',close=110),'_meta':{'complete':False}} if m=='TW' else {})
     monkeypatch.setattr(provider,'dated_tw_snapshot',lambda day:{'2330':quote('2330',close=100),'2303':quote('2303'),'_meta':{'complete':False}})
     rows=recommend.ranking_snapshots(DAY)['TW']
     assert rows['2330']['close']==110 and '2412' in rows and '2303' in rows

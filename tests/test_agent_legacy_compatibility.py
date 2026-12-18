@@ -52,7 +52,7 @@ def test_legacy_ranking_after_shadow(monkeypatch,slot,hour,minute):
     from app.day_trader import reporting
     from test_recommendations import item
     target="2026-11-09" if slot=="morning" else "2026-11-10"
-    monkeypatch.setattr(taiwan_official,"snapshot",lambda market:{"2412" if market=="TW" else "6488":{"date":target,"close":100,"name":"stock"},"_meta":{"complete":True}})
+    monkeypatch.setattr(taiwan_official,"snapshot",lambda market,**k:{"2412" if market=="TW" else "6488":{"date":target,"close":100,"name":"stock"},"_meta":{"complete":True}})
     def collect(*args):
         q,rows=item();q["date"]=target
         return [(q,rows)],{"universe":2,"stock_quotes":2}

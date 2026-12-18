@@ -12,7 +12,7 @@ import time
 from urllib.request import Request, urlopen
 
 from scripts.check_intraday_slippage import ARCHIVE_SHA256
-from scripts.prepare_twse_replay_inputs import _month
+from scripts.prepare_twse_replay_inputs import MAX_BATCH_REPORTS, _month
 
 ARCHIVE_URL = ("https://raw.githubusercontent.com/voidful/tw_stocker/"
                "facb2be933a312204f059428e4b7f6ed0a2aa822/data/{symbol}.csv")
@@ -68,6 +68,11 @@ def main(argv=None):
     args = parser.parse_args(argv)
     for period in args.months:
         _month(period)
+    # Refuse before spending minutes downloading what the importer would reject.
+    if len(set(args.months)) != len(args.months) or len(set(args.symbols)) != len(args.symbols):
+        parser.error("duplicate month or symbol")
+    if len(args.symbols) * len(args.months) > MAX_BATCH_REPORTS:
+        parser.error(f"more than {MAX_BATCH_REPORTS} monthly reports requested")
     print(json.dumps({"reports": len(fetch(args.out, args.symbols, args.months))}))
     return 0
 
