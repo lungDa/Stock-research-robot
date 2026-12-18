@@ -8,6 +8,12 @@ on:
         description: 'YYYY-MM list (space separated). Default = pre-registered window in docs/DAY_TRADER_INTEGRATION.md'
         required: false
         default: ''
+      window:
+        description: 'default = first pre-registered window; maximal = second pre-registered window (whole archive)'
+        required: false
+        default: 'default'
+        type: choice
+        options: [default, maximal]
 permissions:
   contents: read
 concurrency:
@@ -28,6 +34,19 @@ jobs:
         2025-01 2025-02 2025-03 2025-04 2025-05 2025-06
         2025-07 2025-08 2025-09 2025-10 2025-11 2025-12
         2026-01 2026-02 2026-03
+      # Second pre-registered window (2026-12-18, fixed before its run): the
+      # whole pinned archive, 2024-02 (archive starts 2024-02-15) to 2026-03,
+      # same three stocks, signal, exits, costs and gate. Reported separately
+      # as the last run of this design; it includes the 2024 May-June months
+      # already evaluated, so it is a maximal-coverage check, not new
+      # independent evidence.
+      MAXIMAL_MONTHS: >-
+        2024-02 2024-03 2024-04 2024-05 2024-06
+        2024-07 2024-08 2024-09 2024-10 2024-11 2024-12
+        2025-01 2025-02 2025-03 2025-04 2025-05 2025-06
+        2025-07 2025-08 2025-09 2025-10 2025-11 2025-12
+        2026-01 2026-02 2026-03
+      WINDOW: ${{ inputs.window }}
       INPUT_MONTHS: ${{ inputs.months }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -40,7 +59,9 @@ jobs:
       - name: Download pinned archives and TWSE monthly reports
         timeout-minutes: 15
         run: |
-          months="${INPUT_MONTHS:-$DEFAULT_MONTHS}"
+          preset="$DEFAULT_MONTHS"
+          if [ "$WINDOW" = "maximal" ]; then preset="$MAXIMAL_MONTHS"; fi
+          months="${INPUT_MONTHS:-$preset}"
           echo "MONTHS=$months" >> "$GITHUB_ENV"
           python -m scripts.fetch_twse_evidence_inputs ./evidence-data --symbols $SYMBOLS --months $months
       - name: Import and verify monthly reports

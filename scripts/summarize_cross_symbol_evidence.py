@@ -147,7 +147,9 @@ def render_summary(report):
             passes = folds >= min_folds and trades >= min_trades
             all_pass = all_pass and passes
             state = "達門檻" if passes else "未達門檻"
-            lines.append(f"- {symbol}：{folds} 個窗口、{trades} 筆交易（{state}）")
+            ceiling = row.get("matched_test_trades_upper_bound")
+            extra = (f"；含棄權窗口的訊號上限 {ceiling} 筆" if type(ceiling) is int and ceiling >= trades else "")
+            lines.append(f"- {symbol}：{folds} 個窗口、{trades} 筆交易（{state}{extra}）")
         if all_pass != (status == "descriptive_report_ready"):
             raise ValueError("evidence status does not match stock coverage")
     return "\n".join(lines) + "\n"
