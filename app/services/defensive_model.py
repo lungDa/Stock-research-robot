@@ -1,6 +1,6 @@
 """Point-in-time calculations for downside research on verified price series."""
 from bisect import bisect_right
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import isfinite
 
 import pandas as pd
@@ -20,6 +20,7 @@ BENCHMARK_WEIGHTS = {
     'sox': .15,
 }
 LOOKBACK_YEARS = (1, 3, 5)
+DRAWDOWN_TOLERANCE = 1e-12  # 1 - 0.9 is 0.0999...98 in floating point
 HOLDING_SESSIONS = (10, 20, 30)
 
 
@@ -135,12 +136,15 @@ class BacktestRiskPolicy:
                 type(self.max_consecutive_losses) is not int or self.max_consecutive_losses < 1):
             raise ValueError('max_consecutive_losses must be a positive integer')
         if self.max_drawdown_pct is not None and not (
-                isfinite(self.max_drawdown_pct) and 0 < self.max_drawdown_pct < 1):
+                isinstance(self.max_drawdown_pct, (int, float)) and not isinstance(self.max_drawdown_pct, bool)
+                and isfinite(self.max_drawdown_pct) and 0 < self.max_drawdown_pct < 1):
             raise ValueError('max_drawdown_pct must be between 0 and 1')
         if type(self.cooldown_sessions) is not int or self.cooldown_sessions < 1:
             raise ValueError('cooldown_sessions must be a positive integer')
-        if self.slippage_bps not in SLIPPAGE_BPS:
+        if type(self.slippage_bps) is not int or self.slippage_bps not in SLIPPAGE_BPS:
             raise ValueError('unsupported slippage')
+        if self.max_drawdown_pct is not None:
+            object.__setattr__(self, 'max_drawdown_pct', float(self.max_drawdown_pct))
 
     def describe(self):
         return {'max_consecutive_losses': self.max_consecutive_losses,
@@ -181,7 +185,7 @@ def backtest(adjusted_opens, signals, as_of, years, holding_sessions, *,
             if position < len(prices) and not pd.isna(prices.iloc[position]):
                 (exits if action == 'exit' else reductions).append(position)
     equity = peak = 1.0
-    streak = triggers = blocked = paused = 0
+    streak = triggers = blocked = paused = unpriced = 0
     blocked_until = -1
     for available_at, signal in sorted(signals.items()):
         if not start <= available_at <= as_of or signal['action'] != 'buy':
@@ -204,8 +208,10 @@ def backtest(adjusted_opens, signals, as_of, years, holding_sessions, *,
             if reduction < len(reductions) and reductions[reduction] < exit_:
                 reduced = reductions[reduction]
         if exit_ >= len(prices) or pd.isna(prices.iloc[exit_]):
-            if management is not None:
-                last_exit = exit_
+            # The position would still be held until its planned exit, so no other entry may
+            # start before it; skipping the trade must not free earlier sessions (look-ahead).
+            last_exit = exit_
+            unpriced += 1
             continue
         exit_price = prices.iloc[exit_]
         legs = ((float(exit_price), 1.0),) if reduced is None else (
@@ -238,7 +244,8 @@ def backtest(adjusted_opens, signals, as_of, years, holding_sessions, *,
             peak = max(peak, equity)
             streak = streak + 1 if result < 0 else 0
             if ((policy.max_consecutive_losses is not None and streak >= policy.max_consecutive_losses)
-                    or (policy.max_drawdown_pct is not None and 1 - equity / peak >= policy.max_drawdown_pct)):
+                    or (policy.max_drawdown_pct is not None
+                        and 1 - equity / peak >= policy.max_drawdown_pct - DRAWDOWN_TOLERANCE)):
                 triggers += 1
                 blocked_until = int(exit_) + policy.cooldown_sessions
                 paused += int(max(0, min(blocked_until, len(prices) - 1) - exit_))
@@ -251,6 +258,7 @@ def backtest(adjusted_opens, signals, as_of, years, holding_sessions, *,
         'benchmarks': {key: _performance([trade for trade in trades if trade['benchmark'] == key])
                        for key in (*BENCHMARK_WEIGHTS, 'combined')},
         'stats': summarize_returns([trade['return'] for trade in trades]),
+        'unpriced_exits': unpriced,
         'limitations': ['報酬（return）未計入交易稅、手續費、滑價與流動性限制', '績效以單一標的依序成交計算'],
     }
     if asset_type is not None:
@@ -284,15 +292,17 @@ DEFAULT_RISK_POLICIES = {
 
 
 def compare_risk_policies(adjusted_opens, signals, as_of, years, holding_sessions, *,
-                          asset_type, allow_missing_opens=False, management=None, policies=None):
-    """Re-run the backtest under each research policy; statistics only, no trade lists."""
+                          asset_type, allow_missing_opens=False, management=None, policies=None,
+                          slippage_bps=5):
+    """Re-run the backtest under each research policy at one slippage; statistics only."""
     policies = DEFAULT_RISK_POLICIES if policies is None else policies
+    policies = {name: replace(policy, slippage_bps=slippage_bps) for name, policy in policies.items()}
     args = dict(allow_missing_opens=allow_missing_opens, management=management, asset_type=asset_type)
     out = {}
     for name, policy in {'none': None, **policies}.items():
         trial = backtest(adjusted_opens, signals, as_of, years, holding_sessions, policy=policy, **args)
-        bps = str(policy.slippage_bps if policy is not None else 5)
-        out[name] = {'net': trial['net_summary_by_slippage_bps'][bps], 'slippage_bps': int(bps),
+        out[name] = {'net': trial['net_summary_by_slippage_bps'][str(slippage_bps)],
+                     'slippage_bps': slippage_bps,
                      **({'policy': trial['risk_policy']} if policy is not None else {})}
     return out
 

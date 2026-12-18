@@ -283,7 +283,7 @@ def render_swing(api, personal):
                    '逐筆最大回撤以每筆出場後的累積淨值計算，不含持有期間的浮動虧損。')
     policy_table = result.get('risk_policy_comparison', {}).get('managed' if managed else 'fixed', {}).get(str(years))
     if policy_table:
-        with st.expander('風控規則對照（研究用，不影響實單）'):
+        with st.expander('風控規則對照（研究用，不影響實單；固定每邊 5 bps）'):
             names = {'none': '不設風控', 'consecutive_losses': '連虧 3 筆暫停 20 日',
                      'drawdown': '回撤 10% 暫停 20 日', 'both': '兩者皆用'}
             st.dataframe([

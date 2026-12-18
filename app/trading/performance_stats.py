@@ -59,6 +59,8 @@ def summarize_returns(returns):
         equity *= 1 + value
         peak = max(peak, equity)
         max_dd = max(max_dd, 1 - equity / peak if peak > 0 else 1.0)
+    if not all(isfinite(v) for v in (equity, peak, gains, lost)):
+        raise ValueError("return series overflowed")
     longest, current = loss_streaks(values)
     return {
         "trades": n,
@@ -108,6 +110,8 @@ def summarize_realized_pnl(events):
     trade_longest, trade_current = loss_streaks(trades) if exact else (None, None)
     q = Decimal("0.01")
     return {
+        "aggregation_basis": "counts_per_event_drawdown_and_exit_streaks_per_exit_time",
+        "exit_times": len(ordered),
         "trades": n,
         "wins": len(wins),
         "losses": len(losses),

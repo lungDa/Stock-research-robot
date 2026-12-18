@@ -68,12 +68,22 @@ def regime_at(index_rows, sessions, signal_at, *, strict=True, key=INDEX_KEY):
                 return None
         return float(value)
 
+    def not_yet_published(date):
+        # A valid close that was only observed after the signal (strict mode). Missing or
+        # damaged rows are not this case: they give 'unknown'.
+        row = index_rows.get(date)
+        if not strict or not isinstance(row, dict):
+            return False
+        value = (row.get("closes") or {}).get(key)
+        observed = _observed(row)
+        return (type(value) in (int, float) and isfinite(value) and value > 0
+                and observed is not None and observed > signal_at)
+
     last = bisect_right(sessions, day) - 1
-    # The signal day's own close may be published after the signal; then end one session earlier.
-    for end in (last, last - 1):
-        if end >= NEEDED - 1 and close(sessions[end]) is not None:
-            break
-    else:
+    end = last
+    if 0 <= last and sessions[last] == day and not_yet_published(day):
+        end = last - 1  # The signal day's close came out after the signal: end one session earlier.
+    if end < NEEDED - 1:
         return "unknown"
     values = [close(date) for date in sessions[end - NEEDED + 1:end + 1]]
     if any(value is None for value in values):

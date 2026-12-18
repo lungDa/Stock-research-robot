@@ -151,3 +151,56 @@ def test_policy_result_is_plain_json():
                      policy=BacktestRiskPolicy(max_consecutive_losses=1))
     json.dumps(trial['risk_policy'], allow_nan=False)
     json.dumps(trial['net_summary_by_slippage_bps'], allow_nan=False)
+
+
+def test_missing_exit_open_still_occupies_the_position():
+    import numpy as np
+    from app.services.defensive_model import backtest
+    values = [100.] * 40
+    values[11] = np.nan  # planned exit of the first trade (entry 1 + 10)
+    prices = _series(values)
+    signals = {**_signal(prices, 0), **_signal(prices, 3)}
+    trial = backtest(prices, signals, prices.index[-1], 1, 10, allow_missing_opens=True, asset_type='STOCK')
+    assert trial['trades'] == [] and trial['unpriced_exits'] == 1
+
+
+def test_cooldown_boundary_is_exact():
+    from app.services.defensive_model import BacktestRiskPolicy, backtest
+    values = [100.] * 11 + [90.] + [90.] * 60
+    prices = _series(values)
+    signals = {}
+    for i in range(0, 50):
+        signals.update(_signal(prices, i))
+    policy = BacktestRiskPolicy(max_consecutive_losses=1, cooldown_sessions=5)
+    trial = backtest(prices, signals, prices.index[-1], 1, 10, asset_type='STOCK', policy=policy)
+    first, second = trial['trades'][:2]
+    exit_index = list(prices.index.map(lambda t: t.isoformat())).index(first['exit'])
+    entry_index = list(prices.index.map(lambda t: t.isoformat())).index(second['entry'])
+    assert entry_index == exit_index + 6  # blocked on exit+1 .. exit+5, open on exit+6
+
+
+def test_drawdown_trigger_at_exact_threshold_and_rearm():
+    from app.services.defensive_model import BacktestRiskPolicy, backtest
+    from app.trading.return_costs import ExitLeg, proportional_net_return
+    # One trade loses; pick the threshold equal to its net loss so it must trigger.
+    values = [100.] * 11 + [90.] * 80
+    prices = _series(values)
+    loss = -proportional_net_return(100., (ExitLeg(90., 1.),), asset_type='STOCK', slippage_bps=5)
+    signals = {}
+    for i in range(0, 70):
+        signals.update(_signal(prices, i))
+    policy = BacktestRiskPolicy(max_drawdown_pct=loss, cooldown_sessions=3)
+    trial = backtest(prices, signals, prices.index[-1], 1, 10, asset_type='STOCK', policy=policy)
+    # Later flat trades lose only costs; after re-arming they do not re-trigger on the old loss.
+    assert trial['risk_policy']['triggers'] == 1
+
+
+def test_policy_rejects_non_native_numbers():
+    import numpy as np
+    import pytest
+    from app.services.defensive_model import BacktestRiskPolicy
+    for kwargs in ({'max_consecutive_losses': 2, 'slippage_bps': 5.0},
+                   {'max_consecutive_losses': np.int64(2)}, {'max_drawdown_pct': '0.1'}):
+        with pytest.raises(ValueError):
+            BacktestRiskPolicy(**kwargs)
+    assert type(BacktestRiskPolicy(max_drawdown_pct=np.float64(.1)).max_drawdown_pct) is float

@@ -40,7 +40,7 @@ def test_partial_sell_is_realized_but_not_a_closed_trade():
             order('b1', 'sell', '2026-12-02', 1000, 55, 400, 22000)]
     report = build_live_performance([intent('b1', state='holding')], rows, owner=OWNER)
     assert report['closed_trades']['trades'] == 0
-    assert report['realized_by_session']['trades'] == 1
+    assert report['realized_events']['trades'] == 1
     assert report['open_positions']['2330']['shares'] == 600
     assert report['execution']['sell']['aggregate_fill_ratio'] == pytest.approx(0.4)
 
@@ -48,7 +48,7 @@ def test_partial_sell_is_realized_but_not_a_closed_trade():
 def test_not_filled_and_other_owner_are_not_trades():
     rows = [order('c1', 'buy', '2026-12-01', 1000, 50, 0, 0), order('d1', 'buy', '2026-12-01', 1000, 50, 1000, 50000)]
     report = build_live_performance([intent('c1'), intent('d1', owner='Uother')], rows, owner=OWNER)
-    assert report['closed_trades']['trades'] == 0 and report['realized_by_session']['trades'] == 0
+    assert report['closed_trades']['trades'] == 0 and report['realized_events']['trades'] == 0
     assert report['execution']['buy']['filled_orders'] == 0
     assert report['execution']['buy']['aggregate_fill_ratio'] == 0.0
 
@@ -87,7 +87,7 @@ def test_moving_average_cost_across_days():
             order('m1', 'buy', '2026-12-02', 1000, 90, 500, 45000),
             order('m1', 'sell', '2026-12-03', 1000, 100, 1000, 100000)]
     report = build_live_performance([intent('m1', shares=1500)], rows, owner=OWNER)
-    assert report['realized_by_session']['trades'] == 2
+    assert report['realized_events']['trades'] == 2
     assert report['closed_trades']['trades'] == 1
     assert report['open_positions'] == {}
     assert report['execution']['intent_buy_completion'] == pytest.approx(1.0)
@@ -99,3 +99,72 @@ def test_integrity_failure_returns_no_numbers(monkeypatch):
     monkeypatch.setattr(live_ledger, 'snapshot', lambda: ('row_changed', {}, []))
     assert read_live_performance(OWNER) == {'status': 'integrity_error', 'reason': 'row_changed',
                                             'scope': 'system_orders_settled_fills_estimated_fees'}
+
+
+def test_completion_counts_unfilled_intents_once():
+    rows = [order('n1', 'buy', '2026-12-01', 1000, 50, 1000, 50000),
+            order('n2', 'buy', '2026-12-01', 1000, 50, 0, 0),
+            order('n2', 'buy', '2026-12-02', 1000, 50, 0, 0),
+            order('n3', 'buy', '2026-12-01', 1000, 50, 500, 25000)]
+    report = build_live_performance([intent('n1', state='holding'), intent('n2', state='active'),
+                                     intent('n3', state='holding')], rows, owner=OWNER)
+    assert report['execution']['intent_buy_completion'] == pytest.approx(0.5)
+    assert report['execution']['buy']['aggregate_fill_ratio'] == pytest.approx(1500 / 4000)
+
+
+def test_anomalous_intent_contributes_nothing():
+    oversold = [order('p1', 'sell', '2026-12-01', 100, 50, 100, 5000)]
+    report = build_live_performance([intent('p1')], oversold, owner=OWNER)
+    assert report['anomalies'] == [{'intent': 'p1', 'code': 'sold_more_than_held'}]
+    assert report['execution']['sell'] == {'filled_orders': 0, 'value_weighted_improvement_bps': None,
+                                           'aggregate_fill_ratio': None}
+    assert report['execution']['intent_buy_completion'] is None
+
+
+@pytest.mark.parametrize('payload,code', [
+    (json.dumps([1]), 'payload_not_object'), (json.dumps({'symbol': '2330', 'shares': 1}), 'payload_kind'),
+    (json.dumps({'symbol': '2330', 'kind': 'BOND', 'shares': 1}), 'payload_kind'),
+    (json.dumps({'kind': 'STOCK', 'shares': 1}), 'payload_symbol'), ('{', 'payload_unreadable')])
+def test_bad_payloads_are_isolated(payload, code):
+    good = intent('q2', state='holding')
+    bad = Row(id='q1', owner=OWNER, state='done', payload=payload)
+    rows = [order('q1', 'buy', '2026-12-01', 100, 50, 100, 5000), order('q2', 'buy', '2026-12-01', 100, 50, 100, 5000)]
+    report = build_live_performance([bad, good], rows, owner=OWNER)
+    assert report['anomalies'] == [{'intent': 'q1', 'code': code}]
+    assert report['open_positions']['2330']['shares'] == 100
+
+
+def test_bad_orders_are_isolated():
+    cases = {
+        'r1': (order('r1', 'hold', '2026-12-01', 100, 50, 0, 0), 'order_side_or_state'),
+        'r2': (order('r2', 'sell', '2026-12-01', 100, 0, 0, 0), 'order_price_or_shares'),
+        'r3': (order('r3', 'buy', 'yesterday', 100, 50, 0, 0), 'order_date'),
+        'r4': (order('r4', 'buy', '2026-12-01', 2000, 50, 2000, 100000), 'bought_more_than_intended'),
+    }
+    mismatched = order('r5', 'buy', '2026-12-01', 100, 50, 100, 5000)
+    mismatched.symbol = '2317'
+    report = build_live_performance([intent(k) for k in [*cases, 'r5']], [o for o, _ in cases.values()] + [mismatched],
+                                    owner=OWNER)
+    assert {a['intent']: a['code'] for a in report['anomalies']} == {
+        **{k: code for k, (_, code) in cases.items()}, 'r5': 'order_symbol_mismatch'}
+
+
+def test_moving_average_cost_exact_amounts():
+    rows = [order('s1', 'buy', '2026-12-01', 1000, 100, 1000, 100000),
+            order('s1', 'sell', '2026-12-02', 1000, 110, 500, 55000),
+            order('s1', 'buy', '2026-12-02', 1000, 90, 500, 45000),
+            order('s1', 'sell', '2026-12-03', 1000, 100, 1000, 100000)]
+    report = build_live_performance([intent('s1', shares=1500)], rows, owner=OWNER)
+    # Day 1 cost 100,000 + 143. Day 2 sells half: 55,000 - 78 - 165 - 50,071.5 = 4,685.5;
+    # then buys 45,000 + 64 -> 500 + 500 shares cost 50,071.5 + 45,064. Day 3: 100,000 - 143 - 300 - 95,135.5.
+    assert report['realized_events']['net_twd'] == str(Decimal('4685.5') + Decimal('4421.5'))
+    assert report['closed_trades']['net_twd'] == '9107.0'
+
+
+def test_same_session_events_report_their_basis():
+    rows = [order('t1', 'buy', '2026-12-01', 100, 50, 100, 5000), order('t1', 'sell', '2026-12-02', 100, 60, 100, 6000),
+            order('t2', 'buy', '2026-12-01', 100, 50, 100, 5000), order('t2', 'sell', '2026-12-02', 100, 50, 100, 5000)]
+    report = build_live_performance([intent('t1', shares=100), intent('t2', shares=100)], rows, owner=OWNER)
+    events = report['realized_events']
+    assert events['trades'] == 2 and events['exit_times'] == 1 and events['wins'] == 1 and events['losses'] == 1
+    assert events['max_consecutive_losses'] is None

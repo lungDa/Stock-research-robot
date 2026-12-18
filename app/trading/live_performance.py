@@ -13,23 +13,21 @@ MAC-verified snapshot and returns no numbers when the ledger fails verification.
 import json
 from collections import defaultdict
 from datetime import date, datetime, time
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation
 
 from app.services.freshness import TAIPEI
-from app.trading.fee_model import DEFAULT_MINIMUM_FEE, ETF_SELL_TAX, STANDARD_BROKER_RATE, STOCK_SELL_TAX
+from app.trading.fee_model import fees_for_gross
 from app.trading.performance_stats import RealizedEvent, summarize_realized_pnl
 
 OPEN_STATES = ("submitting", "accepted", "unknown")
+ORDER_STATES = OPEN_STATES + ("rejected", "closed")
+KINDS = ("STOCK", "ETF")
 SCOPE = "system_orders_settled_fills_estimated_fees"
 
 
 def estimated_fees(gross, side, kind):
     """(broker fee, tax) on one order's filled value: standard rate, 20 TWD minimum, whole TWD."""
-    one = Decimal("1")
-    broker = max(DEFAULT_MINIMUM_FEE, (gross * STANDARD_BROKER_RATE).quantize(one, rounding=ROUND_HALF_UP))
-    rate = ETF_SELL_TAX if kind == "ETF" else STOCK_SELL_TAX
-    tax = (gross * rate).quantize(one, rounding=ROUND_HALF_UP) if side == "sell" else Decimal(0)
-    return broker, tax
+    return fees_for_gross(gross, side.upper(), kind)
 
 
 def _dec(value):
@@ -44,7 +42,30 @@ def _session_close(day):
     return datetime.combine(date.fromisoformat(day), time(13, 30), TAIPEI)
 
 
-def _order_problem(o):
+def _intent_problem(intent):
+    if not isinstance(intent, dict):
+        return "payload_not_object"
+    if not isinstance(intent.get("symbol"), str) or not intent["symbol"]:
+        return "payload_symbol"
+    if intent.get("kind") not in KINDS:
+        return "payload_kind"
+    if type(intent.get("shares")) is not int or intent["shares"] <= 0:
+        return "payload_shares"
+    return ""
+
+
+def _order_problem(o, symbol):
+    if o.side not in ("buy", "sell") or o.state not in ORDER_STATES:
+        return "order_side_or_state"
+    if o.symbol and o.symbol != symbol:
+        return "order_symbol_mismatch"
+    try:
+        date.fromisoformat(o.trade_date)
+    except (TypeError, ValueError):
+        return "order_date"
+    price = _dec(o.price)
+    if price is None or price <= 0 or type(o.shares) is not int or o.shares <= 0:
+        return "order_price_or_shares"
     value = _dec(o.filled_value)
     if type(o.filled) is not int or o.filled < 0 or o.filled > o.shares or value is None or value < 0:
         return "fill_out_of_range"
@@ -53,10 +74,9 @@ def _order_problem(o):
     if o.state == "rejected" and o.filled:
         return "rejected_with_fill"
     if o.filled:
-        price = _dec(o.price)
         avg = value / o.filled
         # A limit order fills at or better than its limit (small tolerance for rounding).
-        if price is None or (o.side == "buy" and avg > price * Decimal("1.0001")) or (
+        if (o.side == "buy" and avg > price * Decimal("1.0001")) or (
                 o.side == "sell" and avg < price * Decimal("0.9999")):
             return "fill_beyond_limit"
     return ""
@@ -64,13 +84,13 @@ def _order_problem(o):
 
 def _improvement_bps(side, limit, avg):
     diff = (limit - avg) if side == "buy" else (avg - limit)
-    return float(diff / limit * 10000)
+    return diff / limit * 10000
 
 
 def _intent_ledger(intent, orders):
-    """Walk one intent's settled fills by date. Returns its realized events and open position."""
-    kind = intent.get("kind", "STOCK")
-    shares_held = 0
+    """Walk one intent's settled fills by date. Returns (book, problem)."""
+    kind = intent["kind"]
+    shares_held = bought = 0
     cost_held = Decimal(0)
     events = []
     for day in sorted({o.trade_date for o in orders}):
@@ -95,11 +115,18 @@ def _intent_ledger(intent, orders):
             broker, _ = estimated_fees(gross, "buy", kind)
             cost_held += gross + broker
             shares_held += o.filled
-    return {"events": events, "shares": shares_held, "cost": cost_held}, ""
+            bought += o.filled
+    if bought > intent["shares"]:
+        return None, "bought_more_than_intended"
+    return {"events": events, "shares": shares_held, "cost": cost_held, "bought": bought}, ""
 
 
 def build_live_performance(intents, orders, *, owner, sectors=None):
-    """intents: rows with id, owner, payload (JSON), state; orders: rows of live_orders."""
+    """intents: rows with id, owner, payload (JSON), state; orders: rows of live_orders.
+
+    Every intent is validated and its book rebuilt first; only a fully valid intent
+    contributes to any figure, so one bad intent is listed in anomalies and the rest
+    of the report still stands."""
     sectors = sectors or {}
     mine = {}
     for row in intents:
@@ -123,28 +150,28 @@ def build_live_performance(intents, orders, *, owner, sectors=None):
     intended = bought_total = 0
     for intent_id, (row, intent) in sorted(mine.items()):
         rows = by_intent.get(intent_id, [])
-        if intent is None:
-            anomalies.append({"intent": intent_id[:8], "code": "payload_unreadable"})
-            continue
-        problems = {_order_problem(o) for o in rows} - {""}
-        if problems:
-            anomalies.extend({"intent": intent_id[:8], "code": code} for code in sorted(problems))
-            continue
-        for o in rows:
-            if o.state == "closed":
-                submitted[o.side] += o.shares
-                filled_total[o.side] += o.filled
-            if o.state == "closed" and o.filled:
-                avg = Decimal(o.filled_value) / o.filled
-                fills[o.side].append((Decimal(o.filled_value), _improvement_bps(o.side, Decimal(o.price), avg)))
-        bought = sum(o.filled for o in rows if o.side == "buy" and o.state == "closed")
-        if bought:
-            intended += int(intent.get("shares", 0))
-            bought_total += bought
-        book, problem = _intent_ledger(intent, rows)
+        problem = "payload_unreadable" if intent is None else _intent_problem(intent)
+        if not problem:
+            problem = min({_order_problem(o, intent["symbol"]) for o in rows} - {""}, default="")
+        book = None
+        if not problem:
+            book, problem = _intent_ledger(intent, rows)
         if problem:
             anomalies.append({"intent": intent_id[:8], "code": problem})
             continue
+        # Valid: now it may contribute.
+        settled_buys = [o for o in rows if o.side == "buy" and o.state == "closed"]
+        if settled_buys:  # Counted once, however many sessions it was re-placed.
+            intended += intent["shares"]
+            bought_total += book["bought"]
+        for o in rows:
+            if o.state != "closed":
+                continue
+            submitted[o.side] += o.shares
+            filled_total[o.side] += o.filled
+            if o.filled:
+                value = Decimal(o.filled_value)
+                fills[o.side].append((value, _improvement_bps(o.side, Decimal(o.price), value / o.filled)))
         stamp_events = [RealizedEvent(_session_close(day), pnl, intent_id) for day, pnl in book["events"]]
         realized.extend(stamp_events)
         open_orders = [o for o in rows if o.state in OPEN_STATES]
@@ -154,7 +181,7 @@ def build_live_performance(intents, orders, *, owner, sectors=None):
             pos = positions[intent["symbol"]]
             pos["shares"] += book["shares"]
             pos["cost"] += book["cost"]
-        elif bought and not open_orders and row.state in ("done", "cancelled") and stamp_events:
+        elif book["bought"] and not open_orders and row.state in ("done", "cancelled") and stamp_events:
             # A completed round trip: everything bought was sold and nothing is pending.
             trades.append(RealizedEvent(stamp_events[-1].exit_at,
                                         sum((e.pnl_twd for e in stamp_events), Decimal(0)), intent_id))
@@ -172,8 +199,7 @@ def build_live_performance(intents, orders, *, owner, sectors=None):
         value = sum((v for v, _ in rows), Decimal(0))
         return {
             "filled_orders": len(rows),
-            "value_weighted_improvement_bps": (float(sum(v * Decimal(str(b)) for v, b in rows) / value)
-                                               if value else None),
+            "value_weighted_improvement_bps": float(sum(v * b for v, b in rows) / value) if value else None,
             "aggregate_fill_ratio": (filled_total[side] / submitted[side]) if submitted[side] else None,
         }
 
@@ -182,7 +208,7 @@ def build_live_performance(intents, orders, *, owner, sectors=None):
         "status": "ok",
         "scope": SCOPE,
         "closed_trades": summarize_realized_pnl(trades),
-        "realized_by_session": summarize_realized_pnl(realized),
+        "realized_events": summarize_realized_pnl(realized),
         "open_positions": {
             symbol: {"shares": p["shares"], "cost_twd": str(p["cost"].quantize(q)),
                      "cost_weight": weight(p["cost"]), "sector": sectors.get(symbol, "unknown")}
@@ -191,6 +217,7 @@ def build_live_performance(intents, orders, *, owner, sectors=None):
         "concentration_basis": "share_of_open_position_cost_no_cash_no_quotes",
         "execution": {"buy": quality("buy"), "sell": quality("sell"),
                       "intent_buy_completion": (bought_total / intended) if intended else None,
+                      "completion_basis": "intents_with_a_settled_buy_order_target_counted_once",
                       "improvement_basis": "limit_price_vs_average_fill_positive_is_better"},
         "unsettled_intents": unsettled,
         "anomalies": anomalies,
