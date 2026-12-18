@@ -174,20 +174,23 @@ def test_waits_for_a_running_worker_and_stops_at_the_cap():
 
 
 def test_evening_is_not_delayed_by_morning_retries_or_a_failing_post():
-    fake = Fake(at(19, 24, 30))
+    fake = Fake(at(19, 10))
     fake.on_send = lambda f, wf, inputs: f.result(inputs['slot'], 'failed')
     fake.run_done = True
     fake.run()
-    assert fake.workers()[:2] == [('19:24:30', 'morning'), ('19:30:00', 'evening')]
+    # 19:10 and the 19:20 retry is inside the quiet window: held until evening went out.
+    assert fake.workers()[:3] == [('19:10:00', 'morning'), ('19:30:00', 'evening'), ('19:30:00', 'morning')]
     fake = Fake(at(19, 29, 59))
+    calls = []
 
-    def slow_fail(f, wf, inputs):
-        f.sleep(8)  # Morning POST crosses 19:30 and fails.
+    def slow(f, wf, inputs):
+        calls.append(inputs['slot'])
+        f.sleep(8)
         if inputs['slot'] == 'morning':
             raise RuntimeError('http_503')
-    fake.on_send = slow_fail
+    fake.on_send = slow
     fake.run()
-    assert fake.workers()[:2] == [('19:29:59', 'morning'), ('19:30:07', 'evening')]
+    assert fake.workers()[:2] == [('19:30:00', 'evening'), ('19:30:08', 'morning')]
 
 
 def test_hand_over_before_evening_even_while_morning_is_pending():
@@ -305,19 +308,6 @@ def test_second_copy_too_early_holiday():
     assert Fake(at(9, 0), session=False).run()['state'] == 'closed'
 
 
-def test_slot_that_starts_during_a_status_check_goes_first():
-    fake = Fake(at(19, 29, 59))
-    fake.store[f'ranking:wake:last:{DAY}:morning'] = {'at': at(19, 18).timestamp(), 'run_id': 3, 'accepted': True}
-
-    def slow_status(run_id, env):
-        fake.sleep(3)
-        return True
-    fake.finished_run = slow_status
-    fake.on_send = succeed
-    fake.run()
-    assert fake.workers()[0] == ('19:30:02', 'evening')
-
-
 def test_unknown_status_of_our_run_keeps_waiting_despite_other_failures():
     fake = Fake(at(19, 30))
     morning_done(fake)
@@ -327,32 +317,10 @@ def test_unknown_status_of_our_run_keeps_waiting_despite_other_failures():
     assert [w[0] for w in fake.workers()][:2] == ['19:30:00', '20:00:00']
 
 
-def test_slot_that_starts_during_db_calls_goes_first():
-    fake = Fake(at(19, 29, 59))
-    fake.store[f'ranking:wake:last:{DAY}:morning'] = {'at': at(19, 18).timestamp(), 'run_id': 3, 'accepted': True}
+def test_no_retry_right_before_the_next_slot():
+    fake = Fake(at(19, 16))
     fake.run_done = True
-    plain = fake.reserve
-
-    def slow_reserve(key, cap):
-        fake.sleep(3)
-        return plain(key, cap)
-    fake.reserve = slow_reserve
-    fake.on_send = succeed
+    fake.on_send = lambda f, wf, inputs: f.result(inputs['slot'], 'failed' if inputs['slot'] == 'morning'
+                                                  else 'already_sent')
     fake.run()
-    assert fake.workers()[0] == ('19:30:05', 'evening')
-
-
-def test_last_cap_unit_is_still_sent_when_a_slot_starts_meanwhile():
-    fake = Fake(at(19, 29, 59))
-    fake.store[f'ranking:wake:last:{DAY}:morning'] = {'at': at(19, 18).timestamp(), 'run_id': 3, 'accepted': True}
-    fake.budget[f'ranking:wake:dispatch:{DAY}:morning'] = rw.RETRY_CAP - 1
-    fake.run_done = True
-    plain = fake.reserve
-
-    def slow_reserve(key, cap):
-        fake.sleep(3)
-        return plain(key, cap)
-    fake.reserve = slow_reserve
-    fake.on_send = succeed
-    fake.run()
-    assert fake.workers()[:2] == [('19:30:02', 'morning'), ('19:30:05', 'evening')]
+    assert fake.workers()[:3] == [('19:30:00', 'evening'), ('19:30:00', 'morning'), ('19:40:00', 'morning')]

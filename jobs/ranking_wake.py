@@ -34,6 +34,7 @@ RETRY_CAP = 10                     # Worker dispatch requests (POSTs) per slot a
 FAILED_POST_RETRY = 60             # A POST GitHub clearly did not take is retried after this.
 RUN_MAX = 5 * 3600 + 40 * 60       # Job allows 355 min; leave room for setup.
 SPARE = 3 * 60                     # Hand over this long before RUN_MAX.
+QUIET = 15 * 60                    # No retry this close to the next slot: runs share one queue.
 RELAY_AHEAD = 45 * 60              # A slot this run cannot reach: hand over at least this early.
 LEASE = 'ranking:wake'
 LEASE_SECONDS = 180
@@ -213,19 +214,13 @@ def run(env=None, *, clock=time.time, sleep=time.sleep, session=None, read=None,
         state['owner'] = None
         return result('lease_lost')
 
-    def slot_started_since(moment):
-        return any(moment < start_of[s] <= clock() for s, _ in SLOTS)
-
-    def start_worker(slot, moment):
+    def start_worker(slot):
         """One POST for one slot (the main loop paces retries, so a later slot is never
         held up here). Returns None to go on, or a result to stop with."""
         if not renewed():
             return lost()  # Another waiter may hold the lease now: never dispatch for it.
         if not reserve(cap_key(slot), RETRY_CAP):
             return None
-        if slot_started_since(moment) and used(cap_key(slot)) < RETRY_CAP:
-            return None  # Another slot began during these DB calls: it goes first (one cap unit unused,
-                         # never the last one, which is still sent).
         mark, run_id = clock(), None
         try:
             run_id = send(WORKER, {'slot': slot, 'catch_up': 'true', 'send': 'true'}, env)
@@ -271,15 +266,17 @@ def run(env=None, *, clock=time.time, sleep=time.sleep, session=None, read=None,
             # Evening before morning, like recommend.py's auto mode after 19:30.
             due = [s for s, _ in reversed(SLOTS) if moment >= start_of[s] and not complete(s)]
             open_slots = [s for s in due if moment < retry_until and used(cap_key(s)) < RETRY_CAP]
+            upcoming = [start_of[s] for s, _ in SLOTS if start_of[s] > moment]
+            if upcoming and upcoming[0] - moment < QUIET:
+                # recommendations.yml runs one at a time: a retry started now could hold up the
+                # next slot's run. Retry again right after that slot has been dispatched.
+                open_slots = []
             wake = []
             acted = False
             for slot in open_slots:
                 when = ready_at(slot)
-                if slot_started_since(moment):
-                    acted = True  # A slot started while checking: plan again so it goes first.
-                    break
                 if when <= clock():
-                    stop = start_worker(slot, moment)
+                    stop = start_worker(slot)
                     if stop is not None:
                         return stop
                     acted = True
@@ -287,7 +284,6 @@ def run(env=None, *, clock=time.time, sleep=time.sleep, session=None, read=None,
                 wake.append(when)
             if acted:
                 continue
-            upcoming = [start_of[s] for s, _ in SLOTS if start_of[s] > moment]
             # No more dispatches for these, but a run already started may still complete them.
             watching = any((last_run(s) or (0, False))[1] for s in due if s not in open_slots)
             if watching:
