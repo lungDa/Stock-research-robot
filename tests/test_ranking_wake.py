@@ -340,3 +340,19 @@ def test_slot_that_starts_during_db_calls_goes_first():
     fake.on_send = succeed
     fake.run()
     assert fake.workers()[0] == ('19:30:05', 'evening')
+
+
+def test_last_cap_unit_is_still_sent_when_a_slot_starts_meanwhile():
+    fake = Fake(at(19, 29, 59))
+    fake.store[f'ranking:wake:last:{DAY}:morning'] = {'at': at(19, 18).timestamp(), 'run_id': 3, 'accepted': True}
+    fake.budget[f'ranking:wake:dispatch:{DAY}:morning'] = rw.RETRY_CAP - 1
+    fake.run_done = True
+    plain = fake.reserve
+
+    def slow_reserve(key, cap):
+        fake.sleep(3)
+        return plain(key, cap)
+    fake.reserve = slow_reserve
+    fake.on_send = succeed
+    fake.run()
+    assert fake.workers()[:2] == [('19:30:02', 'morning'), ('19:30:05', 'evening')]

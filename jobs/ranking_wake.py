@@ -223,8 +223,9 @@ def run(env=None, *, clock=time.time, sleep=time.sleep, session=None, read=None,
             return lost()  # Another waiter may hold the lease now: never dispatch for it.
         if not reserve(cap_key(slot), RETRY_CAP):
             return None
-        if slot_started_since(moment):
-            return None  # Another slot began during these DB calls: it goes first (one cap unit unused).
+        if slot_started_since(moment) and used(cap_key(slot)) < RETRY_CAP:
+            return None  # Another slot began during these DB calls: it goes first (one cap unit unused,
+                         # never the last one, which is still sent).
         mark, run_id = clock(), None
         try:
             run_id = send(WORKER, {'slot': slot, 'catch_up': 'true', 'send': 'true'}, env)
