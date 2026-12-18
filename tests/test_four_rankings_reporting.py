@@ -487,3 +487,26 @@ def test_month_history_snapshot_fill_is_bounded(monkeypatch):
     _patch_months_and_snapshots(monkeypatch, rows, {})
     # Last month row more than SNAPSHOT_FILL_SESSIONS sessions back: no reads of snapshots.
     assert reporting._snapshot_sessions('TW', '2330', '2026-10-01', __import__('datetime').date(2026, 12, 14)) is None
+
+
+def test_month_repair_reason_codes(monkeypatch):
+    from app.day_trader import reporting
+    rows = [r for r in _month_rows('2026-09-01', 90) if r['date'] <= '2026-12-08']
+    _patch_months_and_snapshots(monkeypatch, rows, {})
+    data = {'symbol': '2330.TW', 'date': '2026-12-14', 'price': 105.0}
+    assert reporting._with_month_history(data, '2026-12-14') is data
+    assert reporting._LAST_REPAIR[0] == 'snapshot_missing'
+    rows = [r for r in rows if not r['date'].startswith('2026-10')]
+    _patch_months_and_snapshots(monkeypatch, rows, {})
+    reporting._with_month_history(data, '2026-12-14')
+    assert reporting._LAST_REPAIR[0] == 'older_month_missing'
+
+
+def test_checked_daily_records_why_repair_failed(monkeypatch):
+    from app.day_trader import reporting
+    rows = [r for r in _month_rows('2026-09-01', 90) if r['date'] <= '2026-12-08']
+    _patch_months_and_snapshots(monkeypatch, rows, {})
+    quote = {'symbol': '2330.TW', 'date': '2026-12-14', 'price': 105.0, 'adjustment_status': 'missing',
+             'adjustment_reason': '歷史日線有缺口，等待月份回補', 'history': rows}
+    out = reporting._checked_daily([quote])
+    assert out[0]['month_repair'] == 'snapshot_missing' and out[0]['ma60'] is None

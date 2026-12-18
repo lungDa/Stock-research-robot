@@ -233,30 +233,47 @@ def _checked_daily(quotes, gaps=None):
                 data={**data,'history':_window(data)}
             problem=_daily_problem(data,day)
             if problem:
+                _LAST_REPAIR[0]=None
                 rebuilt=_with_month_history(data,day)
                 if _daily_ready(rebuilt,day):
                     data=rebuilt
                 else:
+                    why=_LAST_REPAIR[0]
+                    if why=='repaired':
+                        why='not_ready_after_repair'   # e.g. fewer than 60 sessions
+                    if why=='adjustment_failed':
+                        why='adjust:'+ADJUSTMENT_CODES.get(rebuilt.get('adjustment_reason'),'other')
                     # Counted once per stock, only when it could not be repaired.
                     gap_day=_gap(_window(data),day)[1] if problem in ('gap','calendar_unknown') else None
                     if gaps is not None and gap_day:
                         gaps[gap_day]=gaps.get(gap_day,0)+1
-                    data={**_without_daily(data),'daily_problem':problem}
+                    data={**_without_daily(data),'daily_problem':problem,'month_repair':why or 'unknown'}
         out.append(data)
     return out
+
+
+# Why the last _with_month_history call left a quote unchanged (fixed codes
+# only, counted in the public missing_reasons; never symbols or raw text).
+MONTH_REPAIR_CODES=('older_month_missing','no_month_rows','target_close_mismatch','snapshot_missing',
+                    'not_previous_session','not_continuous','error','adjustment_failed','repaired')
+_LAST_REPAIR=[None]
 
 
 def _with_month_history(data, target_date):
     """Rebuild daily technicals from the official monthly caches.
 
-    Uses rows up to target_date. When the monthly cache ends at the session
-    just before target_date, the target-day official close (already in data)
-    is appended; any other gap leaves the quote unchanged (no MA)."""
+    Uses rows up to target_date. Sessions after the last cached month row
+    come from the dated official market snapshots (all or nothing); the
+    target-day official close (already in data) is appended. Any other gap
+    leaves the quote unchanged (no MA)."""
     from datetime import date
     from app.db import get_many
     from jobs.refresh_history import months
     from app.providers.taiwan_official import build_result
     from app.providers.corporate_actions import attach
+    def unchanged(code):
+        _LAST_REPAIR[0]=code
+        return data
     symbol=data['symbol'];code,market=symbol.rsplit('.',1)
     try:
         day=date.fromisoformat(target_date)
@@ -265,28 +282,28 @@ def _with_month_history(data, target_date):
         records=get_many(keys)
         # Older months must be cached. The current month may be missing or
         # behind: _snapshot_sessions fills it only if every session is found.
-        if any(not records.get(k) for k in keys[1:]):return data
+        if any(not records.get(k) for k in keys[1:]):return unchanged('older_month_missing')
         rows={r['date']:r for k in keys if records.get(k)
               for r in records[k].get('data',[]) if r.get('date','')<=target_date}
-        if not rows:return data
+        if not rows:return unchanged('no_month_rows')
         close=data.get('price')
-        if target_date in rows and rows[target_date].get('close')!=close:return data
+        if target_date in rows and rows[target_date].get('close')!=close:return unchanged('target_close_mismatch')
         filled=_snapshot_sessions(market,code,max(rows),day)
-        if filled is None:return data
+        if filled is None:return unchanged('snapshot_missing')
         rows.update(filled)
         if target_date not in rows:
-            if _previous_session(day)!=max(rows):return data
+            if _previous_session(day)!=max(rows):return unchanged('not_previous_session')
             rows[target_date]={'date':target_date,'close':close,'volume':None}
-        elif rows[target_date].get('close')!=close:
-            return data
         ordered=sorted(rows.values(),key=lambda r:r['date'])[-DAILY_WINDOW:]
-        if not _continuous(ordered,target_date):return data
+        if not _continuous(ordered,target_date):return unchanged('not_continuous')
         rebuilt=build_result(symbol,ordered,data,[])
     except Exception:   # Includes calendar/network errors: keep the quote unchanged.
-        return data
+        return unchanged('error')
     candidate={**data,**{k:rebuilt[k] for k in ('ma20','ma60','history')},'technical_history_incomplete':False}
     from app.db import get
-    return attach(candidate,get)
+    result=attach(candidate,get)
+    _LAST_REPAIR[0]='repaired' if result.get('adjustment_status')=='verified' else 'adjustment_failed'
+    return result
 
 
 SNAPSHOT_FILL_SESSIONS=25   # At most about one month of sessions per stock.
@@ -358,7 +375,7 @@ def refresh_cached(user, target_date=None, *, snapshots=None, deadline=None):
              'missing_fundamentals':0,'missing_daily_conditions':0}
     dates=[]
     # Counts of fixed reason phrases only; never symbols or account data.
-    reasons={'adjustment':{},'missing_metric':{},'daily_problem':{}}
+    reasons={'adjustment':{},'missing_metric':{},'daily_problem':{},'month_repair':{}}
     def bump(group,key):
         reasons[group][key]=reasons[group].get(key,0)+1
     from app.services.multifactor import METRICS
@@ -378,6 +395,9 @@ def refresh_cached(user, target_date=None, *, snapshots=None, deadline=None):
         technical=_component([c for c in checks if c.get('metric') in {'price_ma20','ma20_ma60','volatility'}])
         if quote.get('daily_problem'):
             bump('daily_problem',quote['daily_problem'] if quote['daily_problem'] in DAILY_PROBLEMS else 'other')
+            why=quote.get('month_repair')
+            allowed=set(MONTH_REPAIR_CODES)|{'not_ready_after_repair','unknown'}|{'adjust:'+c for c in [*ADJUSTMENT_CODES.values(),'other']}
+            bump('month_repair',why if why in allowed else 'other')
         if technical is None:
             code=quote.get('daily_block')
             bump('adjustment',code if code in ADJUSTMENT_CODES.values() or code=='other'

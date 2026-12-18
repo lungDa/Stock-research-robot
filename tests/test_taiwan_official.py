@@ -30,8 +30,14 @@ def test_shared_snapshot_once(monkeypatch):
     assert loader.call_count==1
 
 def test_tpex_snapshot_schema(monkeypatch):
-    monkeypatch.setattr(official,'_request',lambda *a:[{'Date':'1151105','SecuritiesCompanyCode':'6488','CompanyName':'環球晶','Close':'500'}])
+    calls=[]
+    def request(*a,**k):
+        calls.append(k)
+        return [{'Date':'1151105','SecuritiesCompanyCode':'6488','CompanyName':'環球晶','Close':'500'}]
+    monkeypatch.setattr(official,'_request',request)
     assert official.snapshot('TWO')['6488']['name']=='環球晶'
+    # TPEx is slow to answer GitHub runners: the OTC snapshot waits longer.
+    assert calls==[{'seconds':20,'socket_timeout':(5,15)}]
 
 def test_failure_cached_without_repeated_network(monkeypatch):
     loader=Mock(side_effect=RuntimeError('blocked'))

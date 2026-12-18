@@ -114,7 +114,11 @@ def snapshot(market):
     url = ('https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL' if market == 'TW'
            else 'https://www.tpex.org.tw/openapi/v1/tpex_mainboard_daily_close_quotes')
     def load():
-        payload = _request(url)
+        # TPEx often needs more than two seconds to start answering a GitHub
+        # runner (ReadTimeout on 2026-12-17/18 left 930 OTC stocks unranked and
+        # no dated TWO snapshot saved). Wait longer for that one whole-market file.
+        payload = (_request(url) if market == 'TW'
+                   else _request(url, seconds=20, socket_timeout=(5, 15)))
         complete = payload.get('complete', True) if isinstance(payload, dict) else True
         rows = payload.get('records', []) if isinstance(payload, dict) else payload
         if not isinstance(rows, list) or not rows:
