@@ -188,6 +188,7 @@ def test_evening_is_not_delayed_by_morning_retries_or_a_failing_post():
         f.sleep(8)
         if inputs['slot'] == 'morning':
             raise RuntimeError('http_503')
+        f.result('evening', 'already_sent', delay=0)
     fake.on_send = slow
     fake.run()
     assert fake.workers()[:2] == [('19:30:00', 'evening'), ('19:30:08', 'morning')]
@@ -339,3 +340,13 @@ def test_failed_evening_post_is_retried_before_any_morning_retry():
     fake.on_send = answer
     fake.run()
     assert fake.workers()[:3] == [('19:30:00', 'evening'), ('19:31:00', 'evening'), ('19:31:00', 'morning')]
+
+
+def test_older_slot_waits_while_the_newer_slots_run_is_pending():
+    fake = Fake(at(19, 30))
+    fake.run_done = False  # Evening run queued behind another worker.
+    fake.chain()
+    workers = fake.workers()
+    assert workers[:2] == [('19:30:00', 'evening'), ('20:00:00', 'evening')] or \
+        [w for w in workers if w[0] == '19:30:00'] == [('19:30:00', 'evening')]
+    assert ('19:30:00', 'morning') not in workers

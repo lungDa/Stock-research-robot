@@ -283,8 +283,12 @@ def run(env=None, *, clock=time.time, sleep=time.sleep, session=None, read=None,
                     break
                 wake.append(when)
                 last = read(last_key(slot), None)
-                if isinstance(last, dict) and last.get('accepted') is False:
-                    break  # Its POST failed and retries in a minute: an older slot must not take the queue first.
+                running = (last_run(slot) or (0, False))[1]
+                if running or (isinstance(last, dict) and last.get('accepted') is False):
+                    # Its run is queued/running, or its POST is retried in a minute. recommendations.yml
+                    # keeps one pending run and replaces it with a newer one, so an older slot's dispatch
+                    # now could cancel or delay it. The older slot goes after this one's run ends.
+                    break
             if acted:
                 continue
             # No more dispatches for these, but a run already started may still complete them.
