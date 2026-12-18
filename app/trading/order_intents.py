@@ -24,6 +24,15 @@ LIMIT_RATE = Decimal("0.10")
 CODE = re.compile(r"[0-9]{4,6}[A-Z]?")
 MAX_SHARES = 999_000
 VALIDATION_VERSION = 5
+# Buy rules of live orders, stored in the signed payload. A rule's name and meaning never change
+# once used; a new rule gets a new name, and the card must ask for it by name (app.api.trade).
+# session_day: buy on the order's session only (owner's rule of 2026-12-16).
+# until_filled: unfilled shares are placed again every session until bought in full or cancelled
+# (owner, 2026-12-17). Orders confirmed before the field existed: live_executor.buy_rule.
+BUY_RULE_SESSION_DAY = "session_day"
+BUY_RULE_UNTIL_FILLED = "until_filled"
+BUY_RULES = frozenset({BUY_RULE_SESSION_DAY, BUY_RULE_UNTIL_FILLED})
+DEFAULT_BUY_RULE = BUY_RULE_UNTIL_FILLED   # What new cards offer.
 
 
 class IntentRejected(ValueError):

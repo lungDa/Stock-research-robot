@@ -45,6 +45,30 @@ def line_send(owner, text, event_id):  # pragma: no cover - calls LINE
     line.push(owner, text, str(uuid.uuid5(uuid.NAMESPACE_URL, 'trade:' + event_id)))
 
 
+LIMIT_VARS = {'shares_per_order': 'SPARK_MAX_SHARES_PER_ORDER', 'notional_per_order': 'SPARK_MAX_NOTIONAL_PER_ORDER',
+              'orders_per_day': 'SPARK_MAX_ORDERS_PER_DAY', 'notional_per_day': 'SPARK_MAX_NOTIONAL_PER_DAY'}
+
+
+def safety(env, read):
+    """Order switches this run works with, as booleans only (the log is public): whether each
+    order limit comes from its variable (False = the code's default) and whether they parse."""
+    from app.providers import yuanta_spark_orders as so
+    try:
+        so.OrderLimits.from_env(env)
+        valid = True
+    except so.OrderRejected:
+        valid = False
+    try:
+        kill, readable = bool(read('trade:kill', False)), True
+    except Exception:
+        kill, readable = True, False  # The executor treats an unreadable switch as on.
+    return {'prod_orders': env.get('YUANTA_SPARK_ALLOW_PROD_ORDERS', '').strip() == 'true',
+            'signing_key': len(env.get('TRADE_SIGNING_KEY', '')) >= 32,
+            'owner_set': bool(env.get('TRADE_OWNER_LINE_ID', '').strip()),
+            'kill_switch_at_start': kill, 'kill_switch_readable': readable, 'limits_valid': valid,
+            'limits_set': {name: bool(env.get(var, '').strip()) for name, var in LIMIT_VARS.items()}}
+
+
 def run(env=None, *, session_factory=ys.SparkSession, clock=time.time, sleep=time.sleep,
         read=None, write=None, trading_day=None, reserve=None, executor_factory=None, needs_orders=None,
         monotonic=time.monotonic):
@@ -85,6 +109,7 @@ def run(env=None, *, session_factory=ys.SparkSession, clock=time.time, sleep=tim
             allow = env.get('YUANTA_SPARK_ALLOW_PROD_ORDERS', '').strip() == 'true'
             session = session_factory(settings, log_dir=log_dir, allow_orders=allow)
             result['orders_allowed'] = allow
+            result['safety'] = safety(env, read)
             with session:
                 result['state'] = 'running'
                 if executor_factory is None:
