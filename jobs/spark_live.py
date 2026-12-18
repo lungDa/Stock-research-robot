@@ -45,17 +45,19 @@ def line_send(owner, text, event_id):  # pragma: no cover - calls LINE
     line.push(owner, text, str(uuid.uuid5(uuid.NAMESPACE_URL, 'trade:' + event_id)))
 
 
+LIMIT_VARS = {'shares_per_order': 'SPARK_MAX_SHARES_PER_ORDER', 'notional_per_order': 'SPARK_MAX_NOTIONAL_PER_ORDER',
+              'orders_per_day': 'SPARK_MAX_ORDERS_PER_DAY', 'notional_per_day': 'SPARK_MAX_NOTIONAL_PER_DAY'}
+
+
 def safety(env, read):
-    """Order switches and limits this run works with, as booleans and numbers only (public log)."""
+    """Order switches this run works with, as booleans only (the log is public): whether each
+    order limit comes from its variable (False = the code's default) and whether they parse."""
     from app.providers import yuanta_spark_orders as so
     try:
-        limits = so.OrderLimits.from_env(env)
-        caps = {'shares_per_order': limits.max_shares_per_order,
-                'notional_per_order': int(limits.max_notional_per_order),
-                'orders_per_day': limits.max_orders_per_day,
-                'notional_per_day': int(limits.max_notional_per_day)}
+        so.OrderLimits.from_env(env)
+        valid = True
     except so.OrderRejected:
-        caps = 'invalid'
+        valid = False
     try:
         kill = bool(read('trade:kill', False))
     except Exception:
@@ -63,7 +65,8 @@ def safety(env, read):
     return {'prod_orders': env.get('YUANTA_SPARK_ALLOW_PROD_ORDERS', '').strip() == 'true',
             'signing_key': len(env.get('TRADE_SIGNING_KEY', '')) >= 32,
             'owner_set': bool(env.get('TRADE_OWNER_LINE_ID', '').strip()),
-            'kill_switch': kill, 'limits': caps}
+            'kill_switch_at_start': kill, 'limits_valid': valid,
+            'limits_set': {name: bool(env.get(var, '').strip()) for name, var in LIMIT_VARS.items()}}
 
 
 def run(env=None, *, session_factory=ys.SparkSession, clock=time.time, sleep=time.sleep,

@@ -59,7 +59,7 @@ def login(client, monkeypatch, prof=None):
 
 FORM = {'symbol': '2330', 'buy_price': '940', 'sell_price': '990', 'quantity_mode': 'shares', 'quantity': '2350',
         'execution': 'save_only'}
-LIVE_FORM = {**FORM, 'execution': 'live_v1'}
+LIVE_FORM = {**FORM, 'execution': 'live_v1', 'buy_rule': 'until_filled'}
 
 
 def test_not_configured_is_closed(monkeypatch):
@@ -714,6 +714,15 @@ def test_live_mode_arms_a_signed_order_and_wakes_the_executor(client, monkeypatc
     # A page still showing the save-only mode cannot preview a live order.
     stale = client.post('/trade/preview', headers=headers, json=FORM)
     assert stale.status_code == 409 and '重新開啟' in stale.json()['detail']
+    # A page loaded before the buy rule was named (or naming another rule) must be reopened.
+    from app.trading import order_intents as oi
+    assert f'const BUY_RULE="{oi.DEFAULT_BUY_RULE}"' in page
+    for rule in (None, 'session_day', 'until_filled_v2'):
+        old = {k: v for k, v in LIVE_FORM.items() if k != 'buy_rule'}
+        if rule:
+            old['buy_rule'] = rule
+        r = client.post('/trade/preview', headers=headers, json=old)
+        assert r.status_code == 409 and '買進規則已更新' in r.json()['detail']
     body = client.post('/trade/preview', headers=headers, json=LIVE_FORM).json()
     assert body['intent']['market'] == 'TW' and body['intent']['buy_rule'] == 'until_filled'
     r = client.post('/trade/intents', headers=headers, json={'confirm': body['confirm'], 'pin': PIN})
@@ -805,7 +814,7 @@ def test_swapped_live_confirmation_record_is_refused(client, monkeypatch):
 
 
 def test_card_order_end_to_end_keeps_buying_under_the_confirmed_rule(client, monkeypatch):
-    """LINE card -> signed ledger row -> executor with a fake broker, over two sessions. Nothing real is sent."""
+    """LINE card -> signed ledger row -> executor with a fake broker, over three sessions. Nothing real is sent."""
     from app.services import spark_live
     from app.trading import live_executor as lx
     from app.trading import live_ledger
@@ -842,8 +851,27 @@ def test_card_order_end_to_end_keeps_buying_under_the_confirmed_rule(client, mon
             nxt += timedelta(days=1)
         new_day(broker, nxt)
         broker.store['StkStoreList'][0].update(TradingQty=3, OddTradingQty=3)
-        run(executor(), at(nxt, 9, 0, 5))
+        ex = executor()
+        run(ex, at(nxt, 9, 0, 5))
         assert [(o.side, o.shares) for o in broker.sent[1:]] == [('sell', 3), ('buy', 7)]
+        broker.fill(broker.sent[1], 1, 990.0)
+        broker.fill(broker.sent[2], 2, 940.0)
+        close(ex, nxt)
+        row = live_ledger.get_intent(r.json()['id'])
+        assert (row.state, row.bought, row.sold) == ('holding', 5, 1)
+        third = nxt + timedelta(days=1)
+        while third.weekday() >= 5:
+            third += timedelta(days=1)
+        new_day(broker, third)
+        broker.store['StkStoreList'][0].update(TradingQty=4, OddTradingQty=4)
+        ex = executor()
+        run(ex, at(third, 9, 0, 5))
+        assert [(o.side, o.shares) for o in broker.sent[3:]] == [('sell', 4), ('buy', 5)]
+        broker.fill(broker.sent[4], 5, 940.0)
+        close(ex, third)
+        row = live_ledger.get_intent(r.json()['id'])
+        assert (row.state, row.bought, row.sold) == ('holding', 10, 1)
+        assert not any('沒買到的' in t for t in notices[-2:])  # Bought in full: no more buying.
     finally:
         live_ledger.use_key(None)
         from app.db import Lease, Session

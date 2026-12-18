@@ -635,7 +635,7 @@ def _build(data):
     if intent['execution'] == 'live_v1':
         # The buy rule the card text promised, signed with the order: a later rule change
         # never applies to an order confirmed under an older one (see live_executor.buy_rule).
-        intent['buy_rule'] = oi.BUY_RULE
+        intent['buy_rule'] = oi.DEFAULT_BUY_RULE
     return intent
 
 
@@ -648,6 +648,10 @@ async def preview(request: Request, authorization: str = Header(default='')):
     # so what the owner reads is always what the server will do.
     if data.get('execution') != intent['execution']:
         raise HTTPException(409, '下單模式已變更，請關閉卡片重新開啟')
+    # A live card names the buy rule its text describes. A page loaded before a rule change
+    # (old text, old script) must be reopened; it can never confirm a rule it did not show.
+    if intent['execution'] == 'live_v1' and data.get('buy_rule') != intent['buy_rule']:
+        raise HTTPException(409, '買進規則已更新，請關閉卡片重新開啟')
     nonce = secrets.token_urlsafe(32)
     record = {'owner': owner, 'form': _form_fields(data), 'intent': intent, 'fingerprint': oi.fingerprint(intent),
               'expires': time.time() + CONFIRM_SECONDS}
@@ -826,6 +830,8 @@ button:disabled{background:#b8c0cc}.err{color:#c62828;font-size:14px;margin-top:
 <script nonce="__NONCE__" src="https://static.line-scdn.net/liff/edge/2/sdk.js"></script>
 <script nonce="__NONCE__">
 const LIFF_ID=__LIFF_ID__;const LIVE=__LIVE__;let session="",confirmToken="";
+// The buy rule this page's texts describe. Change it together with those texts, never alone.
+const BUY_RULE="until_filled";
 const $=id=>document.getElementById(id);
 const err=t=>{$("err").textContent=t||""};
 const CODES={sell_must_exceed_buy:"賣出價要高於買入價",sell_outside_band:"賣出價超出漲跌停範圍",invalid_gain_pct:"漲幅請填0.01到20之間的數字",off_tick_grid:"價格不符合升降單位",buy_outside_band:"買入價超出漲跌停範圍",
@@ -875,8 +881,9 @@ async function loadQuote(isAgain){clearTimeout(poll);if(isAgain!==true){polls=0;
 $("preview").addEventListener("click",async()=>{err("");resetPreview();const seq=previewSeq;
  try{const d=await api("/trade/preview",{method:"POST",body:JSON.stringify({symbol:$("code").value.trim(),buy_price:$("buy").value.trim(),
   sell_price:$("sell").value.trim(),sell_gain_pct:$("gain").value.trim(),quantity_mode:$("mode").value,quantity:$("qty").value.trim(),
-  execution:LIVE?"live_v1":"save_only"})});if(seq!==previewSeq)return;
+  execution:LIVE?"live_v1":"save_only",buy_rule:LIVE?BUY_RULE:undefined})});if(seq!==previewSeq)return;
   const i=d.intent;if(i.execution!==(LIVE?"live_v1":"save_only")){err("下單模式已變更，請關閉卡片重新開啟");return}
+  if(LIVE&&i.buy_rule!==BUY_RULE){err("買進規則已更新，請關閉卡片重新開啟");return}
   confirmToken=d.confirm;
   const legs=i.legs.map(l=>(l.board==="regular"?"一般盤 ":"盤中零股 ")+l.shares+" 股").join("、");
   $("sum").textContent=`儲存的條件：${i.symbol} 買進價 ${i.buy_price}，${i.shares} 股（約 ${Number(i.notional).toLocaleString()} 元，${legs}）；賣出價 ${i.sell_price}${i.sell_gain_pct?`，或比成交均價漲 ${i.sell_gain_pct}%（以 ${i.buy_price} 成交約 ${i.gain_target_at_buy}）`:""}；${LIVE?`${i.session} 起每個交易日開盤掛限價買單，沒買到的股數隔天續掛，直到買滿；買到的股數隔一個交易日起每天掛限價賣單，直到賣完。買賣都可以傳「取消 編號」停止。`:`適用 ${i.session}。測試階段只儲存條件，不會自動送單。`}`;
