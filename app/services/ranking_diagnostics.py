@@ -26,6 +26,10 @@ RANKING_RECORDED_REASONS = RANKING_FAILURE_REASONS | frozenset({
 
 RANKING_ACCEPTANCE_PREFIX = "jobs:scheduled_report_acceptance:"
 GITHUB_RANKING_LATEST_PREFIX = "jobs:github_ranking_latest:"
+GITHUB_RANKING_COMPLETED_PREFIX = "jobs:github_ranking_completed:"
+# Outcomes after which nothing is left to send for a slot (see jobs/recommend.py).
+SLOT_FINISHED_OUTCOMES = frozenset({'already_sent', 'closed', 'no_subscribers'})
+SLOT_SENT_OUTCOMES = frozenset({'top10_api_accepted', 'no_top10_message_accepted'})
 
 
 RANKING_SOURCES = ('http_scheduler', 'github')
@@ -60,6 +64,32 @@ def retain_top10_acceptance(audit, *, source, slot, day, recorded_at=None):
 
 def github_latest_key(slot, day):
     return f'{GITHUB_RANKING_LATEST_PREFIX}{day}:{slot}'
+
+
+def github_completed_key(slot, day):
+    return f'{GITHUB_RANKING_COMPLETED_PREFIX}{day}:{slot}'
+
+
+def slot_complete(details):
+    """True when one attempt's details show nothing is left to send for the slot."""
+    if not isinstance(details, dict):
+        return False
+    outcome = details.get('outcome')
+    if outcome in SLOT_FINISHED_OUTCOMES:
+        return True
+    return outcome in SLOT_SENT_OUTCOMES and not details.get('four_build_failed')
+
+
+def retain_github_completed(audit, *, slot, started):
+    """Keep a first-write-wins completion record: a later failed run cannot hide it."""
+    day = started.date().isoformat()
+    details = safe_attempt_details(audit, source='github', slot=slot, day=day)
+    if slot not in RANKING_SLOTS or not slot_complete(details):
+        return
+    try:
+        claim(github_completed_key(slot, day), {'at': datetime.now(timezone.utc).timestamp(), **details})
+    except Exception:
+        log.warning('GitHub ranking completion record unavailable slot=%s', slot)
 
 
 def safe_attempt_details(audit, *, source, slot, day):
