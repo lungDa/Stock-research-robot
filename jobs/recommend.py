@@ -1,7 +1,7 @@
 """交易日11:30/19:30排名，固定outbox及retry key防重送。"""
 import argparse,json,time,uuid
 from requests.exceptions import ConnectionError, HTTPError, RequestException, Timeout
-from app.db import init_db,get,put,leased
+from app.db import init_db,get,put,claim,owned_lease,renew_lease,put_many_leased
 from app.services.freshness import local_now,TAIPEI
 from app.services.accounts import member_users,can_use_personal
 from app.services.market_recommendations import preferences,is_session,target_day,collect,rank,messages
@@ -105,6 +105,9 @@ def run_with_diagnostics(slot, *, source, dry_run=True, now=None, catch_up=False
         record.update(outcome='failed', reason=reason)
         if accepted and not dry_run:
             record['top10_messages_accepted'] = accepted
+        four = (getattr(exc, 'counts', None) or {}).get('four_rank_messages_accepted')
+        if type(four) is int and four > 0 and not dry_run:
+            record['four_rank_messages_accepted'] = four  # The other report may have been sent.
         _emit_attempt(record, diagnostics)
         if 'top10_messages_accepted' in record:
             retain_top10_acceptance(record, source=source, slot=slot, day=record['date'])
@@ -129,14 +132,27 @@ def _in_send_window(now, slot, catch_up):
     return start <= now.hour * 60 + now.minute < end
 
 
-def deliver(user,key,texts,dry_run,remaining,*,before_send=None,on_accept=None):
+def deliver(user,key,texts,dry_run,remaining,*,before_send=None,on_accept=None,save_state=None):
+    """Send one outbox; every retry of an entry reuses its stored LINE retry key.
+
+    The outbox is created with an atomic insert, so two workers that both find
+    no outbox still end up sending the same entries under the same retry keys.
+    ``save_state`` writes progress (default put); the ranking worker passes a
+    writer that only commits while it still holds its lease."""
     if dry_run:return remaining
+    save=save_state or put
     state=get(key)
     if state is None:
+        if not texts:return remaining  # Resend-only call and nothing stored: nothing to send.
         if before_send is not None:
             before_send()
         if remaining<len(texts)+5:raise RankingBlocked('line_quota_insufficient','LINE配額不足，排名報告未發送')
-        state={'created_at':time.time(),'messages':[{'text':t,'retry_key':str(uuid.uuid4()),'sent':False} for t in texts]};put(key,state)
+        candidate={'created_at':time.time(),'messages':[{'text':t,'retry_key':str(uuid.uuid4()),'sent':False} for t in texts]}
+        if claim(key,candidate):
+            state=candidate
+        else:
+            state=get(key)  # Another worker created it first: send its entries, not ours.
+            if state is None:raise RankingBlocked('outbox_claim_unresolved','排名送出狀態無法確認，停止發送')
     if time.time()-state['created_at']>23*3600:raise RankingBlocked('outbox_expired','排名送出狀態逾期，停止重送')
     for entry in state['messages']:
         if entry['sent']:continue
@@ -155,7 +171,7 @@ def deliver(user,key,texts,dry_run,remaining,*,before_send=None,on_accept=None):
             entry['acceptance']=receipt
             if on_accept is not None and receipt.get('delivery_status') == 'api_accepted_only':
                 on_accept()
-        entry['sent']=True;remaining-=1;put(key,state)
+        entry['sent']=True;remaining-=1;save(key,state)
     return remaining
 
 def ranking_payload(report,app_url):
@@ -217,7 +233,40 @@ def ranking_snapshots(target):
     return snapshots
 
 
+WORKER_KEY='recommendations:worker'
+WORKER_TTL=840      # Renewed at each stage and before every push, so it only bounds crash recovery.
+TOP10_BUDGET=480    # Seconds for Top 10 (building and sending).
+FOUR_BUDGET=240     # Seconds for the four-mode report, counted from when it starts. Both slots of
+                    # an auto run stay inside the 27-minute job timeout.
+# Errors that stop the whole run: the other report must not keep sending either.
+GLOBAL_BLOCKS=frozenset({'worker_lease_lost','send_window_expired','line_quota_unavailable',
+                         'line_quota_insufficient','line_quota_no_target_limit','line_quota_invalid_response',
+                         'line_quota_token_missing','line_push_auth_rejected','outbox_claim_unresolved'})
+
+
+def _is_global(exc):
+    return isinstance(exc,RankingBlocked) and exc.reason in GLOBAL_BLOCKS
+
+
+class _Worker:
+    """The ranking worker's lease: renewed before work, required for every write of send state."""
+    def __init__(self,owner):
+        self.owner=owner
+
+    def renew(self):
+        if not renew_lease(WORKER_KEY,self.owner,WORKER_TTL):
+            raise RankingBlocked('worker_lease_lost','排名工作鎖已失效，停止發送')
+
+    def save(self,key,state):
+        if not put_many_leased({key:state},WORKER_KEY,self.owner,seconds=WORKER_TTL):
+            raise RankingBlocked('worker_lease_lost','排名工作鎖已失效，停止發送')
+
+
 def run(slot,dry_run=True,now=None,catch_up=False,*,observe_top10_acceptance=None):
+    """Top 10 first, then the four-mode report. Each has its own time budget and
+    its own failures; only GLOBAL_BLOCKS stop both. A Top 10 error is raised
+    after the four-mode report ran, a four-mode send error after Top 10 was sent,
+    so diagnostics keep the exact reason and later runs resend only what is left."""
     now=(now or local_now()).astimezone(TAIPEI);today=now.date()
     if slot not in ('morning','evening'):raise ValueError('slot錯誤')
     if not dry_run and not _in_send_window(now, slot, catch_up):
@@ -227,119 +276,186 @@ def run(slot,dry_run=True,now=None,catch_up=False,*,observe_top10_acceptance=Non
         current = local_now().astimezone(TAIPEI)
         if current.date() != today or not _in_send_window(current, slot, catch_up):
             raise RankingBlocked('send_window_expired', '排名報告已超過原發送時段')
-
-    def deliver_ranking(user, key, texts, preview, remaining, *, top10=False):
-        return deliver(user, key, texts, preview, remaining, before_send=require_current_window,
-                       on_accept=observe_top10_acceptance if top10 else None)
     init_db()
     if not is_session(today):return {'status':'closed','date':str(today)}
-    with leased('recommendations:worker',seconds=840) as acquired:
-        if not acquired:raise RankingBlocked('worker_busy','另一排名工作執行中')
-        deadline=time.monotonic()+600
-        from app.day_trader.reporting import preferences as four_preferences, refresh_cached, summary as four_summary
+    with owned_lease(WORKER_KEY,seconds=WORKER_TTL) as owner:
+        if not owner:raise RankingBlocked('worker_busy','另一排名工作執行中')
+        worker=_Worker(owner)
+        started=time.monotonic()
         members=[u for u in member_users() if can_use_personal(u)]
         users=[u for u in members if preferences(u)['enabled']]
-        four_users=[u for u in members if four_preferences(u).get('enabled')]
-        if not users and not four_users:return {'status':'no_subscribers'}
+        four_users,four_setup_failed=[],0
+        try:
+            from app.day_trader.reporting import preferences as four_preferences
+            four_users=[u for u in members if four_preferences(u).get('enabled')]
+        except Exception:
+            four_setup_failed=1  # Four-mode settings unreadable: Top 10 still goes out.
+        if not users and not four_users and not four_setup_failed:return {'status':'no_subscribers'}
+
+        def completed(prefix, user):
+            state = get(f'{prefix}:outbox:{today}:{slot}:{user}') or {}
+            return bool(state.get('messages')) and all(m.get('sent') for m in state['messages'])
         if not dry_run:
-            def completed(prefix, user):
-                state = get(f'{prefix}:outbox:{today}:{slot}:{user}') or {}
-                return bool(state.get('messages')) and all(m.get('sent') for m in state['messages'])
             users = [u for u in users if not completed('recommendations', u)]
             four_users = [u for u in four_users if not completed('four_rankings', u)]
-            if not users and not four_users:return {'status':'already_sent','date':str(today),'slot':slot}
+            if not users and not four_users and not four_setup_failed:
+                return {'status':'already_sent','date':str(today),'slot':slot}
         target=target_day(today,slot)
-        remaining=0 if dry_run else _line_request('line_quota_unavailable',quota)
-        initial_remaining=remaining
-        four_reports=four_build_failed=0
-        four_mode_rows={}  # rows per mode across users; counts only, no symbols
-        four_inputs={}  # why rows were left out, as counts of fixed phrases
-        snapshots=None
-        if any(dry_run or not get(f'four_rankings:outbox:{today}:{slot}:{u}') for u in four_users):
-            # Same target-day market rows as Top 10, so watchlist stocks whose
-            # cached quote already moved to another session still rank.
-            snapshots=ranking_snapshots(target)
-        four_inputs['snapshot_seconds']=int(time.monotonic()-(deadline-600))
-        four_started=time.monotonic()
-        for user in four_users:
-            if time.monotonic()>deadline:raise TimeoutError('排名工作超過時間預算')
-            four_key=f'four_rankings:outbox:{today}:{slot}:{user}'
-            if get(four_key) and not dry_run:
-                remaining=deliver_ranking(user,four_key,[],False,remaining)
-                continue
-            try:
-                four_report=refresh_cached(user,str(target),snapshots=snapshots,deadline=deadline)
-                from app.day_trader.ranking import LABELS as FOUR_LABELS
-                for mode in FOUR_LABELS:
-                    rows=(four_report.get('rankings') or {}).get(mode)
-                    four_mode_rows[mode]=four_mode_rows.get(mode,0)+(len(rows) if isinstance(rows,list) else 0)
-                _merge_counts(four_inputs,{'symbols_checked':four_report.get('symbols_checked') or 0,
-                                           'skipped':four_report.get('skipped') or {},
-                                           'missing_reasons':four_report.get('missing_reasons') or {}})
-                four_text=four_payload(four_report,four_summary) if any(four_report['rankings'].values()) else None
-            except Exception:
-                # This report is independent. Keep processing Top 10, but do
-                # not swallow outbox, quota or LINE delivery failures below.
-                four_build_failed+=1
-                continue
-            if four_text:
-                remaining=deliver_ranking(user,four_key,[four_text],dry_run,remaining)
-                four_reports+=1
-        four_inputs['four_seconds']=int(time.monotonic()-four_started)
-        print({'stage':'four_mode_timing','snapshot_seconds':four_inputs['snapshot_seconds'],
-               'four_seconds':four_inputs['four_seconds']},flush=True)
-        after_four=remaining
-        if not users:
-            return _delivery_result(dry_run,[],four_reports,initial_remaining,after_four,remaining,
-                                    four_build_failed=four_build_failed,four_mode_rows=four_mode_rows,four_inputs=four_inputs)
-        if not dry_run:
-            pending_users = []
-            for user in users:
-                key = f'recommendations:outbox:{today}:{slot}:{user}'
-                if get(key):
-                    remaining = deliver_ranking(user, key, [], False, remaining, top10=True)
-                else:
-                    pending_users.append(user)
-            users = pending_users
-            if not users:
-                return _delivery_result(False,[],four_reports,initial_remaining,after_four,remaining,
-                                        four_build_failed=four_build_failed,four_mode_rows=four_mode_rows,four_inputs=four_inputs)
-        from jobs.refresh_universe import build
-        from app.providers.universe import load
-        build()
-        if snapshots is None:snapshots=ranking_snapshots(target)
-        missing_markets=[]
-        for market,quotes in snapshots.items():
-            dates={v['date'] for k,v in quotes.items() if k!='_meta' and isinstance(v,dict) and 'date' in v}
-            if str(target) not in dates:
-                missing_markets.append(market)
-                snapshots[market]={}
-        print({'stage':'ranking_market_coverage','target_date':str(target),'missing_markets':missing_markets},flush=True)
-        if len(missing_markets)==2:raise RankingBlocked('target_quotes_missing','No target-date market quotes available')
-        symbols=sorted(set(s for s in load() if s.endswith(('.TW','.TWO'))))
-        partial=bool(missing_markets) or get('universe:scope',{}).get('partial',True) or any(not v.get('_meta',{}).get('complete',True) for v in snapshots.values())
-        reports=[]
-        for user in users:
-            if time.monotonic()>deadline:raise TimeoutError('排名工作超過時間預算')
-            key=f'recommendations:outbox:{today}:{slot}:{user}';pending=get(key)
-            if pending and not dry_run:
-                remaining=deliver_ranking(user,key,[],False,remaining,top10=True);continue
-            items,coverage=collect(symbols,snapshots,target,user,deadline)
-            # Market-only public stock codes, not a user's holdings or rules.
-            # The bounded existing price worker can repair one missing quote
-            # per scheduled run without increasing the daily provider cap.
-            gaps=coverage.pop('missing_price_symbols',None)
-            if gaps is not None:
-                put('market:price_gaps:'+str(target),{'at':time.time(),'target_date':str(target),'symbols':gaps})
-            report={**rank(items,settings_for(user),today),'coverage':coverage,'target_date':str(target),'date':str(today),'slot':slot,'slot_label':'11:30' if slot=='morning' else '19:30','universe_partial':partial,'missing_markets':missing_markets,'generated_at':now.isoformat()}
-            texts=[ranking_payload(report,settings.public_app_url)]
-            if not dry_run:
+        initial_remaining=0 if dry_run else _line_request('line_quota_unavailable',quota)
+        progress={'remaining':initial_remaining,'top10':0,'four':0}
+        shared={}
+
+        def market_rows():
+            """Target-day market rows, fetched once and never changed by a report."""
+            if 'snapshots' not in shared:
+                shared['snapshots']=ranking_snapshots(target)
+            return {market:dict(rows) for market,rows in shared['snapshots'].items()}
+
+        def send(user,key,texts,kind):
+            accepted=[0]
+
+            def on_accept():
+                accepted[0]+=1
+                if kind=='top10' and observe_top10_acceptance is not None:
+                    observe_top10_acceptance()
+
+            def before_send():
                 require_current_window()
-            put('recommendations:'+('preview:' if dry_run else 'latest:')+user,report)
-            remaining=deliver_ranking(user,key,texts,dry_run,remaining,top10=True)
-            reports.append({'matched':report['matched'],'round':report['round'],'coverage':coverage,'messages':len(texts)})
-        return _delivery_result(dry_run,reports,four_reports,initial_remaining,after_four,remaining,
-                                four_build_failed=four_build_failed,four_mode_rows=four_mode_rows,four_inputs=four_inputs)
+                worker.renew()
+            before=progress['remaining']
+            try:
+                after=deliver(user,key,texts,dry_run,before,before_send=before_send,on_accept=on_accept,
+                              save_state=worker.save)
+            except Exception:
+                # Count what LINE accepted, plus one push that may have gone out unconfirmed.
+                progress[kind]+=accepted[0]
+                progress['remaining']=before-accepted[0]-1
+                raise
+            progress[kind]+=before-after if not dry_run else 0
+            progress['remaining']=after
+
+        top10_out={'reports':[]}
+        four_out={'reports':0,'build_failed':four_setup_failed,'rows':{},'inputs':{}}
+        errors=[]
+        for stage,budget,work in (('top10',TOP10_BUDGET,lambda deadline:_run_top10(
+                                        users,today,slot,target,now,dry_run,deadline,market_rows,send,
+                                        require_current_window,top10_out)),
+                                  ('four',FOUR_BUDGET,lambda deadline:_run_four(
+                                        four_users,today,slot,target,dry_run,deadline,market_rows,send,four_out))):
+            if not dry_run:
+                worker.renew()
+            try:
+                work(time.monotonic()+budget)
+            except Exception as exc:
+                if _is_global(exc):
+                    exc.counts={'top10_messages_accepted':progress['top10'],
+                                'four_rank_messages_accepted':progress['four']}
+                    raise
+                errors.append(exc)
+        four_inputs=four_out['inputs']
+        print({'stage':'ranking_timing','total_seconds':int(time.monotonic()-started),
+               'snapshot_seconds':four_inputs.get('snapshot_seconds',0),
+               'four_seconds':four_inputs.get('four_seconds',0)},flush=True)
+        if errors:
+            exc=errors[0]  # Top 10's error first; otherwise the four-mode one.
+            exc.counts={'top10_messages_accepted':progress['top10'],'four_rank_messages_accepted':progress['four']}
+            raise exc
+        return {
+            'four_mode_rows': four_out['rows'],
+            'four_inputs': four_inputs,
+            'status': 'preview' if dry_run else ('partial' if four_out['build_failed'] else 'sent'),
+            'reports': top10_out['reports'],
+            'four_reports': four_out['reports'],
+            'four_build_failed': four_out['build_failed'],
+            'messages_sent': initial_remaining-progress['remaining'],
+            'top10_messages_accepted': progress['top10'],
+            'four_rank_messages_accepted': progress['four'],
+        }
+
+
+def _run_top10(users,today,slot,target,now,dry_run,deadline,market_rows,send,require_current_window,out):
+    if not users:return
+    if not dry_run:
+        # Resend stored outboxes first: they need no fresh market data.
+        pending_users=[]
+        for user in users:
+            key=f'recommendations:outbox:{today}:{slot}:{user}'
+            if get(key):send(user,key,[],'top10')
+            else:pending_users.append(user)
+        users=pending_users
+        if not users:return
+    from jobs.refresh_universe import build
+    from app.providers.universe import load
+    build()
+    snapshots=market_rows()
+    missing_markets=[]
+    for market,quotes in snapshots.items():
+        dates={v['date'] for k,v in quotes.items() if k!='_meta' and isinstance(v,dict) and 'date' in v}
+        if str(target) not in dates:
+            missing_markets.append(market)
+            snapshots[market]={}
+    print({'stage':'ranking_market_coverage','target_date':str(target),'missing_markets':missing_markets},flush=True)
+    if len(missing_markets)==2:raise RankingBlocked('target_quotes_missing','No target-date market quotes available')
+    symbols=sorted(set(s for s in load() if s.endswith(('.TW','.TWO'))))
+    partial=bool(missing_markets) or get('universe:scope',{}).get('partial',True) or any(not v.get('_meta',{}).get('complete',True) for v in snapshots.values())
+    for user in users:
+        if time.monotonic()>deadline:raise TimeoutError('排名工作超過時間預算')
+        key=f'recommendations:outbox:{today}:{slot}:{user}'
+        if get(key) and not dry_run:
+            send(user,key,[],'top10');continue
+        items,coverage=collect(symbols,snapshots,target,user,deadline)
+        # Market-only public stock codes, not a user's holdings or rules.
+        # The bounded existing price worker can repair one missing quote
+        # per scheduled run without increasing the daily provider cap.
+        gaps=coverage.pop('missing_price_symbols',None)
+        if gaps is not None:
+            put('market:price_gaps:'+str(target),{'at':time.time(),'target_date':str(target),'symbols':gaps})
+        report={**rank(items,settings_for(user),today),'coverage':coverage,'target_date':str(target),'date':str(today),'slot':slot,'slot_label':'11:30' if slot=='morning' else '19:30','universe_partial':partial,'missing_markets':missing_markets,'generated_at':now.isoformat()}
+        texts=[ranking_payload(report,settings.public_app_url)]
+        if not dry_run:
+            require_current_window()
+        put('recommendations:'+('preview:' if dry_run else 'latest:')+user,report)
+        send(user,key,texts,'top10')
+        out['reports'].append({'matched':report['matched'],'round':report['round'],'coverage':coverage,'messages':len(texts)})
+
+
+def _run_four(users,today,slot,target,dry_run,deadline,market_rows,send,out):
+    if not users:return
+    from app.day_trader.reporting import refresh_cached, summary as four_summary
+    from app.day_trader.ranking import LABELS as FOUR_LABELS
+    four_inputs=out['inputs']
+    began=time.monotonic()
+    snapshots=None
+    if any(dry_run or not get(f'four_rankings:outbox:{today}:{slot}:{u}') for u in users):
+        # Same target-day market rows as Top 10, so watchlist stocks whose
+        # cached quote already moved to another session still rank.
+        snapshots=market_rows()
+    four_inputs['snapshot_seconds']=int(time.monotonic()-began)
+    four_started=time.monotonic()
+    for user in users:
+        if time.monotonic()>deadline:raise TimeoutError('排名工作超過時間預算')
+        four_key=f'four_rankings:outbox:{today}:{slot}:{user}'
+        if get(four_key) and not dry_run:
+            send(user,four_key,[],'four')
+            continue
+        try:
+            four_report=refresh_cached(user,str(target),snapshots=snapshots,deadline=deadline)
+            for mode in FOUR_LABELS:
+                rows=(four_report.get('rankings') or {}).get(mode)
+                out['rows'][mode]=out['rows'].get(mode,0)+(len(rows) if isinstance(rows,list) else 0)
+            _merge_counts(four_inputs,{'symbols_checked':four_report.get('symbols_checked') or 0,
+                                       'skipped':four_report.get('skipped') or {},
+                                       'missing_reasons':four_report.get('missing_reasons') or {}})
+            four_text=four_payload(four_report,four_summary) if any(four_report['rankings'].values()) else None
+        except Exception:
+            # This user's report is independent. Do not swallow outbox, quota
+            # or LINE delivery failures below.
+            out['build_failed']+=1
+            continue
+        if four_text:
+            send(user,four_key,[four_text],'four')
+            out['reports']+=1
+    four_inputs['four_seconds']=int(time.monotonic()-four_started)
 
 
 def main(argv=None):

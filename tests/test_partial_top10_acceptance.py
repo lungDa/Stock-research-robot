@@ -133,11 +133,11 @@ def test_api_acceptance_survives_failure_to_update_outbox(worker, monkeypatch, c
     seed(TOP, [False])
     monkeypatch.setattr(recommend, "push", lambda *a: accepted())
 
-    def storage_failure(key, value):
-        assert key == TOP
+    def storage_failure(documents, key, owner, seconds=180):
+        assert list(documents) == [TOP]
         raise RuntimeError("private storage failure")
 
-    monkeypatch.setattr(recommend, "put", storage_failure)
+    monkeypatch.setattr(recommend, "put_many_leased", storage_failure)
     http_run()
     audit = event(capsys)
     assert audit["outcome"] == "failed" and audit["reason"] == "unexpected_failure"
