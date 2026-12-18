@@ -1,0 +1,91 @@
+"""Live orders stay inside their own path: research, shadow agents, UI and test code can never send.
+
+Checked on the source (AST), so a new import or call fails here before it can run anywhere."""
+import ast
+import pathlib
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+ORDER_MODULES = {'app.providers.yuanta_spark_orders', 'app.trading.live_executor', 'app.trading.live_ledger'}
+# Exactly the modules that may import the order modules above, and why.
+ORDER_IMPORTERS = {
+    'app/providers/yuanta_spark.py',   # validates inside the provider
+    'app/trading/live_executor.py',    # the executor
+    'app/api/trade.py',                # signs confirmed cards into the ledger
+    'app/channels/commands.py',        # LINE 查單 / 取消
+    'app/db.py',                       # registers the ledger tables
+    'jobs/spark_live.py',              # runs the executor
+    'jobs/trade_wake.py',              # reads the ledger to decide when to wake
+}
+
+
+def sources():
+    for folder in ('app', 'jobs', 'scripts'):
+        for path in sorted((ROOT / folder).rglob('*.py')):
+            yield path.relative_to(ROOT).as_posix(), ast.parse(path.read_text(encoding='utf-8'), str(path))
+
+
+def imported(tree, here):
+    names = set()
+    package = here[:-3].replace('/', '.').rsplit('.', 1)[0]
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            base = node.module or ''
+            if node.level:
+                parts = package.split('.')
+                base = '.'.join(parts[:len(parts) - node.level + 1] + ([base] if base else []))
+            names.add(base)
+            names.update(f'{base}.{alias.name}' for alias in node.names)
+    return names
+
+
+def calls(tree):
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            yield node
+
+
+def name_of(func):
+    return func.attr if isinstance(func, ast.Attribute) else getattr(func, 'id', '')
+
+
+def test_only_listed_modules_import_order_code():
+    found = {path for path, tree in sources() if imported(tree, path) & ORDER_MODULES}
+    assert found == ORDER_IMPORTERS
+
+
+def test_only_the_executor_places_orders():
+    found = {path for path, tree in sources() for call in calls(tree) if name_of(call.func) == 'place_stock_order'}
+    assert found == {'app/trading/live_executor.py'}
+
+
+def test_only_the_live_job_opens_a_session_that_may_send():
+    found = set()
+    for path, tree in sources():
+        for call in calls(tree):
+            for keyword in call.keywords:
+                if keyword.arg == 'allow_orders' and not (
+                        isinstance(keyword.value, ast.Constant) and keyword.value.value is False):
+                    found.add(path)
+            if any(k.arg is None for k in call.keywords) and name_of(call.func) in ('SparkSession', 'session_factory'):
+                found.add(path)  # **kwargs could carry allow_orders: only allowed where listed.
+    assert found <= {'jobs/spark_live.py'}
+
+
+def test_only_the_provider_calls_the_sdk_order_method():
+    found = set()
+    for path, tree in sources():
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Constant) and node.value == 'SendStockOrder':
+                found.add(path)
+            if isinstance(node, ast.Name) and node.id == 'ORDER_METHOD':
+                found.add(path)
+    assert found == {'app/providers/yuanta_spark.py'}
+
+
+def test_real_order_paths_never_use_default_limits():
+    found = {path for path, tree in sources() for call in calls(tree)
+             if isinstance(call.func, ast.Attribute) and call.func.attr == 'from_env'
+             and isinstance(call.func.value, (ast.Name, ast.Attribute)) and name_of(call.func.value) == 'OrderLimits'}
+    assert found == set()

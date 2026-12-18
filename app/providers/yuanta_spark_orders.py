@@ -87,6 +87,52 @@ class OrderLimits:
             max_notional_per_day=positive("SPARK_MAX_NOTIONAL_PER_DAY", base.max_notional_per_day, Decimal),
         )
 
+    @classmethod
+    def required_from_env(cls, env, names=None):
+        """Limits that must all be set (no defaults): a missing or blank one is ``limits_not_set``,
+        a bad one ``invalid_limit``. Real buys use this (owner, 2026-12-18: no limit, no buying)."""
+        names = BUY_LIMIT_VARS if names is None else names
+        values = [str(env.get(name, "") or "").strip() for name in names]
+        if not all(values):
+            raise OrderRejected("limits_not_set")
+        return cls(max_shares_per_order=_positive(values[0], int),
+                   max_notional_per_order=_positive(values[1], Decimal),
+                   max_orders_per_day=_positive(values[2], int),
+                   max_notional_per_day=_positive(values[3], Decimal))
+
+
+BUY_LIMIT_VARS = ("SPARK_MAX_SHARES_PER_ORDER", "SPARK_MAX_NOTIONAL_PER_ORDER",
+                  "SPARK_MAX_ORDERS_PER_DAY", "SPARK_MAX_NOTIONAL_PER_DAY")
+SELL_LIMIT_VARS = ("SPARK_MAX_SELL_SHARES_PER_ORDER", "SPARK_MAX_SELL_NOTIONAL_PER_ORDER",
+                   "SPARK_MAX_SELL_ORDERS_PER_DAY", "SPARK_MAX_SELL_NOTIONAL_PER_DAY")
+# Sells with no sell limits set: the caller caps every sell by the position it came from
+# (shares actually bought for that order and not yet sold, broker's sellable count). These
+# numbers only keep validate() working; they are never what limits a sell.
+POSITION_ONLY = OrderLimits(max_shares_per_order=999_000, max_notional_per_order=Decimal("1000000000"),
+                            max_orders_per_day=200, max_notional_per_day=Decimal("100000000000"))
+
+
+def _positive(raw, kind):
+    try:
+        value = kind(raw)
+    except (InvalidOperation, ValueError):
+        raise OrderRejected("invalid_limit") from None
+    if (kind is Decimal and not value.is_finite()) or value <= 0:
+        raise OrderRejected("invalid_limit")
+    return value
+
+
+def sell_limits_from_env(env):
+    """("position_only", POSITION_ONLY) when no sell limit is set, ("explicit", limits) when all
+    four are; a partial set is ``sell_limits_incomplete`` and a bad value ``invalid_limit``, so
+    nobody loses the money caps by deleting only some of them."""
+    values = [str(env.get(name, "") or "").strip() for name in SELL_LIMIT_VARS]
+    if not any(values):
+        return "position_only", POSITION_ONLY
+    if not all(values):
+        raise OrderRejected("sell_limits_incomplete")
+    return "explicit", OrderLimits.required_from_env(env, SELL_LIMIT_VARS)
+
 
 @dataclass(frozen=True)
 class DayUsage:

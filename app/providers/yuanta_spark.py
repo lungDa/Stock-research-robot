@@ -1144,8 +1144,9 @@ class SparkSession:
         clear, complete acceptance is ``unknown`` and must be reconciled from
         the broker's report.
 
-        Buy limits always come from this process's environment
-        (``SPARK_MAX_*``), whatever the caller passes. ``guard`` is called right
+        Limits for new orders always come from this process's environment
+        (``SPARK_MAX_*`` for buys, all required; ``SPARK_MAX_SELL_*`` for sells), whatever
+        the caller passes. ``guard`` is called right
         before the SDK call, after any rate-limit wait; when it returns False,
         ``OrderHalted`` is raised and nothing is sent.
         """
@@ -1174,8 +1175,13 @@ class SparkSession:
                 raise so.OrderRejected("stale_price_band")
         if guard is None:
             raise PermissionError("an order needs the caller's last check")
+        # Limits for new orders always come from this process's environment, never the caller:
+        # buys need every limit set; sells use the sell limits, or the caller's position caps
+        # when none is set (see so.sell_limits_from_env).
         if request.action == "new" and request.side == "buy":
-            limits = so.OrderLimits.from_env(os.environ)
+            limits = so.OrderLimits.required_from_env(os.environ)
+        elif request.action == "new":
+            _, limits = so.sell_limits_from_env(os.environ)
         fields, _ = so.validate(request, limits=limits, band=band, usage=usage, now=self._now(),
                                 account=self.settings.account, instrument=instrument, trading_day=trading_day,
                                 original=original, production=self.settings.environment == "PROD",

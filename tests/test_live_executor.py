@@ -32,7 +32,7 @@ def intent(**kw):
 
 class Broker:
     def __init__(self):
-        self.settings = type('S', (), {'account': ACCOUNT})()
+        self.settings = type('S', (), {'account': ACCOUNT, 'environment': 'PROD'})()
         self.sent = []
         self.orders = []      # StkOrderList rows
         self.trades = []      # StkTradeList rows
@@ -89,7 +89,8 @@ class Broker:
 
 def make(broker, env=None, notices=None):
     env = {'TRADE_SIGNING_KEY': KEY, 'TRADE_OWNER_LINE_ID': OWNER, 'SPARK_MAX_SHARES_PER_ORDER': '2000',
-           'SPARK_MAX_NOTIONAL_PER_ORDER': '3000000', 'SPARK_MAX_NOTIONAL_PER_DAY': '5000000', **(env or {})}
+           'SPARK_MAX_NOTIONAL_PER_ORDER': '3000000', 'SPARK_MAX_ORDERS_PER_DAY': '5',
+           'SPARK_MAX_NOTIONAL_PER_DAY': '5000000', **(env or {})}
     sink = notices if notices is not None else []
     ex = lx.Executor(broker, env=env, is_session=lambda day: day.weekday() < 5,
                      notify_send=lambda owner, text, key: sink.append((owner, text, key)))
@@ -1493,3 +1494,149 @@ def test_refused_cancel_then_deadline_warns_twice_to_the_owner_only():
     warned = [(o, t) for o, t, _ in notices if '撤單' in t]
     assert len(warned) == 2 and {o for o, _ in warned} == {OWNER}
     assert len([1 for _, t in warned if '撤單截止' in t]) == 1
+
+
+# -- limits (owner, 2026-12-18) and environment ---------------------------------
+FULL_SELL = {'SPARK_MAX_SELL_SHARES_PER_ORDER': '2000', 'SPARK_MAX_SELL_NOTIONAL_PER_ORDER': '3000000',
+             'SPARK_MAX_SELL_ORDERS_PER_DAY': '5', 'SPARK_MAX_SELL_NOTIONAL_PER_DAY': '5000000'}
+
+
+@pytest.mark.parametrize('missing', ['SPARK_MAX_SHARES_PER_ORDER', 'SPARK_MAX_NOTIONAL_PER_ORDER',
+                                     'SPARK_MAX_ORDERS_PER_DAY', 'SPARK_MAX_NOTIONAL_PER_DAY'])
+def test_no_buy_when_any_buy_limit_is_missing_and_nothing_freezes(missing):
+    arm(**ODD10)
+    broker, notices = Broker(), []
+    ex = make(broker, notices=notices, env={missing: ''})
+    run(ex, at(DAY1, 9, 0, 5))
+    run(ex, at(DAY1, 9, 1))
+    row = ledger.get_intent('i' * 20)
+    assert broker.sent == [] and row.state == 'active'
+    texts = [t for _, t, _ in notices if '下單額度' in t]
+    assert len(texts) == 1 and '今天不送新的買單' in texts[0]
+
+
+def test_bad_buy_limit_also_stops_buys_only():
+    arm(**ODD10)
+    broker, notices = Broker(), []
+    run(make(broker, notices=notices, env={'SPARK_MAX_ORDERS_PER_DAY': '0'}), at(DAY1, 9, 0, 5))
+    assert broker.sent == [] and any('格式錯誤' in t for _, t, _ in notices)
+    assert ledger.get_intent('i' * 20).state == 'active'
+
+
+def test_sells_and_cancels_go_on_without_buy_limits():
+    arm(**ODD10)
+    broker, notices = Broker(), []
+    ex = make(broker, notices=notices)
+    run(ex, at(DAY1, 9, 0, 5))
+    broker.fill(broker.sent[0], 4, 940.0)
+    close(ex, DAY1)
+    new_day(broker, DAY2)
+    broker.store['StkStoreList'][0].update(TradingQty=4, OddTradingQty=4)
+    ex = make(broker, notices=notices, env={'SPARK_MAX_NOTIONAL_PER_DAY': ''})
+    run(ex, at(DAY2, 9, 0, 5))
+    assert [(r.side, r.shares) for r in broker.sent[1:]] == [('sell', 4)]  # The re-buy of 6 waits for limits.
+    ledger.request_cancel('i' * 20, OWNER)
+    run(ex, at(DAY2, 9, 10), mono=at(DAY2, 9, 10).timestamp() + 100)
+    assert broker.sent[-1].action == 'cancel'
+
+
+def test_partly_set_sell_limits_stop_new_sells_only():
+    arm(**ODD10)
+    broker, notices = Broker(), []
+    ex = make(broker, notices=notices)
+    run(ex, at(DAY1, 9, 0, 5))
+    broker.fill(broker.sent[0], 4, 940.0)
+    close(ex, DAY1)
+    new_day(broker, DAY2)
+    broker.store['StkStoreList'][0].update(TradingQty=4, OddTradingQty=4)
+    ex = make(broker, notices=notices, env={'SPARK_MAX_SELL_SHARES_PER_ORDER': '100'})
+    run(ex, at(DAY2, 9, 0, 5))
+    assert [(r.side, r.shares) for r in broker.sent[1:]] == [('buy', 6)]
+    assert any('只設定了一部分' in t and '賣單' in t for _, t, _ in notices)
+    assert ledger.get_intent('i' * 20).state == 'holding'
+
+
+def test_explicit_sell_day_limit_skips_the_day_before_any_part_is_sent():
+    arm(legs=[{'board': 'regular', 'shares': 1000}, {'board': 'odd', 'shares': 10}], shares=1010,
+        notional='949400.00')
+    broker, notices = Broker(), []
+    ex = make(broker, notices=notices)
+    run(ex, at(DAY1, 9, 0, 5))
+    broker.fill(broker.sent[0], 1000, 940.0)
+    broker.fill(broker.sent[1], 10, 940.0)
+    close(ex, DAY1)
+    new_day(broker, DAY2)
+    broker.store['StkStoreList'][0].update(TradingQty=1010, OddTradingQty=10)
+    # 1000 @ 990 fits, the 10-share part would take the day over 990,000.
+    ex = make(broker, notices=notices, env={**FULL_SELL, 'SPARK_MAX_SELL_NOTIONAL_PER_DAY': '995000'})
+    run(ex, at(DAY2, 9, 0, 5))
+    assert [r for r in broker.sent if r.side == 'sell'] == []
+    assert any('超過賣出額度' in t for _, t, _ in notices)
+    close(ex, DAY2)
+    assert ledger.get_intent('i' * 20).state == 'holding'  # Kept; placed again on a later session.
+
+
+def test_explicit_sell_limits_count_every_order_of_the_day():
+    arm(**ODD10)
+    broker = Broker()
+    ex = make(broker)
+    run(ex, at(DAY1, 9, 0, 5))
+    broker.fill(broker.sent[0], 10, 940.0)
+    close(ex, DAY1)
+    new_day(broker, DAY2)
+    broker.store['StkStoreList'][0].update(TradingQty=10, OddTradingQty=10)
+    ex = make(broker, env={**FULL_SELL, 'SPARK_MAX_SELL_ORDERS_PER_DAY': '1'})
+    run(ex, at(DAY2, 9, 0, 5))
+    assert [(r.side, r.shares) for r in broker.sent[1:]] == [('sell', 10)]
+    assert ex.usage(DAY2, side='sell') == so.DayUsage(orders=1, notional=Decimal('9900.00'))
+    assert ex.usage(DAY2, side='buy') == so.DayUsage()  # Sells never use up the buy quota.
+
+
+@pytest.mark.parametrize('bought,sold,problem', [(10, 0, ''), (10, 10, ''), (0, 0, ''), (11, 0, 'over_bought'),
+                                                 (4, 5, 'over_sold'), (-1, 0, 'negative'), (4, -1, 'negative')])
+def test_position_problem(bought, sold, problem):
+    assert lx.position_problem(intent(**ODD10), bought, sold) == problem
+
+
+def test_abnormal_position_freezes_instead_of_selling(monkeypatch):
+    arm(**ODD10)
+    broker, notices = Broker(), []
+    ex = make(broker, notices=notices)
+    run(ex, at(DAY1, 9, 0, 5))
+    broker.fill(broker.sent[0], 4, 940.0)
+    close(ex, DAY1)
+    new_day(broker, DAY2)
+    broker.store['StkStoreList'][0].update(TradingQty=40, OddTradingQty=40)
+    ex = make(broker, notices=notices)
+    real = lx.position
+    monkeypatch.setattr(lx, 'position', lambda orders: (lambda b, c, s: (b, c, 7))(*real(orders)))  # sold 7 > bought 4
+    monkeypatch.setattr(ex, 'trusted', lambda row: True)
+    run(ex, at(DAY2, 9, 0, 5))
+    row = ledger.get_intent('i' * 20)
+    assert (row.state, row.reason) == ('frozen', 'position_over_sold')
+    assert not [r for r in broker.sent if r.side == 'sell']
+
+
+def test_uat_login_never_touches_the_ledger():
+    arm(**ODD10)
+    broker = Broker()
+    broker.settings.environment = 'UAT'
+    ex = make(broker)
+    run(ex, at(DAY1, 9, 0, 5))
+    assert broker.sent == [] and ledger.get_intent('i' * 20).state == 'armed' and ex.counters.halted == 1
+    from app.db import Session, Lease
+    with Session() as s:
+        assert s.query(Lease).count() == 0  # Not even the executor lease.
+
+
+def test_display_copies_and_test_cards_are_never_executed():
+    from app.db import put
+    # A saved test card, and a forged display copy claiming to be live: neither is a signed ledger row.
+    put('trade:intent:' + 'a' * 20, {'id': 'a' * 20, 'owner': OWNER, 'status': 'pending_review',
+                                     'intent': {**intent(**ODD10), 'execution': 'save_only'}})
+    put('trade:intent:' + 'b' * 20, {'id': 'b' * 20, 'owner': OWNER, 'status': 'armed',
+                                     'intent': {**intent(**ODD10), 'execution': 'live_v1'}})
+    assert not lx.needs_run(DAY1)
+    broker = Broker()
+    run(make(broker), at(DAY1, 9, 0, 5))
+    assert broker.sent == []
