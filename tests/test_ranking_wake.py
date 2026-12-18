@@ -350,3 +350,19 @@ def test_older_slot_waits_while_the_newer_slots_run_is_pending():
     assert workers[:2] == [('19:30:00', 'evening'), ('20:00:00', 'evening')] or \
         [w for w in workers if w[0] == '19:30:00'] == [('19:30:00', 'evening')]
     assert ('19:30:00', 'morning') not in workers
+
+
+def test_capped_newer_slot_with_a_pending_run_still_blocks_the_older_one():
+    fake = Fake(at(19, 30))
+    fake.run_done = False
+    calls = []
+
+    def answer(f, wf, inputs):
+        calls.append(inputs['slot'])
+        if len(calls) < rw.RETRY_CAP:
+            raise RuntimeError('http_503')  # Nine failed evening POSTs, the tenth is taken and queues.
+    fake.on_send = answer
+    fake.run()
+    workers = fake.workers()
+    assert [w[1] for w in workers[:rw.RETRY_CAP]] == ['evening'] * rw.RETRY_CAP
+    assert workers[rw.RETRY_CAP] == ('20:09:00', 'morning')  # Only after that run's RESULT_WAIT.

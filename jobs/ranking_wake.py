@@ -273,15 +273,16 @@ def run(env=None, *, clock=time.time, sleep=time.sleep, session=None, read=None,
                 open_slots = []
             wake = []
             acted = False
-            for slot in open_slots:
-                when = ready_at(slot)
-                if when <= clock():
-                    stop = start_worker(slot)
-                    if stop is not None:
-                        return stop
-                    acted = True
-                    break
-                wake.append(when)
+            for slot in (due if open_slots else []):  # Newest first; a capped slot can still block.
+                if slot in open_slots:
+                    when = ready_at(slot)
+                    if when <= clock():
+                        stop = start_worker(slot)
+                        if stop is not None:
+                            return stop
+                        acted = True
+                        break
+                    wake.append(when)
                 last = read(last_key(slot), None)
                 running = (last_run(slot) or (0, False))[1]
                 if running or (isinstance(last, dict) and last.get('accepted') is False):
