@@ -84,7 +84,8 @@ def test_on_disk_invalid_file_blocks_batch(tmp_path, failure):
     [("../2002", "2024-05")],
     [("2002", "../../05")],
     [("2002", "2024-13")],
-    [("2002", f"20{10+i}-05") for i in range(25)],
+    # One more than the batch limit (MAX_BATCH_REPORTS = 96).
+    [("2002", f"{2010 + i // 12}-{i % 12 + 1:02d}") for i in range(97)],
 ])
 def test_invalid_scope_rejected_before_opening_originals(tmp_path, monkeypatch, pairs):
     def unexpected(*args):
