@@ -11,6 +11,8 @@ import re
 import threading
 import time
 import requests
+
+from app.services import source_health
 from app.db import get_many, put_many
 from app.providers.bounded_http import (MalformedJSONError, NoRecordsError,
                                          ResourceLimitError, fetch_json)
@@ -32,6 +34,7 @@ MARKET_BUDGET_SECONDS = 60
 ATTEMPT_SECONDS = 18
 # TPEx sometimes pauses longer than 2 s before the first byte.
 SOCKET_TIMEOUT = (4, 8)
+SOCKET_TIMEOUTS = {'TWO': (5, 15)}  # TPEx is often slow to start answering a GitHub runner.
 ATTEMPTS = 3
 BACKOFF_SECONDS = (2, 5)
 DB_SECONDS = 15
@@ -158,7 +161,7 @@ def _download(market, fetcher, sleep, clock=time.monotonic, budget=MARKET_BUDGET
             if remaining < 1:
                 raise DownloadTimeout('官方公司名錄剩餘時間不足')
             seconds = min(ATTEMPT_SECONDS, remaining)
-            socket_timeout = tuple(min(part, seconds) for part in SOCKET_TIMEOUT)
+            socket_timeout = tuple(min(part, seconds) for part in SOCKET_TIMEOUTS.get(market, SOCKET_TIMEOUT))
             return _bounded_call(
                 lambda: _fetch_registry(market, fetcher, seconds, socket_timeout),
                 deadline, clock)
@@ -202,11 +205,14 @@ def refresh(market, now=None, fetcher=fetch_json, sleep=time.sleep, clock=time.t
             pass
         # Re-check the old registry after the error write, not at start.
         age = usable_cache(market, max(failed_at, clock()), old)
+        source_health.record('catalog:' + market, 'fail' if age is None else 'stale_fallback',
+                             type(exc).__name__, now=failed_at)
         if age is None:
             raise
         return {'market': market, 'status': 'stale_cache', 'error': type(exc).__name__,
                 'age_hours': round(age / 3600, 1), 'count': len(old['data'])}
     put(key, record)
+    source_health.record('catalog:' + market, 'ok', now=finished)
     return {'market': market, 'status': 'updated', 'count': len(data)}
 
 

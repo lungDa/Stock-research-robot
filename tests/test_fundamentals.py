@@ -66,7 +66,10 @@ def test_worker_two_requests_cooldown_and_partial_merge(monkeypatch):
     monkeypatch.setattr(job,'fetch_json',fetch)
     job.run();job.run()
     assert len(calls)==2
-    assert all(c['max_bytes']==1048576 and c['seconds']==6 and c['array'] for c in calls)
+    assert all(c['max_bytes']==1048576 and c['array'] for c in calls)
+    # TW keeps the short budget; TPEx gets the patient background budget.
+    assert (calls[0]['seconds'],calls[0]['socket_timeout'])==(6,(2,2))
+    assert (calls[1]['seconds'],calls[1]['socket_timeout'])==(20,(5,15))
     assert get('fundamentals:feed:https://1')['complete'] is False
     assert attach(base())['eps']==4
 
@@ -94,5 +97,82 @@ def test_timeout_retries_earlier_without_erasing_last_success(monkeypatch):
     monkeypatch.setattr(job, 'fetch_json', timeout)
     put(key, {'updated_at': 2000, 'count': 100, 'complete': True})
     assert job._run()[0]['status'] == 'failed:ReadTimeout'
-    assert get(key) == {'updated_at': 2000, 'count': 100, 'complete': True,
-                        'next_attempt': now + 3600}
+    assert get(key) == {'updated_at': 2000, 'count': 100, 'complete': True, 'attempts': [now],
+                        'next_attempt': now + 3600, 'retry': True, 'failed_at': now}
+
+
+
+def _feeds(monkeypatch, n=5):
+    feeds=[('TW','eps',f'https://f{i}') for i in range(n)]
+    monkeypatch.setattr(job,'FEEDS',feeds)
+    return feeds
+
+
+def test_due_temporary_failure_is_retried_before_the_rotation_comes_back(monkeypatch):
+    import requests
+    _feeds(monkeypatch,6)
+    clock={'now':100000}
+    monkeypatch.setattr(job.time,'time',lambda: clock['now'])
+    calls=[]; f0=[]
+    def fetch(url,**kw):
+        calls.append(url)
+        if url=='https://f0' and not f0:
+            f0.append(1)
+            raise requests.ReadTimeout('slow')
+        return {'records':[row(年度='115',季別='3',**{'基本每股盈餘（元）':'4'})],'complete':True}
+    monkeypatch.setattr(job,'fetch_json',fetch)
+    job._run()                                  # f0 times out, f1 ok; cursor -> 2
+    assert calls==['https://f0','https://f1'] and get('fundamentals:cursor')['value']==2
+    clock['now']+=1800; calls.clear(); job._run()  # not due yet: normal rotation f2, f3
+    assert calls==['https://f2','https://f3']
+    clock['now']+=1900; calls.clear(); out=job._run()  # due: f0 first, then one rotation step f4
+    assert calls==['https://f0','https://f4'] and out[0].get('retry') and get('fundamentals:cursor')['value']==5
+    assert 'retry' not in get('fundamentals:feed:https://f0')
+
+
+def test_rolling_cap_of_three_attempts_per_day(monkeypatch):
+    import requests
+    _feeds(monkeypatch,3)
+    clock={'now':100000}
+    monkeypatch.setattr(job.time,'time',lambda: clock['now'])
+    hits=[]
+    def fetch(url,**kw):
+        hits.append(url)
+        raise requests.ConnectionError('down') if url=='https://f0' else requests.HTTPError(response=type('R',(),{'status_code':404})())
+    monkeypatch.setattr(job,'fetch_json',fetch)
+    for _ in range(8):
+        job._run(); clock['now']+=3700
+    assert hits.count('https://f0')==3
+    state=get('fundamentals:feed:https://f0')
+    assert 'retry' not in state and state['next_attempt']>=min(state['attempts'])+86400
+
+
+def test_429_waits_two_hours_and_cut_stream_is_retried(monkeypatch):
+    import requests
+    _feeds(monkeypatch,2)
+    monkeypatch.setattr(job.time,'time',lambda: 1000)
+    seq=iter([requests.HTTPError(response=type('R',(),{'status_code':429})()),
+              {'records':[row(年度='115',季別='3',**{'基本每股盈餘（元）':'4'})],'complete':False,'reason':'時間預算'}])
+    def fetch(url,**kw):
+        v=next(seq)
+        if isinstance(v,Exception): raise v
+        return v
+    monkeypatch.setattr(job,'fetch_json',fetch)
+    job._run()
+    assert get('fundamentals:feed:https://f0')['next_attempt']==1000+7200
+    one=get('fundamentals:feed:https://f1')
+    assert one['next_attempt']==1000+3600 and one['retry'] and 'complete_at' not in one
+
+
+def test_records_source_health(monkeypatch):
+    import requests
+    from app.services import source_health
+    _feeds(monkeypatch,2)
+    def fetch(url,**kw):
+        if url=='https://f0': raise requests.ReadTimeout('x')
+        return {'records':[row(年度='115',季別='3',**{'基本每股盈餘（元）':'4'})],'complete':True}
+    monkeypatch.setattr(job,'fetch_json',fetch)
+    job._run()
+    assert get('source_health:fundamentals:f0')['last_error']=='ReadTimeout'
+    assert get('source_health:fundamentals:f1')['consecutive_failures']==0
+    assert {'fundamentals:f0','fundamentals:f1'} <= set(get(source_health.INDEX))
