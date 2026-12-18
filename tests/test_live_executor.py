@@ -1151,6 +1151,29 @@ def test_a_send_that_failed_before_the_sdk_call_is_not_counted_and_not_reconcile
     assert len(broker.sent) == 1
 
 
+def test_a_failing_last_check_inside_the_provider_counts_nothing_and_freezes_nothing():
+    from app.providers import yuanta_spark_orders as so
+    arm(legs=[{'board': 'odd', 'shares': 1}], shares=1, notional='940.00')
+    broker = Broker()
+    real = broker.place_stock_order
+
+    def place(request, **kw):  # Like the provider: an error in the caller's last check is "not sent".
+        def broken():
+            raise RuntimeError('database is locked')
+        try:
+            broken()
+        except Exception:
+            raise so.OrderNotSent('guard_failed') from None
+        return real(request, **kw)
+    broker.place_stock_order = place
+    ex = make(broker)
+    run(ex, at(DAY1, 9, 0, 5))
+    assert broker.sent == [] and ex.usage(DAY1).orders == 0 and ex.counters.sent == 0
+    assert [(o.state, o.code) for o in ledger.orders_for('i' * 20)] == [('rejected', 'pre_guard_failed')]
+    close(ex, DAY1)
+    assert ledger.get_intent('i' * 20).state == 'active'
+
+
 @pytest.mark.parametrize('state,code,counts', [
     ('accepted', '', True), ('rejected', 'no_funds', True), ('rejected', 'err_13033', True),
     ('rejected', 'halted', False), ('rejected', 'orders_disabled', False), ('rejected', 'pre_band', False),

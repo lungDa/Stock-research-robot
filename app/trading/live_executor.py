@@ -719,7 +719,6 @@ class Executor:
             return False  # The intent or the lease changed under us: send nothing.
         row.version, row.orders, row.mac = fresh.version, fresh.orders, fresh.mac
         order = next(o for o in self.orders_for(row.id) if o.request_id == request.request_id)
-        self.counters.sent += 1
 
         def still_allowed():
             """Last check, called by the provider right before the SDK call (after any waiting)."""
@@ -778,6 +777,7 @@ class Executor:
             return False
         except Exception:  # The SDK may have sent it: unknown, reconcile from the report.
             outcome = type("O", (), {"state": "unknown", "code": "send_error", "order_no": ""})()
+        self.counters.sent += 1  # Reached (or may have reached) the SDK call.
         if outcome.state == "accepted":
             ledger.move_order(order, state="accepted", order_no=outcome.order_no)
             self.counters.accepted += 1

@@ -1189,15 +1189,18 @@ class SparkSession:
                                 account=self.settings.account, instrument=instrument, trading_day=trading_day,
                                 original=original, production=self.settings.environment == "PROD",
                                 confirmed=confirmed)
-        order = self._sdk.StockOrder()
-        order.Identify = 1
-        for name, value in fields.items():
-            setattr(order, name, value)
-        orders = self._list[self._sdk.StockOrder]()
-        orders.Add(order)
+        # Every failure up to the order call below is "not sent": it must not count toward the
+        # day's limits or wait for a report that can never come. Only the call itself is unknown.
+        try:
+            order = self._sdk.StockOrder()
+            order.Identify = 1
+            for name, value in fields.items():
+                setattr(order, name, value)
+            orders = self._list[self._sdk.StockOrder]()
+            orders.Add(order)
+        except Exception:
+            raise so.OrderNotSent("prepare_failed") from None
         with self._lock:
-            # Every failure up to the order call below is "not sent": it must not count toward
-            # the day's limits or wait for a report that can never come.
             if self._state != "logged_in" or self._trader is None:
                 raise so.OrderNotSent("not_logged_in")
             try:
@@ -1206,9 +1209,17 @@ class SparkSession:
                 self._check_events()  # A disconnect while waiting ends the session before anything is sent.
             except SparkError as exc:
                 raise so.OrderNotSent(exc.code or "session_lost") from None  # Fixed SDK phrases, safe to log.
+            except Exception:
+                raise so.OrderNotSent("session_lost") from None
             if not enabled():
                 raise PermissionError("orders are not enabled for this session")
-            if guard is not None and not guard():
+            try:
+                allowed = guard()
+            except (so.OrderRejected, so.OrderHalted, PermissionError):
+                raise
+            except Exception:  # E.g. the ledger read failed: nothing was sent.
+                raise so.OrderNotSent("guard_failed") from None
+            if not allowed:
                 raise so.OrderHalted()
             try:
                 reply = getattr(self._trader, ORDER_METHOD)(self.settings.account, orders, self._lang())
