@@ -2,11 +2,6 @@ name: Day Trader cross-stock evidence (manual)
 # Research only: re-runs the guarded leave-one-stock-out replay on a longer,
 # pre-registered window. No database, secrets, orders or LINE messages.
 on:
-  # TEMPORARY: branch push trigger so the run can be accepted before merge
-  # (workflow_dispatch only works once the file is on main). Remove before merge.
-  push:
-    branches: [claude/project-thread-fnkcf1]
-    paths: ['.github/workflows/day-trader-evidence.yml', 'scripts/**']
   workflow_dispatch:
     inputs:
       months:

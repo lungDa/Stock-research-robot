@@ -672,3 +672,31 @@ The same 41 common sessions passed input verification in both runs. The standard
 The evidence IDs begin `44c31eed873a` (baseline) and `9ec2cf22280b2` (1% volume
 screen). Do not lower the gate to publish this sample; a separately predefined
 longer coverage window is needed.
+
+### Longer pre-registered window: 2024-07 to 2026-03 (2026-12-18)
+
+The window was fixed in `.github/workflows/day-trader-evidence.yml` before
+the run: every complete month after the 2024 May–June evaluation up to the
+pinned archive's last complete month (2026-03). No month was removed by
+hand; sessions that fail the daily OHLC or interval checks are rejected by
+the existing preflight. Signal, exits, costs and the 3-fold / 20-trade gate
+are unchanged. The workflow downloads the pinned archives and the 63 TWSE
+STOCK_DAY JSON reports on a GitHub runner (the batch limit was raised from 24
+to 96 reports for this), then runs import-batch, the strict `--raw-manifest`
+evidence report and the summary.
+
+Run 50211643878 (evidence ID begins `8e97706bcd1e`): 367 common sessions
+passed verification.
+
+| Held-out stock | Valid folds / matched trades |
+| --- | ---: |
+| 2002 | 3 / 5 |
+| 2303 | 8 / 13 |
+| 2330 | 7 / 16 |
+
+Status `insufficient_oos_coverage`: no performance or selected exit is
+published. Nine times more sessions still gave fewer than 20 held-out trades
+per stock, because the 20-bar breakout fires rarely and most folds abstain
+when a peer has fewer than five training trades. Lengthening the window
+alone will not reach the gate; a different, separately pre-registered design
+(for example more pinned stocks) would be needed. Do not lower the gate.
