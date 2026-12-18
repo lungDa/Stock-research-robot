@@ -74,6 +74,10 @@ def _request(url, params=None, *, seconds=6, socket_timeout=(2, 2)):
                       seconds=seconds, array=is_snapshot, socket_timeout=socket_timeout)
 
 
+class SourceCooldown(RuntimeError):
+    """A recent download failed; this call did not contact the source."""
+
+
 def cached(key, ttl, loader):
     key = 'official:' + key
     def usable(record):
@@ -95,7 +99,7 @@ def cached(key, ttl, loader):
             return record['data']
     failure = get(key + ':failure', {})
     if time.time() < failure.get('until', 0):
-        raise RuntimeError('官方來源冷卻中')
+        raise SourceCooldown('官方來源冷卻中')
     try:
         data = loader()
         put(key, {'at': time.time(), 'data': data})

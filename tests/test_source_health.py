@@ -16,13 +16,12 @@ def test_record_counts_and_streaks():
     sh.record("fundamentals:x", "ok", now=3000)
     s = get("source_health:fundamentals:x")
     assert s["consecutive_failures"] == 0 and s["last_ok_at"] == 3000 and s["counts"] == {"fail": 2, "ok": 1}
-    assert get(sh.INDEX) == ["fundamentals:x"]
     with pytest.raises(ValueError):
         sh.record("x", "maybe")
 
 
 def test_record_never_raises(monkeypatch):
-    monkeypatch.setattr(sh, "put", lambda *a: (_ for _ in ()).throw(RuntimeError("db down")))
+    monkeypatch.setattr(sh, "put_many", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("db down")))
     sh.record("disclosures:material:TWO", "ok")
 
 
@@ -30,6 +29,7 @@ def test_problems_by_streak_and_by_age_with_a_grace_period():
     now = 10 * DAY
     sh.record("disclosures:material:TWO", "fail", "ReadTimeout", now=now - 60)
     assert sh.problems(now) == []                      # one failure is fine
+    assert "disclosures:material:TWO" in sh.known_sources() and "universe:TWO" in sh.known_sources()
     sh.record("disclosures:material:TWO", "fail", "ReadTimeout", now=now - 30)
     sh.record("disclosures:material:TWO", "fail", "ReadTimeout", now=now - 10)
     assert sh.problems(now) == [("disclosures:material:TWO", "consecutive_failures=3")]
@@ -55,3 +55,19 @@ def test_check_fails_only_when_records_are_unreadable(monkeypatch, capsys):
     with pytest.raises(SystemExit):
         check.main()
     assert "RuntimeError" in capsys.readouterr().out
+
+
+
+def test_universe_reused_for_a_week_is_not_flagged():
+    now = 30 * DAY
+    sh.record("universe:TW", "ok", now=now - 6 * DAY)
+    assert sh.problems(now, names=["universe:TW"]) == []
+    assert sh.problems(now + 2 * DAY, names=["universe:TW"]) == [("universe:TW", "no_full_success_180h")]
+
+
+def test_unknown_names_are_never_printed(capsys):
+    sh.record("bad\n::error::x", "fail", now=1)
+    sh.record("bad\n::error::x", "fail", now=2)
+    sh.record("bad\n::error::x", "fail", now=3)
+    check.main()
+    assert "::error::" not in capsys.readouterr().out

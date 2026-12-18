@@ -1,4 +1,5 @@
 import time
+import pytest
 from datetime import date,timedelta
 from app.db import get,put
 from app.providers.fundamentals import parse,merge,attach,FEEDS
@@ -175,4 +176,46 @@ def test_records_source_health(monkeypatch):
     job._run()
     assert get('source_health:fundamentals:f0')['last_error']=='ReadTimeout'
     assert get('source_health:fundamentals:f1')['consecutive_failures']==0
-    assert {'fundamentals:f0','fundamentals:f1'} <= set(get(source_health.INDEX))
+
+
+
+def test_cap_holds_even_after_an_attempt_was_cut_off(monkeypatch):
+    _feeds(monkeypatch,2)
+    now=500000
+    monkeypatch.setattr(job.time,'time',lambda: now)
+    put('fundamentals:feed:https://f0',{'attempts':[now-3000,now-2000,now-1000],'next_attempt':now-1})
+    monkeypatch.setattr(job,'fetch_json',lambda url,**kw: pytest.fail('cap reached') if url=='https://f0'
+                        else {'records':[row(年度='115',季別='3',**{'基本每股盈餘（元）':'4'})],'complete':True})
+    out=job._run()
+    assert out[0]['status'].startswith('cached') and get('fundamentals:feed:https://f0')['next_attempt']==now-3000+86400
+
+
+def test_cut_stream_with_no_complete_company_is_still_retried(monkeypatch):
+    _feeds(monkeypatch,2)
+    monkeypatch.setattr(job.time,'time',lambda: 1000)
+    monkeypatch.setattr(job,'fetch_json',lambda url,**kw: {'records':[{'x':1}],'complete':False,'reason':'時間預算'})
+    job._run()
+    st=get('fundamentals:feed:https://f0')
+    assert st['retry'] and st['next_attempt']==1000+3600
+
+
+def test_official_empty_sector_counts_as_complete(monkeypatch):
+    from app.providers.fundamentals import OTC
+    url=OTC+'mopsfin_t187ap06_O_basi'
+    monkeypatch.setattr(job,'FEEDS',[('TWO','eps',url),('TW','eps','https://f1')])
+    monkeypatch.setattr(job.time,'time',lambda: 7000)
+    empty={'Date':TODAY,'SecuritiesCompanyCode':'','CompanyName':'','Year':'','Season':'','基本每股盈餘（元）':''}
+    monkeypatch.setattr(job,'fetch_json',lambda u,**kw: {'records':[empty],'complete':True} if u==url
+                        else {'records':[row(年度='115',季別='3',**{'基本每股盈餘（元）':'4'})],'complete':True})
+    job._run()
+    assert get('fundamentals:feed:'+url)['complete_at']==7000
+
+
+def test_tpex_request_starts_only_when_its_worst_case_fits(monkeypatch):
+    monkeypatch.setattr(job,'FEEDS',[('TW','eps','https://f0'),('TWO','eps','https://f1')])
+    monkeypatch.setattr(job,'RUN_BUDGET',30)  # TW needs 10 s, TPEx's worst case is 35 s
+    calls=[]
+    monkeypatch.setattr(job,'fetch_json',lambda u,**kw: calls.append(u) or
+                        {'records':[row(年度='115',季別='3',**{'基本每股盈餘（元）':'4'})],'complete':True})
+    job._run()
+    assert calls==['https://f0']

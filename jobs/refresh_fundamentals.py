@@ -5,7 +5,7 @@ import time
 import requests
 from app.db import init_db,get,put
 from app.providers.bounded_http import (RETRY_REASONS, TPEX_BACKGROUND_SECONDS, TPEX_BACKGROUND_TIMEOUT,
-                                        ResourceLimitError, fetch_json, is_transient)
+                                        NoRecordsError, ResourceLimitError, fetch_json, is_transient)
 from app.providers.fundamentals import FEEDS,OTC,is_empty_placeholder,merge
 from app.providers.source_errors import describe
 from app.services import source_health
@@ -37,10 +37,13 @@ MAX_ATTEMPTS = 3         # Per feed in a rolling 24 h, retries included.
 
 
 def _budget(market):
-    """(seconds, socket_timeout, seconds that must be left to start). TPEx needs the patient budget."""
+    """(seconds, socket_timeout, seconds that must be left to start). TPEx needs the patient budget.
+
+    fetch_json checks its time budget between chunks, so one request can take up to its budget
+    plus one read timeout (20 + 15 s for TPEx). A request starts only if that worst case fits."""
     if market == 'TWO':
-        return TPEX_BACKGROUND_SECONDS, TPEX_BACKGROUND_TIMEOUT, 25
-    return 6, (2, 2), 8
+        return TPEX_BACKGROUND_SECONDS, TPEX_BACKGROUND_TIMEOUT, TPEX_BACKGROUND_SECONDS + TPEX_BACKGROUND_TIMEOUT[1]
+    return 6, (2, 2), 10
 
 
 def _recent(state, now):
@@ -57,11 +60,14 @@ def _next_after(state, now, wait):
 
 def _retry_pick(now, skip):
     """Index of the due feed whose temporary failure is oldest, or None."""
+    from app.db import get_many
+    keys = ['fundamentals:feed:' + url for _, _, url in FEEDS]
+    states = get_many(keys, timeout_seconds=5)
     best = None
-    for i, (_, _, url) in enumerate(FEEDS):
+    for i, key in enumerate(keys):
         if i in skip:
             continue
-        state = get('fundamentals:feed:' + url, {}) or {}
+        state = states.get(key) or {}
         if state.get('retry') and now >= state.get('next_attempt', 0) and len(_recent(state, now)) < MAX_ATTEMPTS:
             if best is None or state.get('failed_at', 0) < best[1]:
                 best = (i, state.get('failed_at', 0))
@@ -97,7 +103,11 @@ def _run():
             OTC+'mopsfin_t187ap06_O_'+sector for sector in ('ci','basi','bd','fh','ins','mim')
         } else None
         source = alternative if alternative and state.get('source')==alternative else url
-        if now>=state.get('next_attempt',0):
+        if now>=state.get('next_attempt',0) and len(_recent(state, now)) >= MAX_ATTEMPTS:
+            # The rolling cap holds even if an earlier attempt was cut off before it could record a result.
+            put(key,{**state,'next_attempt':min(_recent(state, now))+DAY})
+            status='cached：今日嘗試次數已用完'
+        elif now>=state.get('next_attempt',0):
             attempts = _recent(state, now) + [now]
             # 先寫冷卻，途中中斷也不連續重打；之後依結果改寫。
             state = {**{k: v for k, v in state.items() if k not in ('retry', 'failed_at')}, 'attempts': attempts}
@@ -109,7 +119,7 @@ def _run():
                     # Official "no OTC company in this sector": not a format
                     # failure. Keep existing data; return to the documented URL.
                     status='empty：官方回報此產業目前沒有上櫃公司'
-                    put(key,{'next_attempt':now+DAY,'updated_at':now,'complete':True,
+                    put(key,{'next_attempt':now+DAY,'updated_at':now,'complete':True,'complete_at':now,
                              'count':0,'empty':True,'attempts':attempts})
                     source_health.record(_health_name(url), 'ok', now=now)
                     results.append({'market':market,'category':category,'status':status})
@@ -118,7 +128,10 @@ def _run():
                 count=merge(market,payload['records'],category,source,now)
                 if not count:
                     if not payload['complete']:
-                        # A cut-off prefix cannot prove the format changed.
+                        # A cut-off prefix cannot prove the format changed. Keep the stop reason so a
+                        # slow or cut stream is retried like a timeout.
+                        if payload.get('reason') in RETRY_REASONS:
+                            raise NoRecordsError('回應未完整，無法核對格式', payload['reason'])
                         raise ResourceLimitError('回應未完整，無法核對格式')
                     raise ValueError('沒有可解析的基本面資料')
                 status=f"{count}筆；完整={payload['complete']}"

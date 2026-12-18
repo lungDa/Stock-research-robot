@@ -14,7 +14,7 @@ import requests
 
 from app.services import source_health
 from app.db import get_many, put_many
-from app.providers.bounded_http import (MalformedJSONError, NoRecordsError,
+from app.providers.bounded_http import (TPEX_BACKGROUND_TIMEOUT, MalformedJSONError, NoRecordsError,
                                          ResourceLimitError, fetch_json)
 from app.services.market_coverage import REGISTRY_MAX_AGE, REGISTRY_SOURCES, registry
 
@@ -34,7 +34,7 @@ MARKET_BUDGET_SECONDS = 60
 ATTEMPT_SECONDS = 18
 # TPEx sometimes pauses longer than 2 s before the first byte.
 SOCKET_TIMEOUT = (4, 8)
-SOCKET_TIMEOUTS = {'TWO': (5, 15)}  # TPEx is often slow to start answering a GitHub runner.
+SOCKET_TIMEOUTS = {'TWO': TPEX_BACKGROUND_TIMEOUT}  # TPEx is often slow to start answering a GitHub runner.
 ATTEMPTS = 3
 BACKOFF_SECONDS = (2, 5)
 DB_SECONDS = 15

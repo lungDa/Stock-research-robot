@@ -11,18 +11,18 @@ import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from app.db import get, put
+from app.db import get_many, put_many
 
 TAIPEI = ZoneInfo("Asia/Taipei")
 PREFIX = "source_health:"
-INDEX = "source_health:index"
+DB_SECONDS = 3  # Monitoring must never hold up a download job.
 OUTCOMES = ("ok", "partial", "fail", "stale_fallback")
 
 # (name prefix, consecutive failures that warn, hours without a full success that warn)
 RULES = (
     ("disclosures:", 3, 2),
     ("fundamentals:", 2, 72),
-    ("universe:", 2, 48),
+    ("universe:", 2, 7 * 24 + 12),  # A complete list is reused for 7 days before it is refreshed.
     ("catalog:", 2, 72),
 )
 
@@ -34,6 +34,20 @@ def _rule(name):
     return 3, 48
 
 
+def known_sources():
+    """Every source name a job records. Fixed here instead of a shared index that jobs would race on."""
+    from app.providers.fundamentals import FEEDS as FUNDAMENTALS
+    from app.services.disclosures import FEEDS as DISCLOSURES
+    names = [f"disclosures:{kind}:{market}" for kind, market in DISCLOSURES]
+    names += ["fundamentals:" + url.rsplit("/", 1)[-1] for _, _, url in FUNDAMENTALS]
+    names += [f"{use}:{market}" for use in ("universe", "catalog") for market in ("TW", "TWO")]
+    return names
+
+
+def _get(key):
+    return get_many([key], timeout_seconds=DB_SECONDS).get(key)
+
+
 def record(name, outcome, error=None, *, now=None):
     """Record one logical attempt. ``error`` is an exception class name only (public logs)."""
     if outcome not in OUTCOMES:
@@ -41,7 +55,7 @@ def record(name, outcome, error=None, *, now=None):
     try:
         now = time.time() if now is None else now
         day = datetime.fromtimestamp(now, TAIPEI).date().isoformat()
-        old = get(PREFIX + name, {}) or {}
+        old = _get(PREFIX + name) or {}
         counts = old.get("counts", {}) if old.get("day") == day else {}
         state = {**old, "day": day, "counts": {**counts, outcome: counts.get(outcome, 0) + 1},
                  "last_attempt_at": now, "first_seen_at": old.get("first_seen_at", now)}
@@ -53,20 +67,23 @@ def record(name, outcome, error=None, *, now=None):
             state.update(last_fail_at=now, last_error=str(error or outcome)[:60],
                          consecutive_failures=int(old.get("consecutive_failures", 0)) + 1,
                          **({"last_fallback_at": now} if outcome == "stale_fallback" else {}))
-        put(PREFIX + name, state)
-        names = get(INDEX, []) or []
-        if name not in names:
-            put(INDEX, sorted({*names, name}))
+        put_many({PREFIX + name: state}, timeout_seconds=DB_SECONDS)
     except Exception:
         pass
 
 
-def problems(now=None, read=get):
+def problems(now=None, names=None):
     """Sources that need attention: [(name, reason)] with fixed reason codes."""
     now = time.time() if now is None else now
+    names = known_sources() if names is None else names
+    states = {}
+    for i in range(0, len(names), 50):
+        states.update(get_many([PREFIX + n for n in names[i:i + 50]], timeout_seconds=10))
     out = []
-    for name in read(INDEX, []) or []:
-        state = read(PREFIX + name, {}) or {}
+    for name in names:
+        state = states.get(PREFIX + name) or {}
+        if not state:
+            continue
         fails, hours = _rule(name)
         if int(state.get("consecutive_failures", 0)) >= fails:
             out.append((name, f"consecutive_failures={state['consecutive_failures']}"))

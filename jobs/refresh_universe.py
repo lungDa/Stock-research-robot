@@ -5,7 +5,7 @@ import re
 import time
 from pathlib import Path
 from app.db import init_db, get, put
-from app.providers.taiwan_official import snapshot
+from app.providers.taiwan_official import SourceCooldown, snapshot
 from app.services import source_health
 
 
@@ -84,9 +84,11 @@ def build():
                 if prior:
                     part = prior
                     print(f'{market}母體更新暫不可用，使用舊清單：{type(exc).__name__}')
-                    source_health.record('universe:' + market, 'stale_fallback', type(exc).__name__)
+                    if not isinstance(exc, SourceCooldown):  # a cool-down repeats a failure already recorded
+                        source_health.record('universe:' + market, 'stale_fallback', type(exc).__name__)
                 else:
-                    source_health.record('universe:' + market, 'fail', type(exc).__name__)
+                    if not isinstance(exc, SourceCooldown):
+                        source_health.record('universe:' + market, 'fail', type(exc).__name__)
                     if backup is None:backup=finmind_backup()
                     if backup.get(market):
                         part={'at':time.time(),'rows':backup[market],'complete':True,'source':'FinMind / TaiwanStockInfo'}
