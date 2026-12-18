@@ -10,8 +10,10 @@ import pytest
 from app.db import Base,engine,init_db
 
 
+import threading
 _internet_attempts=[]
 _outside_attempts=[]
+_attempts_lock=threading.Lock()
 
 
 def _block_internet():
@@ -33,7 +35,7 @@ def _block_internet():
         try:return ipaddress.ip_address(host.split('%')[0]).is_loopback
         except ValueError:return False
     def refuse(address):
-        _internet_attempts.append(address)
+        with _attempts_lock:_internet_attempts.append(address)
         raise OSError(f'tests must not reach the internet: {address!r}')
     def connect(self,address):
         if not allowed(address):refuse(address)
@@ -59,7 +61,7 @@ def pytest_configure(config):
 def pytest_sessionfinish(session, exitstatus):
     # Attempts made outside any test (collection, background threads that
     # outlived their test) still fail the run.
-    late=_outside_attempts+_internet_attempts
+    with _attempts_lock:late=_outside_attempts+_internet_attempts
     if late:
         print(f'\nERROR: internet connection attempted outside a test: {late!r}')
         session.exitstatus=1
@@ -71,10 +73,12 @@ def dispose_shared_engine():
     engine.dispose()
 @pytest.fixture(autouse=True)
 def no_internet():
-    _outside_attempts.extend(_internet_attempts);_internet_attempts.clear()
+    with _attempts_lock:
+        _outside_attempts.extend(_internet_attempts);_internet_attempts.clear()
     yield
-    if _internet_attempts:
+    with _attempts_lock:
         attempts=list(_internet_attempts);_internet_attempts.clear()
+    if attempts:
         pytest.fail(f'test tried to reach the internet: {attempts!r}; fake the service instead')
 
 

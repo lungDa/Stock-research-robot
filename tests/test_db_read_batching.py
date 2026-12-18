@@ -155,5 +155,12 @@ def test_watched_symbols_keeps_canonical_merges_and_batches_large_user_lists(mon
             s.add(Watch(user=user, symbol=symbol))
     users = [f'U{i:04d}' for i in range(501)] + ['Ualice', 'Ualice']
     expected = [s for u in users for s in watchlist.watches(u)]
-    assert watchlist.watched_symbols(users) == expected
+    statements = []
+    listener = lambda conn, cursor, statement, *rest: statements.append(statement)
+    event.listen(engine, 'before_cursor_execute', listener)
+    try:
+        assert watchlist.watched_symbols(users) == expected
+    finally:
+        event.remove(engine, 'before_cursor_execute', listener)
+    assert sum('watchlist' in s for s in statements) == 2  # 503 users -> batches of 500 + 3
     assert expected.count('6488.TWO') == 2 and '2330.TWO' not in expected
