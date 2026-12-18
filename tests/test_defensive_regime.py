@@ -62,3 +62,11 @@ def test_requires_aware_signal_time():
     days, rows = archive([1.] * NEEDED)
     with pytest.raises(ValueError):
         regime_at(rows, days, datetime(2026, 12, 1, 19))
+
+
+def test_damaged_closes_structure_is_unknown():
+    days, rows = archive([float(v) for v in range(1, NEEDED + 1)])
+    rows[days[-1]]['closes'] = ['bad']
+    assert regime_at(rows, days, at(days[-1])) == 'unknown'
+    rows[days[-1]]['closes'] = 'bad'
+    assert regime_at(rows, days, at(days[-1]), strict=False) == 'unknown'

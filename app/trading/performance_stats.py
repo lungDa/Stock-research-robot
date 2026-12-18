@@ -59,7 +59,7 @@ def summarize_returns(returns):
         equity *= 1 + value
         peak = max(peak, equity)
         max_dd = max(max_dd, 1 - equity / peak if peak > 0 else 1.0)
-    if not all(isfinite(v) for v in (equity, peak, gains, lost)):
+    if not all(isfinite(v) for v in (equity, peak, gains, lost)) or (lost and not isfinite(gains / lost)):
         raise ValueError("return series overflowed")
     longest, current = loss_streaks(values)
     return {
@@ -80,6 +80,13 @@ def summarize_returns(returns):
         "max_consecutive_losses": longest,
         "current_consecutive_losses": current,
     }
+
+
+def _finite_float(value):
+    number = float(value)
+    if not isfinite(number):
+        raise ValueError("profit factor overflowed")
+    return number
 
 
 def summarize_realized_pnl(events):
@@ -121,7 +128,7 @@ def summarize_realized_pnl(events):
         "expectancy_twd": str(((gains - lost) / n).quantize(q)) if n else None,
         "avg_win_twd": str((gains / len(wins)).quantize(q)) if wins else None,
         "avg_loss_twd": str((-lost / len(losses)).quantize(q)) if losses else None,
-        "profit_factor": float(gains / lost) if lost else None,
+        "profit_factor": _finite_float(gains / lost) if lost else None,
         "profit_factor_status": _profit_factor_status(wins, losses, n),
         "max_drawdown_twd": str(max_dd) if n else None,
         "current_drawdown_twd": str(peak - cumulative) if n else None,

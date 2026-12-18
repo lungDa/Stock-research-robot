@@ -14,9 +14,9 @@ def intent(id, symbol='2330', shares=1000, state='done', owner=OWNER, kind='STOC
                payload=json.dumps({'symbol': symbol, 'kind': kind, 'shares': shares, 'buy_price': '100.00'}))
 
 
-def order(intent_id, side, day, shares, price, filled, value, state='closed', board='regular'):
+def order(intent_id, side, day, shares, price, filled, value, state='closed', board='regular', symbol='2330'):
     return Row(request_id=f'{intent_id}{side}{day}{board}', intent_id=intent_id, side=side, board=board,
-               trade_date=day, symbol='', shares=shares, price=str(price), state=state,
+               trade_date=day, symbol=symbol, shares=shares, price=str(price), state=state,
                filled=filled, filled_value=str(value), code='', report_status=50)
 
 
@@ -73,7 +73,7 @@ def test_anomalies_exclude_the_intent():
 
 def test_concentration_uses_open_cost_and_sector_map():
     rows = [order('j1', 'buy', '2026-12-01', 1000, 30, 1000, 30000),
-            order('k1', 'buy', '2026-12-01', 1000, 10, 1000, 10000)]
+            order('k1', 'buy', '2026-12-01', 1000, 10, 1000, 10000, symbol='2317')]
     report = build_live_performance([intent('j1', '2330', state='holding'), intent('k1', '2317', state='holding')],
                                     rows, owner=OWNER, sectors={'2330': '半導體業'})
     weights = report['sector_cost_weights']
@@ -168,3 +168,11 @@ def test_same_session_events_report_their_basis():
     events = report['realized_events']
     assert events['trades'] == 2 and events['exit_times'] == 1 and events['wins'] == 1 and events['losses'] == 1
     assert events['max_consecutive_losses'] is None
+
+
+def test_compact_dates_and_blank_symbols_are_rejected():
+    rows = [order('u1', 'buy', '2026-12-02', 100, 50, 100, 5000), order('u1', 'sell', '20261201', 100, 95, 100, 9500)]
+    blank = order('u2', 'buy', '2026-12-01', 100, 50, 100, 5000, symbol='')
+    report = build_live_performance([intent('u1', shares=100), intent('u2', shares=100)], rows + [blank], owner=OWNER)
+    assert {a['intent']: a['code'] for a in report['anomalies']} == {'u1': 'order_date', 'u2': 'order_symbol_mismatch'}
+    assert report['realized_events']['trades'] == 0

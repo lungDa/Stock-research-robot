@@ -11,6 +11,7 @@ Never writes the ledger, never calls the broker. read_live_performance() uses on
 MAC-verified snapshot and returns no numbers when the ledger fails verification.
 """
 import json
+import re
 from collections import defaultdict
 from datetime import date, datetime, time
 from decimal import Decimal, InvalidOperation
@@ -22,6 +23,7 @@ from app.trading.performance_stats import RealizedEvent, summarize_realized_pnl
 OPEN_STATES = ("submitting", "accepted", "unknown")
 ORDER_STATES = OPEN_STATES + ("rejected", "closed")
 KINDS = ("STOCK", "ETF")
+ISO_DAY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 SCOPE = "system_orders_settled_fills_estimated_fees"
 
 
@@ -57,11 +59,14 @@ def _intent_problem(intent):
 def _order_problem(o, symbol):
     if o.side not in ("buy", "sell") or o.state not in ORDER_STATES:
         return "order_side_or_state"
-    if o.symbol and o.symbol != symbol:
+    if o.symbol != symbol:
         return "order_symbol_mismatch"
+    # Books are walked in string order, so only the canonical YYYY-MM-DD form is accepted.
+    if not isinstance(o.trade_date, str) or not ISO_DAY.fullmatch(o.trade_date):
+        return "order_date"
     try:
         date.fromisoformat(o.trade_date)
-    except (TypeError, ValueError):
+    except ValueError:
         return "order_date"
     price = _dec(o.price)
     if price is None or price <= 0 or type(o.shares) is not int or o.shares <= 0:

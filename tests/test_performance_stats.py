@@ -81,3 +81,8 @@ def test_matches_day_trader_realized_drawdown():
     new = summarize_realized_pnl([RealizedEvent(t0 + timedelta(minutes=5 * i), Decimal(p)) for i, p in enumerate(pnls)])
     assert new['max_drawdown_twd'] == old['max_realized_drawdown_twd']
     assert new['net_twd'] == old['net_twd'] and new['wins'] == old['wins']
+
+
+def test_profit_factor_overflow_is_rejected():
+    with pytest.raises(ValueError):
+        summarize_returns([1., -1e-310])

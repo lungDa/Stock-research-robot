@@ -40,6 +40,11 @@ def classify(closes):
     return "sideways"
 
 
+def _closes(row):
+    closes = row.get("closes")
+    return closes if isinstance(closes, dict) else {}
+
+
 def _observed(row):
     try:
         stamp = datetime.fromisoformat(row["observed_at"])
@@ -59,7 +64,7 @@ def regime_at(index_rows, sessions, signal_at, *, strict=True, key=INDEX_KEY):
         row = index_rows.get(date)
         if not isinstance(row, dict):
             return None
-        value = (row.get("closes") or {}).get(key)
+        value = _closes(row).get(key)
         if type(value) not in (int, float) or not isfinite(value) or value <= 0:
             return None
         if strict:
@@ -74,7 +79,7 @@ def regime_at(index_rows, sessions, signal_at, *, strict=True, key=INDEX_KEY):
         row = index_rows.get(date)
         if not strict or not isinstance(row, dict):
             return False
-        value = (row.get("closes") or {}).get(key)
+        value = _closes(row).get(key)
         observed = _observed(row)
         return (type(value) in (int, float) and isfinite(value) and value > 0
                 and observed is not None and observed > signal_at)
