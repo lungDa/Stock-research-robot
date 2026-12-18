@@ -10,7 +10,8 @@ from app.channels.line import LineQuotaError,quota,push,push_message,push_messag
 from app.config import settings
 from app.services import line_cards
 from app.services.ranking_diagnostics import (
-    RANKING_COUNT_FIELDS, RANKING_FAILURE_REASONS, RANKING_STATUSES, retain_github_latest, retain_top10_acceptance,
+    RANKING_COUNT_FIELDS, RANKING_FAILURE_REASONS, RANKING_STATUSES, retain_github_completed, retain_github_latest,
+    retain_top10_acceptance,
 )
 
 
@@ -345,10 +346,15 @@ def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument('--slot', choices=['morning', 'evening', 'auto'], required=True)
     parser.add_argument('--send', action='store_true')
+    parser.add_argument('--catch-up', action='store_true',
+                        help='one named slot, still sendable until midnight (used by ranking-wake.yml)')
     args = parser.parse_args(argv)
     now = local_now()
-    catch_up = args.slot == 'auto'
-    slots = (['evening', 'morning'] if (now.hour, now.minute) >= (19, 30) else ['morning']) if catch_up else [args.slot]
+    catch_up = args.slot == 'auto' or args.catch_up
+    if args.slot == 'auto':
+        slots = ['evening', 'morning'] if (now.hour, now.minute) >= (19, 30) else ['morning']
+    else:
+        slots = [args.slot]
     failed = False
     for slot in slots:
         audit = {}
@@ -366,6 +372,7 @@ def main(argv=None):
         finally:
             if audit:
                 retain_github_latest(audit, slot=slot, started=started)
+                retain_github_completed(audit, slot=slot, started=started)
     return int(failed)
 
 
