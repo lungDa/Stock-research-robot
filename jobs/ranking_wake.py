@@ -30,7 +30,8 @@ EARLIEST = clock_time(6, 0)        # Earlier triggers exit at once: no all-night
 RETRY_UNTIL = clock_time(23, 30)   # Last dispatch; recommend.py catch-up window ends at 24:00.
 RETRY_EVERY = 10 * 60              # Seconds between dispatches for a slot that is not complete.
 RESULT_WAIT = 30 * 60              # Longest wait for one run (job timeout 27 min plus queueing).
-RETRY_CAP = 10                     # Worker dispatches per slot and day, across wake runs.
+RETRY_CAP = 10                     # Worker dispatch requests (POSTs) per slot and day, across wake runs.
+FAILED_POST_RETRY = 60             # A POST GitHub clearly did not take is retried after this.
 RUN_MAX = 5 * 3600 + 40 * 60       # Job allows 355 min; leave room for setup.
 SPARE = 3 * 60                     # Hand over this long before RUN_MAX.
 RELAY_AHEAD = 45 * 60              # A slot this run cannot reach: hand over at least this early.
@@ -44,6 +45,10 @@ OK_STATES = frozenset({'already_waiting', 'too_early', 'closed', 'done_for_today
 
 class PermanentDispatchError(RuntimeError):
     """GitHub refused the request itself (auth, missing workflow, bad input)."""
+
+
+class UncertainDispatchError(RuntimeError):
+    """No answer: GitHub may have started the run anyway."""
 
 
 def _github(env):  # pragma: no cover - calls GitHub
@@ -62,8 +67,15 @@ def dispatch(workflow, inputs, env):  # pragma: no cover - calls GitHub
     body = {'ref': 'main', 'return_run_details': True}
     if inputs:
         body['inputs'] = inputs
-    reply = requests.post(f'https://api.github.com/repos/{repo}/actions/workflows/{workflow}/dispatches',
-                          json=body, timeout=(5, 15), headers=headers)
+    try:
+        reply = requests.post(f'https://api.github.com/repos/{repo}/actions/workflows/{workflow}/dispatches',
+                              json=body, timeout=(5, 15), headers=headers)
+    except requests.exceptions.ConnectTimeout:
+        raise RuntimeError('connect_timeout') from None   # Never reached GitHub.
+    except requests.exceptions.ConnectionError:
+        raise RuntimeError('connect_failed') from None
+    except requests.exceptions.Timeout:
+        raise UncertainDispatchError('read_timeout') from None
     if reply.status_code in (401, 403, 404, 422):
         raise PermanentDispatchError(f'http_{reply.status_code}')
     if reply.status_code not in (200, 204):
@@ -134,11 +146,13 @@ def run(env=None, *, clock=time.time, sleep=time.sleep, session=None, read=None,
 
     def nap_until(target):
         """Sleep to ``target`` in TICKs, renewing the lease; False if it was lost."""
-        while clock() < target:
-            sleep(min(TICK, target - clock()))
+        while True:
+            remaining = target - clock()
+            if remaining <= 0:
+                return True
+            sleep(min(TICK, remaining))
             if not renewed():
                 return False
-        return True
 
     def complete(slot):
         if read(github_completed_key(slot, iso), None):
@@ -161,21 +175,27 @@ def run(env=None, *, clock=time.time, sleep=time.sleep, session=None, read=None,
         if not isinstance(last, dict) or not isinstance(last.get('at'), (int, float)):
             return None
         mark = last['at']
-        if not last.get('accepted') or clock() >= mark + RESULT_WAIT:
+        if last.get('accepted') is False or clock() >= mark + RESULT_WAIT:
             return mark, False
+        if type(last.get('run_id')) is int:
+            # Our own run's status decides; another run's failure says nothing about it.
+            status = finished_run(last['run_id'], env)
+            if status is not None:
+                return mark, not status
         record = read(github_latest_key(slot, iso), None)
         if isinstance(record, dict) and isinstance(record.get('at'), (int, float)) and record['at'] >= mark:
-            return mark, False
-        if type(last.get('run_id')) is int and finished_run(last['run_id'], env) is True:
             return mark, False
         return mark, True
 
     def ready_at(slot):
         """When this slot may be dispatched again (<= now: at once)."""
-        last = last_run(slot)
-        if last is None:
+        last = read(last_key(slot), None)
+        if isinstance(last, dict) and last.get('accepted') is False and isinstance(last.get('at'), (int, float)):
+            return last['at'] + FAILED_POST_RETRY
+        info = last_run(slot)
+        if info is None:
             return 0
-        mark, running = last
+        mark, running = info
         return mark + (RESULT_WAIT if running else RETRY_EVERY)
 
     def result(name, **extra):
@@ -191,24 +211,23 @@ def run(env=None, *, clock=time.time, sleep=time.sleep, session=None, read=None,
         return result('lease_lost')
 
     def start_worker(slot):
-        """Dispatch one slot. Returns None to go on, or a result to stop with."""
+        """One POST for one slot (the main loop paces retries, so a later slot is never
+        held up here). Returns None to go on, or a result to stop with."""
+        if not renewed():
+            return lost()  # Another waiter may hold the lease now: never dispatch for it.
         if not reserve(cap_key(slot), RETRY_CAP):
             return None
-        mark, run_id, accepted = clock(), None, False
-        for attempt in range(3):
-            if not renewed():
-                return lost()  # Another waiter may hold the lease now: never dispatch for it.
-            if clock() >= retry_until:
-                break
-            try:
-                run_id = send(WORKER, {'slot': slot, 'catch_up': 'true', 'send': 'true'}, env)
-                accepted = True
-                break
-            except PermanentDispatchError:
-                break
-            except Exception:
-                if attempt < 2:
-                    sleep(5 * 4 ** attempt)
+        mark, run_id = clock(), None
+        try:
+            run_id = send(WORKER, {'slot': slot, 'catch_up': 'true', 'send': 'true'}, env)
+            accepted = True
+        except PermanentDispatchError:
+            errors[slot] = errors.get(slot, 0) + 1
+            return result('dispatch_refused', slot=slot)  # Settings problem: retrying cannot help.
+        except UncertainDispatchError:
+            accepted = None   # Maybe started: wait like for a run, never re-POST at once.
+        except Exception:
+            accepted = False  # GitHub did not take it: try again shortly.
         write(last_key(slot), {'at': mark, 'run_id': run_id, 'accepted': accepted})
         if accepted:
             dispatched[slot] = dispatched.get(slot, 0) + 1
@@ -263,15 +282,15 @@ def run(env=None, *, clock=time.time, sleep=time.sleep, session=None, read=None,
                 wake.append(min(moment + TICK, day_end))
             if not open_slots and not upcoming and not watching:
                 return finish()
-            if wake:
-                target = min(wake + upcoming + [moment + TICK])
-            else:
-                target = upcoming[0]
-            if target > deadline:
-                if wake or state['relay_failed']:
-                    handover = deadline
-                else:
-                    handover = max(moment, min(target - RELAY_AHEAD, deadline))
+            target = min(wake + upcoming + [moment + TICK]) if wake else upcoming[0]
+            handover = None
+            if upcoming and upcoming[0] > deadline:
+                # A slot this run cannot reach: hand over in time, whatever else is going on.
+                handover = deadline if state['relay_failed'] else max(moment, min(upcoming[0] - RELAY_AHEAD,
+                                                                                   deadline))
+            elif target > deadline:
+                handover = deadline
+            if handover is not None and handover <= target:
                 if not nap_until(handover):
                     return lost()
                 stop = relay()

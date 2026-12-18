@@ -152,6 +152,7 @@ def test_retries_every_ten_minutes_when_the_run_ends_without_success():
             tries.append(1)
             f.result('evening', 'failed' if len(tries) < 3 else 'top10_api_accepted', reason='target_quotes_missing')
     fake.on_send = answer
+    fake.run_done = True
     assert fake.run()['state'] == 'done_for_today'
     assert [w[0] for w in fake.workers()] == ['19:30:00', '19:40:00', '19:50:00']
 
@@ -172,18 +173,40 @@ def test_waits_for_a_running_worker_and_stops_at_the_cap():
     assert runs[-1]['state'] == 'unfinished'
 
 
-def test_evening_is_not_delayed_by_morning_retries_or_a_slow_post():
+def test_evening_is_not_delayed_by_morning_retries_or_a_failing_post():
     fake = Fake(at(19, 24, 30))
-
-    def slow(f, wf, inputs):
-        f.sleep(40)  # POST crosses 19:25; morning keeps failing.
-        f.result(inputs['slot'], 'failed')
-    fake.on_send = slow
+    fake.on_send = lambda f, wf, inputs: f.result(inputs['slot'], 'failed')
     fake.run_done = True
     fake.run()
-    workers = fake.workers()
-    assert workers[0] == ('19:24:30', 'morning')
-    assert workers[1] == ('19:30:00', 'evening')
+    assert fake.workers()[:2] == [('19:24:30', 'morning'), ('19:30:00', 'evening')]
+    fake = Fake(at(19, 29, 59))
+
+    def slow_fail(f, wf, inputs):
+        f.sleep(8)  # Morning POST crosses 19:30 and fails.
+        if inputs['slot'] == 'morning':
+            raise RuntimeError('http_503')
+    fake.on_send = slow_fail
+    fake.run()
+    assert fake.workers()[:2] == [('19:29:59', 'morning'), ('19:30:07', 'evening')]
+
+
+def test_hand_over_before_evening_even_while_morning_is_pending():
+    fake = Fake(at(13, 52))
+    fake.run_done = False  # Morning runs never finish.
+    fake.chain()
+    relays = [at(*map(int, s[0].split(':'))) for s in fake.sent if s[1] == 'ranking-wake.yml']
+    before = [r for r in relays if r < at(19, 30)]
+    assert before and all((at(19, 30) - r).total_seconds() >= rw.RELAY_AHEAD for r in before)
+    assert ('19:30:00', 'evening') in fake.workers()
+
+
+def test_another_runs_failure_does_not_end_our_running_worker():
+    fake = Fake(at(19, 30))
+    morning_done(fake)
+    fake.run_done = False
+    fake.on_send = lambda f, wf, inputs: f.result('evening', 'failed', delay=60)  # e.g. a cron run.
+    fake.chain()
+    assert [w[0] for w in fake.workers()][:2] == ['19:30:00', '20:00:00']
 
 
 def test_one_slot_result_does_not_end_the_other_slot_wait():
@@ -224,8 +247,8 @@ def test_dispatch_failure_keeps_waiting_and_completion_is_sticky():
         succeed(f, wf, inputs)
     fake.on_send = answer
     result = fake.run()
-    assert result['dispatch_errors'] == {'morning': 1} and result['dispatched'] == {'morning': 1}
-    assert [s[0] for s in fake.sent[:4]] == ['11:30:00', '11:30:05', '11:30:25', '11:40:00']
+    assert result['dispatch_errors'] == {'morning': 3} and result['dispatched'] == {'morning': 1}
+    assert [s[0] for s in fake.sent[:4]] == ['11:30:00', '11:31:00', '11:32:00', '11:33:00']
     assert fake.store[f'jobs:github_ranking_completed:{DAY}:morning']
     fake.result('morning', 'failed')  # A later failed run overwrites the latest record.
     fresh = Fake(at(12, 0))
@@ -240,8 +263,19 @@ def test_permanent_dispatch_error_is_not_retried():
     def refuse(f, wf, inputs):
         raise rw.PermanentDispatchError('http_403')
     fake.on_send = refuse
+    out = fake.run()
+    assert out['state'] == 'dispatch_refused' and len(fake.sent) == 1
+    assert fake.lease is None
+
+
+def test_uncertain_post_is_treated_like_a_started_run():
+    fake = Fake(at(11, 30))
+
+    def unclear(f, wf, inputs):
+        raise rw.UncertainDispatchError('read_timeout')
+    fake.on_send = unclear
     fake.run()
-    assert [s[0] for s in fake.sent[:2]] == ['11:30:00', '11:40:00']
+    assert [s[0] for s in fake.sent[:2]] == ['11:30:00', '12:00:00']
 
 
 def test_fresh_run_keeps_the_pacing_of_the_previous_one():
