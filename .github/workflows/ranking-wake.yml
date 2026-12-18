@@ -1,0 +1,44 @@
+name: LINE ranking wake-up
+# GitHub's cron often runs hours late around 11:30 / 19:30 Taipei, so the
+# ranking push arrived late or not at all. Any earlier trigger of the day starts
+# this job; one copy (database lease) sleeps until the slot and dispatches
+# recommendations.yml, retrying until the push is done. Extra copies exit in
+# seconds. See jobs/ranking_wake.py.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '41 0,1,2 * * 1-5'    # 08:41-10:41 Taipei
+    - cron: '41 6,8,10 * * 1-5'   # 14:41-18:41 Taipei
+  workflow_run:
+    workflows:
+      - Check Render backend every 10 minutes (best effort)
+      - Check Render and Streamlit (best effort)
+      - Daily scan and digest
+      - Replenish data and clean expired records
+      - V2.6 Taiwan financial background backfill
+      - V2.6.4 Verified market paid-dividend backfill
+    types: [completed]
+    branches: [main]
+permissions:
+  contents: read
+  actions: write   # dispatch recommendations.yml / this workflow
+jobs:
+  wake:
+    if: github.ref == 'refs/heads/main' && (github.event_name != 'workflow_run' || github.event.workflow_run.event == 'schedule')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+      - name: Install database driver
+        run: |
+          python -m pip install -q "sqlalchemy>=2.0,<3" "psycopg[binary]>=3.2,<4" "python-dotenv>=1,<2" "requests>=2.32,<3"
+      - name: Wait for the ranking slot and start the push
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python -m jobs.ranking_wake
