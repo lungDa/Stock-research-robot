@@ -328,3 +328,22 @@ def test_loop_without_relay_on_branches_and_zero_minutes_is_one_pass():
                    send=lambda *a: pytest.fail("no relay"), maintenance=lambda: False, lease=lease,
                    state=fresh_state(clock))
     assert passes == [1] and out["partial_passes"] == 1 and not out["relayed"] and not out.get("failed")
+
+
+def test_gift_to_several_transferees_is_several_stable_events():
+    gift = {**INSIDER_TW, "預定轉讓方式及股數-轉讓方式": "贈與", "預定轉讓方式及股數-轉讓股數": "",
+            "預定轉讓總股數-自有持股": "150000", "受讓人": "甲", "目前持有股數-自有持股": "10572254"}
+    other = {**gift, "受讓人": "乙", "目前持有股數-自有持股": "10422254"}
+    a, b = d.parse_insider(gift, "TW"), d.parse_insider(other, "TW")
+    assert a["event_key"] != b["event_key"]
+    # Rows without a transferee keep the key they were stored under before.
+    plain = d.parse_insider(INSIDER_TW, "TW")
+    assert plain["event_key"] == d._hash("insider", "TW", "3535", plain["published"], "董事本人",
+                                         "由田新技股份有限公司", "一般交易(每日得轉讓股數限制)", "3000000",
+                                         plain["period"])
+    assert len(d.ingest([a, b])) == 2
+    assert d.ingest([a, b]) == [] and d.ingest([a, b]) == []
+    # A same-key duplicate inside one answer no longer flips the stored revision run after run.
+    twin = {**a, "revision": "other"}
+    first = d.ingest([a, twin])
+    assert d.ingest([a, twin]) == [] and len(first) <= 1

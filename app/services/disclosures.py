@@ -170,10 +170,15 @@ def parse_insider(row, market):
     trust = _shares(_pick(row, "預定轉讓總股數-保留運用決定權信託股數"))
     if planned is None:
         return None
+    transferee = _pick(row, "受讓人")
+    # One gift filing can list several transferees with the same shares and period; without the
+    # transferee they shared a key and flipped its revision every run (a "revised" push each time).
+    # Rows without a transferee keep their old key, so stored events are not re-sent.
+    key = ("insider", market, code, day, role, person, method, str(planned), period) + ((transferee,) if transferee else ())
     return {"kind": "insider", "market": market, "symbol": f"{code}.{market}",
             "name": _pick(row, "公司名稱", "CompanyName"),
-            "event_key": _hash("insider", market, code, day, role, person, method, str(planned), period),
-            "revision": _hash(str(holding), str(after), str(trust), _pick(row, "受讓人")),
+            "event_key": _hash(*key),
+            "revision": _hash(str(holding), str(after), str(trust), transferee),
             "published": day, "role": role, "person": person, "method": method,
             "planned_shares": planned, "trust_shares": trust, "holding_shares": holding,
             "after_shares": after, "period": period, "transferee": _pick(row, "受讓人"),
@@ -250,6 +255,8 @@ def ingest(events, recipients=None, *, baseline=False):
     """
     recipients = recipients or {}
     fresh = []
+    # Two rows with one key in the same answer would overwrite each other's revision on every run.
+    events = list({e["event_key"]: e for e in events}.values())
     with Session.begin() as s:
         for e in events:
             row = s.scalar(select(DisclosureEvent).where(DisclosureEvent.kind == e["kind"],
