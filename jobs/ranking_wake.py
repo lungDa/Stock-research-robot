@@ -284,11 +284,12 @@ def run(env=None, *, clock=time.time, sleep=time.sleep, session=None, read=None,
                         break
                     wake.append(when)
                 last = read(last_key(slot), None)
-                running = (last_run(slot) or (0, False))[1]
-                if running or (isinstance(last, dict) and last.get('accepted') is False):
+                retrying = slot in open_slots and isinstance(last, dict) and last.get('accepted') is False
+                if retrying or (last_run(slot) or (0, False))[1]:
                     # Its run is queued/running, or its POST is retried in a minute. recommendations.yml
                     # keeps one pending run and replaces it with a newer one, so an older slot's dispatch
                     # now could cancel or delay it. The older slot goes after this one's run ends.
+                    wake.append(moment + TICK)  # Check again soon, whatever the newer slot's cap.
                     break
             if acted:
                 continue
@@ -298,7 +299,7 @@ def run(env=None, *, clock=time.time, sleep=time.sleep, session=None, read=None,
                 wake.append(min(moment + TICK, day_end))
             if not open_slots and not upcoming and not watching:
                 return finish()
-            target = min(wake + upcoming + [moment + TICK]) if wake else upcoming[0]
+            target = min(wake + upcoming + [moment + TICK]) if wake or not upcoming else upcoming[0]
             handover = None
             if upcoming and upcoming[0] > deadline:
                 # A slot this run cannot reach: hand over in time, whatever else is going on.

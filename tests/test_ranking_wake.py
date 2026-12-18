@@ -366,3 +366,19 @@ def test_capped_newer_slot_with_a_pending_run_still_blocks_the_older_one():
     workers = fake.workers()
     assert [w[1] for w in workers[:rw.RETRY_CAP]] == ['evening'] * rw.RETRY_CAP
     assert workers[rw.RETRY_CAP] == ('20:09:00', 'morning')  # Only after that run's RESULT_WAIT.
+
+
+def test_capped_newer_slot_whose_last_post_failed_does_not_block_or_crash():
+    fake = Fake(at(19, 30))
+    fake.run_done = True
+
+    def answer(f, wf, inputs):
+        if inputs['slot'] == 'evening':
+            raise RuntimeError('http_503')  # Every evening POST fails until the cap.
+        f.result('morning', 'already_sent')
+    fake.on_send = answer
+    out = fake.run()
+    workers = fake.workers()
+    assert [w[1] for w in workers[:rw.RETRY_CAP]] == ['evening'] * rw.RETRY_CAP
+    assert workers[rw.RETRY_CAP] == ('19:39:00', 'morning')  # Right after the last evening POST.
+    assert out['state'] == 'unfinished' and out['slots'] == ['evening']
