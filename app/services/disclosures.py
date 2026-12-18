@@ -413,7 +413,7 @@ def _expire(ids):
             r.status = "expired"
 
 
-def send_pending(push, remaining, *, allowed=None, max_attempts=5, max_age_hours=48, now=None):
+def send_pending(push, remaining, *, allowed=None, max_attempts=5, max_age_hours=48, now=None, before_page=None):
     """Push each user's pending rows as cards (or text pages) with stable retry keys.
 
     A page gets its batch id (= LINE retry key) only when quota is confirmed and
@@ -494,6 +494,8 @@ def send_pending(push, remaining, *, allowed=None, max_attempts=5, max_age_hours
         for batch, ids, payload in pages:
             if remaining <= 5:
                 return result(stopped="line_quota")
+            if before_page:
+                before_page()  # The worker re-checks its lease; raising stops before this page.
             if batch is None:
                 batch = str(uuid.uuid4())
                 # Snapshot first: a crash before the rows are tagged leaves only an

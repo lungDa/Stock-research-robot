@@ -74,6 +74,7 @@ def _run_owned(owner, *, dry_run, loader, push, quota):
             # A partial first answer would make the rest look new next time.
             feeds[f"{kind}:{market}"] = {"status": "waiting_complete_baseline", "events": len(events)}
             continue
+        keep()  # The fetch may have taken minutes.
         new_ids = disclosures.ingest(events, audience, baseline=baseline)
         fresh += len(new_ids)
         disclosures.save_state(kind, market, baselined=True, last_success_at=time.time(),
@@ -89,7 +90,7 @@ def _run_owned(owner, *, dry_run, loader, push, quota):
         # Keep LINE quota for the scheduled ranking and watchlist reports.
         delivery = disclosures.send_pending(
             push, (quota() if quota else 1000) - QUOTA_RESERVE,
-            allowed=lambda user, symbol: symbol in audience.get(user, ()))
+            allowed=lambda user, symbol: symbol in audience.get(user, ()), before_page=keep)
     result = {"status": "partial" if errors or delivery.get("failed") else "finished",
               "feeds": feeds, "new_or_revised": fresh, **delivery}
     print(result)

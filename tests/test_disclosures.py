@@ -528,3 +528,31 @@ def test_worker_that_lost_its_lease_sends_nothing(monkeypatch):
     assert sent == []
     from app.db import acquire_lease
     assert acquire_lease(job.WORKER_KEY, 5)  # Released on the way out.
+
+
+def test_worker_rechecks_its_lease_after_fetch_and_before_each_page(monkeypatch):
+    feeds = {d.FEEDS[k]: [] for k in d.FEEDS}
+    monkeypatch.setattr(job, "recipients", lambda: {})
+    calls = {"n": 0}
+    real = job.renew_lease
+
+    def renew(*a):
+        calls["n"] += 1
+        return real(*a)
+    monkeypatch.setattr(job, "renew_lease", renew)
+    job.run(loader=lambda url: feeds[url], push=lambda *a: None, quota=lambda: 200)
+    assert calls["n"] == 4 * 2 + 1  # before and after each fetch, then before sending
+
+
+def test_send_pending_stops_before_a_page_when_told():
+    e = d.parse_material(MATERIAL_TWO, "TWO")
+    d.ingest([e], {"Ualice": {"6488.TWO"}})
+    sent = []
+
+    def stop():
+        raise job.LeaseLost()
+    with pytest.raises(job.LeaseLost):
+        d.send_pending(lambda *a: sent.append(a), 100, before_page=stop)
+    assert sent == []
+    out = d.send_pending(lambda *a: sent.append(a) or True, 100)
+    assert out["sent"] == 1
