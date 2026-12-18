@@ -52,7 +52,7 @@ def test_taiwan_partial_snapshot_supplemented_without_overwriting_primary(monkey
     from jobs import recommend
     from app.providers import taiwan_official as provider
     put('recommendations:prices:TW:'+str(DAY),{'2412':quote('2412'),'_meta':{'complete':True}})
-    monkeypatch.setattr(provider,'snapshot',lambda m:{'2330':quote('2330',close=110),'_meta':{'complete':False}} if m=='TW' else {})
+    monkeypatch.setattr(provider,'snapshot',lambda m,**k:{'2330':quote('2330',close=110),'_meta':{'complete':False}} if m=='TW' else {})
     monkeypatch.setattr(provider,'dated_tw_snapshot',lambda day:{'2330':quote('2330',close=100),'2303':quote('2303'),'_meta':{'complete':False}})
     rows=recommend.ranking_snapshots(DAY)['TW']
     assert rows['2330']['close']==110 and '2412' in rows and '2303' in rows
@@ -211,3 +211,20 @@ def test_whole_market_pass_gives_fixed_denominator_and_daily_point(monkeypatch):
     assert rolling['verified'] is False and get('v26:coverage:verified') is None
     days=get('v27:coverage:daily_history')['days']
     assert len(days)==1 and set(days[0]['markets'])=={'TW','TWO'}
+
+
+def test_rolling_missing_by_year_counts_only_rows_with_year_detail():
+    now = 1_800_000_000
+    syms = ['2330.TW', '2317.TW', '6488.TWO']
+    base = {'six_known': 28, 'six_expected': 31, 'missing_by_factor': {'cash_dividend_years': 2, 'eps': 1}}
+    rows = {
+        '2330.TW': {**base, 'missing_years': {'cash_dividend_years': [2016, 2017], 'eps': [2025]}},
+        '2317.TW': {**base, 'missing_years': {'cash_dividend_years': [2016, 'bad']}},
+        '6488.TWO': dict(base),   # stored before the per-year field existed
+    }
+    out = accumulate({}, syms, rows, 2026, now, True)['summary']['markets']
+    assert out['TW']['missing_by_year_audited'] == {'cash_dividend_years': {'2016': 2, '2017': 1}, 'eps': {'2025': 1}}
+    assert out['TW']['year_split_symbols'] == 2
+    assert out['TWO']['missing_by_year_audited'] == {} and out['TWO']['year_split_symbols'] == 0
+    # Year detail never changes the coverage ratio itself.
+    assert out['TW']['coverage_ratio_audited'] == round(56 / 62, 4)

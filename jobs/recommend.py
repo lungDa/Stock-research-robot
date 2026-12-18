@@ -190,7 +190,7 @@ def ranking_snapshots(target):
         key='recommendations:prices:'+market+':'+str(target)
         quotes=get(key,{})
         try:
-            latest=snapshot(market)
+            latest=snapshot(market,background=True)
             days={v['date'] for k,v in latest.items() if k!='_meta' and isinstance(v,dict) and 'date' in v}
             for day in days:
                 saved_key='recommendations:prices:'+market+':'+day

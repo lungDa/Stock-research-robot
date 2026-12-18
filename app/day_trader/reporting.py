@@ -36,7 +36,7 @@ ADJUSTMENT_CODES={
 }
 
 
-DAILY_PROBLEMS=('not_verified','no_ma60','short_history','not_at_target','gap','calendar_unknown')
+DAILY_PROBLEMS=('not_verified','no_ma60','short_history','not_at_target','gap','non_session_row','calendar_unknown')
 
 
 def _component(checks):
@@ -163,8 +163,8 @@ DAILY_WINDOW = 120   # Sessions kept for daily conditions (MA60 + volatility).
 
 def _gap(rows, target_date):
     """(code, date) for the first problem, or (None, None) when every exchange
-    session from the first row to target_date has a row. Codes: not_at_target,
-    gap, calendar_unknown. Typhoon closures come from
+    session from the first row to target_date has a row and no row falls on a
+    closed day. Codes: not_at_target, gap, non_session_row, calendar_unknown. Typhoon closures come from
     UNPLANNED_CLOSURES."""
     from datetime import date, timedelta
     if not rows or rows[-1].get('date')!=target_date:return 'not_at_target',None
@@ -180,6 +180,10 @@ def _gap(rows, target_date):
             return 'calendar_unknown',day.isoformat()
         if open_ and day.isoformat() not in have:
             return 'gap',day.isoformat()
+        # A row on a closed day (weekend, holiday, typhoon closure, or the
+        # target itself) would count toward MA60 without being a session.
+        if not open_ and day.isoformat() in have:
+            return 'non_session_row',day.isoformat()
         day+=timedelta(days=1)
     return None,None
 
@@ -233,54 +237,127 @@ def _checked_daily(quotes, gaps=None):
                 data={**data,'history':_window(data)}
             problem=_daily_problem(data,day)
             if problem:
-                rebuilt=_with_month_history(data,day)
+                rebuilt,why=_repair_month_history(data,day)
                 if _daily_ready(rebuilt,day):
                     data=rebuilt
                 else:
+                    if why=='repaired':
+                        why='not_ready_after_repair'   # e.g. fewer than 60 sessions
+                    if why=='adjustment_failed':
+                        why='adjust:'+ADJUSTMENT_CODES.get(rebuilt.get('adjustment_reason'),'other')
                     # Counted once per stock, only when it could not be repaired.
-                    gap_day=_gap(_window(data),day)[1] if problem in ('gap','calendar_unknown') else None
+                    gap_day=_gap(_window(data),day)[1] if problem in ('gap','non_session_row','calendar_unknown') else None
                     if gaps is not None and gap_day:
                         gaps[gap_day]=gaps.get(gap_day,0)+1
-                    data={**_without_daily(data),'daily_problem':problem}
+                    data={**_without_daily(data),'daily_problem':problem,'month_repair':why or 'unknown'}
         out.append(data)
     return out
 
 
+# Why a month-history repair left a quote unchanged: fixed codes only,
+# counted in the public missing_reasons (never symbols or raw text).
+MONTH_REPAIR_CODES=('older_month_missing','no_month_rows','duplicate_close_conflict','target_close_mismatch',
+                    'snapshot_missing','not_continuous','error','adjustment_failed','repaired')
+
+
 def _with_month_history(data, target_date):
+    """Rebuilt quote only; see _repair_month_history."""
+    return _repair_month_history(data, target_date)[0]
+
+
+def _repair_month_history(data, target_date):
     """Rebuild daily technicals from the official monthly caches.
 
-    Uses rows up to target_date. When the monthly cache ends at the session
-    just before target_date, the target-day official close (already in data)
-    is appended; any other gap leaves the quote unchanged (no MA)."""
+    Returns (quote, code). Uses rows up to target_date. Sessions of the
+    window missing from the month caches come from the dated official market
+    snapshots (all or nothing); the target-day official close (already in
+    data) is appended. Any other problem returns the quote unchanged (no MA)
+    with a MONTH_REPAIR_CODES code. Every failure stays within this stock."""
+    try:
+        return _repair(data, target_date)
+    except Exception:   # Includes calendar, storage and adjustment errors.
+        return data,'error'
+
+
+def _repair(data, target_date):
     from datetime import date
-    from app.db import get_many
+    from app.db import get, get_many
     from jobs.refresh_history import months
     from app.providers.taiwan_official import build_result
     from app.providers.corporate_actions import attach
     symbol=data['symbol'];code,market=symbol.rsplit('.',1)
-    try:
-        day=date.fromisoformat(target_date)
-        keys=[f'official:month:{market}:{code}:{first:%Y%m}' for first in months(day)]
-        records=get_many(keys)
-        if any(not records.get(k) for k in keys):return data
-        rows={r['date']:r for k in keys for r in records[k].get('data',[]) if r.get('date','')<=target_date}
-        if not rows:return data
-        last=max(rows)
-        close=data.get('price')
-        if last==target_date:
-            if rows[last].get('close')!=close:return data
-        elif last==_previous_session(day):
-            rows[target_date]={'date':target_date,'close':close,'volume':None}
-        else:
-            return data
-        ordered=sorted(rows.values(),key=lambda r:r['date'])[-DAILY_WINDOW:]
-        if not _continuous(ordered,target_date):return data
-        rebuilt=build_result(symbol,ordered,data,[])
-    except Exception:   # Includes calendar/network errors: keep the quote unchanged.
-        return data
-    candidate={**data,**{k:rebuilt[k] for k in ('ma20','ma60','history')},'technical_history_incomplete':False}
-    from app.db import get
-    return attach(candidate,get)
+    day=date.fromisoformat(target_date)
+    keys=[f'official:month:{market}:{code}:{first:%Y%m}' for first in months(day)]
+    records=get_many(keys)
+    # Older months must be cached. The current month may be missing or
+    # behind: _snapshot_sessions fills it only if every session is found.
+    if any(not records.get(k) for k in keys[1:]):return data,'older_month_missing'
+    rows={}
+    for key in keys:
+        for r in (records.get(key) or {}).get('data',[]):
+            when=r.get('date','')
+            if when>target_date:continue
+            # Same date twice: identical closes collapse, different ones stop the repair.
+            if when in rows and rows[when].get('close')!=r.get('close'):return data,'duplicate_close_conflict'
+            rows[when]=r
+    if not rows:return data,'no_month_rows'
+    close=data.get('price')
+    if target_date in rows and rows[target_date].get('close')!=close:return data,'target_close_mismatch'
+    rows.setdefault(target_date,{'date':target_date,'close':close,'volume':None})
+    missing=[d for d in _window_sessions(min(rows),day) if d not in rows]
+    filled=_snapshot_sessions(market,code,missing)
+    if filled is None:return data,'snapshot_missing'
+    rows.update(filled)
+    ordered=sorted(rows.values(),key=lambda r:r['date'])
+    # Closed-day rows are refused before the window is cut, so they can
+    # never push a real session out of it; gaps only matter inside it.
+    if any(not _is_session(date.fromisoformat(r['date'])) for r in ordered):return data,'not_continuous'
+    ordered=ordered[-DAILY_WINDOW:]
+    if not _continuous(ordered,target_date):return data,'not_continuous'
+    rebuilt=build_result(symbol,ordered,data,[])
+    fields=('ma20','ma60','history','volume_ratio','history_count','corporate_action_risk')
+    candidate={**data,**{k:rebuilt[k] for k in fields},'technical_history_incomplete':False}
+    result=attach(candidate,get)
+    return result,('repaired' if result.get('adjustment_status')=='verified' else 'adjustment_failed')
+
+
+SNAPSHOT_FILL_SESSIONS=25   # At most about one month of sessions per stock.
+
+
+def _window_sessions(first, target_day):
+    """The last DAILY_WINDOW exchange sessions up to target_day (inclusive),
+    not earlier than the first cached row `first` (ISO date), oldest first."""
+    from datetime import date, timedelta
+    start=date.fromisoformat(first)
+    sessions=[]
+    cursor=target_day
+    while cursor>=start and len(sessions)<DAILY_WINDOW:
+        if _is_session(cursor):
+            sessions.append(cursor.isoformat())
+        cursor-=timedelta(days=1)
+    return sessions[::-1]
+
+
+def _snapshot_sessions(market, code, days):
+    """Official closes for the given sessions from the dated whole-market
+    snapshots jobs.recommend stores (recommendations:prices:<market>:<date>).
+
+    Only rows dated exactly that session with a positive close count. Returns
+    {} when nothing is needed, None when any session lacks a row or more than
+    SNAPSHOT_FILL_SESSIONS are needed (no partial fill, no network)."""
+    from app.db import get_many
+    from app.services.market_coverage import date_rows
+    if not days:return {}
+    if len(days)>SNAPSHOT_FILL_SESSIONS:return None
+    keys={day:f'recommendations:prices:{market}:{day}' for day in days}
+    docs=get_many(list(keys.values()))
+    filled={}
+    for day,key in keys.items():
+        row=date_rows(docs.get(key) or {},day).get(code)
+        if row is None:return None
+        # Snapshot and monthly volumes are counted differently: never mix them.
+        filled[day]={'date':day,'close':float(row['close']),'volume':None}
+    return filled
 
 
 def _official_close(quote, official):
@@ -320,7 +397,7 @@ def refresh_cached(user, target_date=None, *, snapshots=None, deadline=None):
              'missing_fundamentals':0,'missing_daily_conditions':0}
     dates=[]
     # Counts of fixed reason phrases only; never symbols or account data.
-    reasons={'adjustment':{},'missing_metric':{},'daily_problem':{}}
+    reasons={'adjustment':{},'missing_metric':{},'daily_problem':{},'month_repair':{}}
     def bump(group,key):
         reasons[group][key]=reasons[group].get(key,0)+1
     from app.services.multifactor import METRICS
@@ -340,6 +417,9 @@ def refresh_cached(user, target_date=None, *, snapshots=None, deadline=None):
         technical=_component([c for c in checks if c.get('metric') in {'price_ma20','ma20_ma60','volatility'}])
         if quote.get('daily_problem'):
             bump('daily_problem',quote['daily_problem'] if quote['daily_problem'] in DAILY_PROBLEMS else 'other')
+            why=quote.get('month_repair')
+            allowed=set(MONTH_REPAIR_CODES)|{'not_ready_after_repair','unknown'}|{'adjust:'+c for c in [*ADJUSTMENT_CODES.values(),'other']}
+            bump('month_repair',why if why in allowed else 'other')
         if technical is None:
             code=quote.get('daily_block')
             bump('adjustment',code if code in ADJUSTMENT_CODES.values() or code=='other'

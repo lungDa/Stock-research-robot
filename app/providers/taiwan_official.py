@@ -110,11 +110,18 @@ def _pick(row, *names):
     return None
 
 
-def snapshot(market):
+def snapshot(market, *, background=False):
+    """Whole-market official daily closes (cached one hour).
+
+    background=True is for scheduled jobs that can wait: TPEx often needs
+    more than two seconds to start answering a GitHub runner (ReadTimeout on
+    2026-12-17/18 left 930 OTC stocks unranked). Interactive callers keep
+    the short default so a slow TPEx cannot hold a page or a history budget."""
     url = ('https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL' if market == 'TW'
            else 'https://www.tpex.org.tw/openapi/v1/tpex_mainboard_daily_close_quotes')
     def load():
-        payload = _request(url)
+        payload = (_request(url, seconds=20, socket_timeout=(5, 15))
+                   if market == 'TWO' and background else _request(url))
         complete = payload.get('complete', True) if isinstance(payload, dict) else True
         rows = payload.get('records', []) if isinstance(payload, dict) else payload
         if not isinstance(rows, list) or not rows:
