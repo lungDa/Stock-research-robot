@@ -59,13 +59,13 @@ def safety(env, read):
     except so.OrderRejected:
         valid = False
     try:
-        kill = bool(read('trade:kill', False))
+        kill, readable = bool(read('trade:kill', False)), True
     except Exception:
-        kill = 'unreadable'  # The executor treats an unreadable switch as on.
+        kill, readable = True, False  # The executor treats an unreadable switch as on.
     return {'prod_orders': env.get('YUANTA_SPARK_ALLOW_PROD_ORDERS', '').strip() == 'true',
             'signing_key': len(env.get('TRADE_SIGNING_KEY', '')) >= 32,
             'owner_set': bool(env.get('TRADE_OWNER_LINE_ID', '').strip()),
-            'kill_switch_at_start': kill, 'limits_valid': valid,
+            'kill_switch_at_start': kill, 'kill_switch_readable': readable, 'limits_valid': valid,
             'limits_set': {name: bool(env.get(var, '').strip()) for name, var in LIMIT_VARS.items()}}
 
 

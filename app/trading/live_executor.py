@@ -466,11 +466,13 @@ class Executor:
         crossed = [leg for leg in todo if self.crossing(intent["symbol"], leg["board"], "buy", price, today)]
         if crossed:
             # A sell at or below this price is resting today (e.g. a gain target under the buy price
-            # after a low fill): the account would trade with itself. Skip those legs today.
+            # after a low fill): the account would trade with itself. Hold those legs back; a later
+            # pass places them once that sell is filled or gone (until 13:20).
             todo = [leg for leg in todo if leg not in crossed]
             self.notice(row, f"{row.id}:cross_buy:{today.isoformat()}",
                         f"{intent['symbol']} 今天已有 {money(price)} 以下的賣單，為避免自己的買單和賣單互相成交，"
-                        f"{'、'.join('整股' if leg['board'] == 'regular' else '零股' for leg in crossed)}今天不掛買單。")
+                        f"{'、'.join('整股' if leg['board'] == 'regular' else '零股' for leg in crossed)}買單先不掛，"
+                        "等那筆賣單成交或撤銷後再掛（最晚 13:20）。")
             if not todo:
                 if row.state == "armed":
                     ledger.move_intent(row, state="active")
@@ -554,12 +556,14 @@ class Executor:
             parts.append(("regular", whole))
         if remaining - whole:
             parts.append(("odd", remaining - whole))
-        crossed = [part for part in parts if self.crossing(intent["symbol"], part[0], "sell", price, today)]
-        if crossed:  # Another order's buy at or above this price is resting today: no self-trade.
-            parts = [part for part in parts if part not in crossed]
+        if any(self.crossing(intent["symbol"], board, "sell", price, today) for board, _ in parts):
+            # Another order's buy at or above this price is resting today: no self-trade. The whole
+            # sell waits (all boards, so a day never ends with one board placed and the other
+            # skipped); a later pass places it once that buy is filled or gone (until 13:20).
             self.notice(row, f"{row.id}:cross_sell:{today_iso}",
                         f"{intent['symbol']} 今天已有 {money(price)} 以上的買單，為避免自己的買單和賣單互相成交，"
-                        f"{'、'.join('整股' if part[0] == 'regular' else '零股' for part in crossed)}今天不掛賣單。")
+                        "賣單先不掛，等那筆買單成交或撤銷後再掛（最晚 13:20）。")
+            return
         requests = []
         for board, shares in parts:
             request = so.OrderRequest(action="new", symbol=intent["symbol"], side="sell", board=board,
@@ -735,12 +739,16 @@ class Executor:
                 self.notice(row, f"{row.id}:cancelled", f"下單 {row.id[:8]} 已取消，目前這筆持有 {bought - sold} 股，之後不會再掛單。")
             return  # Orders sent today are settled at the close, which then finishes the cancel.
         if not OPEN <= local.time() < CANCEL_END:
-            still = [o for o in orders if o.state != "rejected" and o.cancel_state != "sent"
+            # Still at risk: not ended at the broker and not fully filled, whatever we sent. A cancel
+            # the broker accepted is not proof the order is gone until the report says so.
+            still = [o for o in orders if o.state != "rejected"
                      and o.report_status not in TERMINAL_STATUS and o.filled < o.shares]
             if local.time() >= CANCEL_END and still:
+                pending = sum(1 for o in still if o.cancel_state == "sent")
+                detail = (f"其中 {pending} 筆已送出撤單但元大還沒回報撤銷，" if pending else "")
                 self.notice(row, f"{row.id}:cancel_late:{today_iso}",
-                            f"下單 {row.id[:8]} 有 {len(still)} 筆今天的委託在 {CANCEL_END:%H:%M} 前沒有撤掉，"
-                            "可能還會成交，請到元大 App 確認並自行刪單。收盤後系統會結束這筆。")
+                            f"下單 {row.id[:8]} 到 {CANCEL_END:%H:%M} 撤單截止時，還有 {len(still)} 筆今天的委託"
+                            f"沒有確認撤掉，{detail}可能還會成交，請到元大 App 確認並自行刪單。收盤後系統會結束這筆。")
             return
         kind = json.loads(row.payload).get("kind", "STOCK")
         for order in orders:

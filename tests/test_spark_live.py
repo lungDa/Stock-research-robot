@@ -240,7 +240,7 @@ def test_safety_summary_has_booleans_only():
            'SPARK_MAX_NOTIONAL_PER_ORDER': '10000', 'SPARK_MAX_NOTIONAL_PER_DAY': '20000'}
     out = job.safety(env, lambda key, default=None: True)
     assert out == {'prod_orders': True, 'signing_key': True, 'owner_set': True, 'kill_switch_at_start': True,
-                   'limits_valid': True,
+                   'kill_switch_readable': True, 'limits_valid': True,
                    'limits_set': {'shares_per_order': False, 'notional_per_order': True, 'orders_per_day': False,
                                   'notional_per_day': True}}
     text = json.dumps(out)
@@ -249,7 +249,9 @@ def test_safety_summary_has_booleans_only():
     def broken(key, default=None):
         raise RuntimeError('db down')
     bad = job.safety({'SPARK_MAX_SHARES_PER_ORDER': 'x'}, broken)
-    assert bad['limits_valid'] is False and bad['kill_switch_at_start'] == 'unreadable' and bad['prod_orders'] is False
+    assert bad['limits_valid'] is False and bad['prod_orders'] is False
+    assert bad['kill_switch_at_start'] is True and bad['kill_switch_readable'] is False
+    assert all(isinstance(v, bool) for v in bad.values() if not isinstance(v, dict))
 
 def test_job_starts_executor_for_an_order_confirmed_mid_run():
     made, due = [], {'v': False}

@@ -1370,8 +1370,8 @@ def test_cancel_too_late_tells_the_owner_to_delete_it_in_the_app():
     run(ex, at(DAY1, 13, 26), mono=at(DAY1, 13, 26).timestamp() + 100)
     run(ex, at(DAY1, 13, 27), mono=at(DAY1, 13, 27).timestamp() + 200)
     assert all(r.action == 'new' for r in broker.sent)
-    late = [t for _, t, _ in notices if '沒有撤掉' in t]
-    assert len(late) == 1 and '元大 App' in late[0]
+    late = [t for _, t, _ in notices if '撤單截止' in t]
+    assert len(late) == 1 and '元大 App' in late[0] and '已送出撤單' not in late[0]
 
 
 def test_refused_cancel_tells_the_owner_at_once():
@@ -1400,8 +1400,13 @@ def test_rebuy_is_skipped_when_our_own_sell_would_trade_with_it():
     run(ex, at(DAY2, 9, 1))
     assert [(r.side, r.shares, r.price) for r in broker.sent[1:]] == [('sell', 4, Decimal('918'))]
     assert len([t for _, t, _ in notices if '互相成交' in t]) == 1
-    close(ex, DAY2)
-    assert ledger.get_intent('i' * 20).state == 'holding'  # Tries again next session.
+    # The sell fills: nothing to trade with any more, so the held-back buy goes out (a new executor too).
+    broker.fill(broker.sent[1], 4, 918.0)
+    ex.release()
+    ex = make(broker, notices=notices)
+    run(ex, at(DAY2, 9, 30), mono=at(DAY2, 9, 30).timestamp() + 100)
+    assert [(r.side, r.shares, r.price) for r in broker.sent[2:]] == [('buy', 6, Decimal('940.00'))]
+    assert len([t for _, t, _ in notices if '互相成交' in t]) == 1  # Said once.
 
 
 def test_sell_is_skipped_when_another_orders_resting_buy_would_trade_with_it():
@@ -1420,7 +1425,10 @@ def test_sell_is_skipped_when_another_orders_resting_buy_would_trade_with_it():
     ex.live_rows = lambda: sorted(original(), key=lambda r: r.id != 'j' * 20)  # The other order's buy goes first.
     run(ex, at(DAY2, 9, 0, 5))
     assert [(r.side, r.price) for r in broker.sent[1:]] == [('buy', Decimal('940.00'))]
-    assert any('今天不掛賣單' in t for _, t, _ in notices)
+    assert any('賣單先不掛' in t for _, t, _ in notices)
+    broker.fill(broker.sent[1], 10, 940.0)  # The other order's buy is filled: the sell goes out now.
+    run(ex, at(DAY2, 9, 5), mono=at(DAY2, 9, 5).timestamp() + 100)
+    assert [(r.side, r.shares, r.price) for r in broker.sent[2:]] == [('sell', 10, Decimal('918'))]
 
 
 def test_old_order_day_quota_notice_does_not_promise_tomorrow():
@@ -1446,3 +1454,47 @@ def test_old_active_order_with_a_missed_close_freezes_instead_of_ending(monkeypa
     run(make(broker), at(DAY3, 9, 0, 5))
     row = ledger.get_intent('i' * 20)
     assert (row.state, row.reason) == ('frozen', 'missed_close') and len(broker.sent) == 1
+
+
+def test_only_the_crossing_board_is_held_back():
+    arm(sell_gain_pct='2.00', legs=[{'board': 'regular', 'shares': 1000}, {'board': 'odd', 'shares': 10}],
+        shares=1010, notional='949400.00')
+    broker, notices = Broker(), []
+    ex = make(broker, notices=notices)
+    run(ex, at(DAY1, 9, 0, 5))
+    broker.fill(broker.sent[1], 4, 900.0)  # Only the odd lot fills, low.
+    close(ex, DAY1)
+    new_day(broker, DAY2)
+    broker.store['StkStoreList'][0].update(TradingQty=4, OddTradingQty=4)
+    ex = make(broker, notices=notices)
+    run(ex, at(DAY2, 9, 0, 5))
+    assert [(r.side, r.board, r.shares) for r in broker.sent[2:]] == [('sell', 'odd', 4), ('buy', 'regular', 1000)]
+    assert any('零股買單先不掛' in t for _, t, _ in notices)
+
+
+def test_cancel_accepted_but_not_confirmed_by_1325_is_still_warned():
+    arm(**ODD10)
+    broker, notices = Broker(), []
+    ex = make(broker, notices=notices)
+    run(ex, at(DAY1, 9, 0, 5))
+    ledger.request_cancel('i' * 20, OWNER)
+    run(ex, at(DAY1, 13, 24), mono=at(DAY1, 13, 24).timestamp() + 100)
+    assert broker.sent[-1].action == 'cancel'  # Accepted; the report still shows the order as 20.
+    run(ex, at(DAY1, 13, 26), mono=at(DAY1, 13, 26).timestamp() + 200)
+    late = [t for _, t, _ in notices if '撤單截止' in t]
+    assert len(late) == 1 and '已送出撤單但元大還沒回報撤銷' in late[0]
+
+
+def test_refused_cancel_then_deadline_warns_twice_to_the_owner_only():
+    arm(**ODD10)
+    broker, notices = Broker(), []
+    ex = make(broker, notices=notices)
+    run(ex, at(DAY1, 9, 0, 5))
+    ledger.request_cancel('i' * 20, OWNER)
+    broker.outcome = lambda request: ys.OrderOutcome('rejected', 'refused', '')
+    run(ex, at(DAY1, 9, 10), mono=at(DAY1, 9, 10).timestamp() + 100)
+    run(ex, at(DAY1, 13, 26), mono=at(DAY1, 13, 26).timestamp() + 200)
+    run(ex, at(DAY1, 13, 27), mono=at(DAY1, 13, 27).timestamp() + 300)
+    warned = [(o, t) for o, t, _ in notices if '撤單' in t]
+    assert len(warned) == 2 and {o for o, _ in warned} == {OWNER}
+    assert len([1 for _, t in warned if '撤單截止' in t]) == 1
