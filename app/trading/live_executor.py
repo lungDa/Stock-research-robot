@@ -154,6 +154,18 @@ def position(orders):
     return bought, cost, sold
 
 
+NOT_SENT_CODES = ("halted", "orders_disabled")  # Stopped before the SDK call (see Executor.send).
+
+
+def reached_broker(order):
+    """True unless the order was stopped before the SDK call. A refusal from Yuanta still counts
+    toward the day's limits: the order was sent (the owner's limit counts sends, 2026-12-18)."""
+    if order.state != "rejected":
+        return True
+    code = order.code or ""
+    return bool(code) and not code.startswith("pre_") and code not in NOT_SENT_CODES
+
+
 def position_problem(intent, bought, sold):
     """'' when 0 <= sold <= bought <= the shares the order was confirmed for, else what is off."""
     total = sum(int(leg["shares"]) for leg in intent["legs"])
@@ -270,7 +282,7 @@ class Executor:
                 "invalid_limit": "下單額度設定格式錯誤",
                 "sell_limits_incomplete": "賣出額度（SPARK_MAX_SELL_*）只設定了一部分"}.get(code, "下單額度設定有問題")
         word = "買單" if side == "buy" else "賣單"
-        ledger.notify(f"limits:{side}:{code}:{today.isoformat()}", self.owner,
+        ledger.notify(f"limits:{side}:{today.isoformat()}", self.owner,
                       f"{text}，今天不送新的{word}。撤單、對帳與其他委託照常運作。請補齊設定。")
 
     def kill_switch_on(self):
@@ -342,7 +354,7 @@ class Executor:
         (a hidden or changed row stops sending). Buys and sells never offset each other."""
         rows = self.verified()[1] if orders is None else orders
         day = today.isoformat()
-        mine = [o for o in rows if o.trade_date == day and o.side == side and o.state != "rejected"]
+        mine = [o for o in rows if o.trade_date == day and o.side == side and reached_broker(o)]
         return so.DayUsage(orders=len(mine),
                            notional=sum((Decimal(o.price) * o.shares for o in mine), Decimal("0")))
 
@@ -532,13 +544,16 @@ class Executor:
         try:
             requests = checked(self.usage(today))
         except so.OrderRejected as exc:
-            if exc.code not in DAY_LIMIT_CODES:
+            if exc.code not in LIMIT_SKIP_CODES:
                 raise
-            checked(so.DayUsage())  # Too big even for an empty day: raises, so it freezes instead of looping.
+            # Over a buy limit (today's quota used, or this order bigger than a per-order limit):
+            # skip the buy today and say so. Never freeze for it: the intent may hold shares that
+            # still have to be sold, and frozen is final.
             if row.state == "armed":
                 ledger.move_intent(row, state="active")
-            self.notice(row, f"{row.id}:daylimit:{today.isoformat()}",
-                        f"{intent['symbol']} 今天的買進額度已用完，這筆今天不掛買單，"
+            word = "今天的買進額度已用完" if exc.code in DAY_LIMIT_CODES else f"買單超過單筆額度（{exc.code}）"
+            self.notice(row, f"{row.id}:buylimit:{today.isoformat()}",
+                        f"{intent['symbol']} {word}，這筆今天不掛買單，"
                         + ("下個交易日再掛。" if rule == BUY_RULE_UNTIL_FILLED else "這筆只在今天買進，收盤後結束。"))
             return
         if row.state == "armed" and not ledger.move_intent(row, state="active"):
@@ -551,13 +566,13 @@ class Executor:
         today = local.date()
         today_iso = today.isoformat()
         orders = [o for o in self.verified()[1] if o.intent_id == row.id]  # Authenticated, one read.
-        if any(o.side == "sell" and o.trade_date == today_iso for o in orders):
-            return  # At most one sell per leg per day; already placed today.
         bought, cost, sold = position(orders)
         problem = position_problem(intent, bought, sold)
         if problem:
             self.freeze(row, "position_" + problem, f"持股數字異常（買進 {bought}、賣出 {sold}）")
             return
+        if any(o.side == "sell" and o.trade_date == today_iso for o in orders):
+            return  # At most one sell per leg per day; already placed today.
         remaining = bought - sold
         if remaining == 0:
             return  # Nothing to sell; whether the intent is finished is decided at the close (settle).

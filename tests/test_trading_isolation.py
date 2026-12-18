@@ -4,6 +4,8 @@ Checked on the source (AST), so a new import or call fails here before it can ru
 import ast
 import pathlib
 
+import pytest
+
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 ORDER_MODULES = {'app.providers.yuanta_spark_orders', 'app.trading.live_executor', 'app.trading.live_ledger'}
 # Exactly the modules that may import the order modules above, and why.
@@ -74,14 +76,38 @@ def test_only_the_live_job_opens_a_session_that_may_send():
 
 
 def test_only_the_provider_calls_the_sdk_order_method():
+    assert sdk_order_users(sources()) == {'app/providers/yuanta_spark.py'}
+
+
+SDK_ORDER_NAMES = {'SendStockOrder', 'SendStockOrderSync', 'ORDER_METHOD'}
+
+
+def sdk_order_users(items):
+    """Files that name the SDK's order call: attribute, name, import, or an exact string (getattr)."""
     found = set()
-    for path, tree in sources():
+    for path, tree in items:
         for node in ast.walk(tree):
-            if isinstance(node, ast.Constant) and node.value == 'SendStockOrder':
+            if (isinstance(node, ast.Constant) and isinstance(node.value, str)
+                    and node.value.strip() in SDK_ORDER_NAMES) \
+                    or (isinstance(node, ast.Attribute) and node.attr in SDK_ORDER_NAMES) \
+                    or (isinstance(node, ast.Name) and node.id in SDK_ORDER_NAMES) \
+                    or (isinstance(node, ast.alias) and node.name.rsplit('.', 1)[-1] in SDK_ORDER_NAMES):
                 found.add(path)
-            if isinstance(node, ast.Name) and node.id == 'ORDER_METHOD':
-                found.add(path)
-    assert found == {'app/providers/yuanta_spark.py'}
+    return found
+
+
+@pytest.mark.parametrize('code', ['trader.SendStockOrderSync(a, b, c)', 'getattr(trader, "SendStockOrderSync")(a)',
+                                  'trader.SendStockOrder(a)', 'from app.providers.yuanta_spark import ORDER_METHOD'])
+def test_the_sdk_order_check_catches_every_spelling(code):
+    assert sdk_order_users([('app/agents/rogue.py', ast.parse(code))]) == {'app/agents/rogue.py'}
+
+
+def test_the_import_check_catches_aliases_and_relative_imports():
+    for code, here in (('import app.trading.live_ledger as l', 'app/agents/x.py'),
+                       ('from app.trading import live_executor', 'app/ui/x.py'),
+                       ('from ..trading import live_ledger', 'app/agents/x.py'),
+                       ('from app.providers.yuanta_spark_orders import validate', 'app/day_trader/x.py')):
+        assert imported(ast.parse(code), here) & ORDER_MODULES, code
 
 
 def test_real_order_paths_never_use_default_limits():

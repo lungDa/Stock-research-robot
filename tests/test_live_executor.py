@@ -235,12 +235,16 @@ def test_target_above_limit_up_skips_the_day():
     assert ledger.get_intent('i' * 20).state == 'holding'  # Tries again tomorrow.
 
 
-def test_preflight_failure_sends_no_leg():
+def test_preflight_failure_sends_no_leg_and_skips_the_day_with_a_notice():
     arm()
     broker = Broker()
-    ex = make(broker, env={'SPARK_MAX_SHARES_PER_ORDER': '1000'})  # Regular leg 2000 > cap.
+    notices = []
+    ex = make(broker, env={'SPARK_MAX_SHARES_PER_ORDER': '1000'}, notices=notices)  # Regular leg 2000 > cap.
     run(ex, at(DAY1, 9, 0, 5))
-    assert broker.sent == [] and ledger.get_intent('i' * 20).state == 'frozen'
+    assert broker.sent == [] and ledger.get_intent('i' * 20).state == 'active'
+    assert [key for _, _, key in notices if 'buylimit' in key] == [f"{'i' * 20}:buylimit:{DAY1.isoformat()}"]
+    run(ex, at(DAY1, 9, 1), mono=at(DAY1, 9, 1).timestamp() + 100)
+    assert broker.sent == [] and len([1 for _, _, key in notices if 'buylimit' in key]) == 1
 
 
 def test_bad_signature_and_wrong_owner_freeze():
@@ -1077,11 +1081,13 @@ def test_daily_buy_limit_skips_the_day_and_tries_again():
     assert {ledger.get_intent(k * 20).state for k in 'ij'} == {'active'}  # Both try again tomorrow.
 
 
-def test_buy_too_big_for_any_day_freezes_instead_of_retrying_forever():
+def test_buy_too_big_for_the_limits_skips_the_day_without_freezing():
     broker = odd_unfilled_day()
     new_day(broker, DAY2)
-    run(make(broker, env={'SPARK_MAX_NOTIONAL_PER_DAY': '5000'}), at(DAY2, 9, 0, 5))
-    assert len(broker.sent) == 1 and ledger.get_intent('i' * 20).state == 'frozen'
+    notices = []
+    run(make(broker, env={'SPARK_MAX_NOTIONAL_PER_DAY': '5000'}, notices=notices), at(DAY2, 9, 0, 5))
+    assert len(broker.sent) == 1 and ledger.get_intent('i' * 20).state == 'active'
+    assert any(key == f"{'i' * 20}:buylimit:{DAY2.isoformat()}" for _, _, key in notices)
 
 
 def test_first_session_price_outside_band_retries_tomorrow():
@@ -1109,6 +1115,30 @@ def test_refused_first_leg_stops_the_second_and_all_later_buys():
     assert len(broker.sent) == 1
     close(ex, DAY1)
     assert ledger.get_intent('i' * 20).reason == 'buy_rejected'
+
+
+def test_an_order_refused_by_yuanta_still_counts_toward_the_daily_order_limit():
+    arm(legs=[{'board': 'odd', 'shares': 1}], shares=1, notional='940.00')
+    assert ledger.create_intent(KEY, 'j' * 20, OWNER, intent(legs=[{'board': 'odd', 'shares': 1}], shares=1,
+                                                             notional='940.00'), now=1_765_000_001)
+    broker = Broker()
+    broker.outcome = lambda request: ys.OrderOutcome('rejected', 'no_funds')
+    ex = make(broker, env={'SPARK_MAX_ORDERS_PER_DAY': '1'})
+    run(ex, at(DAY1, 9, 0, 5))
+    run(ex, at(DAY1, 9, 5), mono=at(DAY1, 9, 5).timestamp() + 100)
+    assert len(broker.sent) == 1  # The refused send used the only order of the day.
+
+
+@pytest.mark.parametrize('state,code,counts', [
+    ('accepted', '', True), ('rejected', 'no_funds', True), ('rejected', 'err_13033', True),
+    ('rejected', 'halted', False), ('rejected', 'orders_disabled', False), ('rejected', 'pre_band', False),
+    ('rejected', '', False)])
+def test_reached_broker(state, code, counts):
+    class Order:
+        pass
+    order = Order()
+    order.state, order.code = state, code
+    assert lx.reached_broker(order) is counts
 
 
 def test_refusal_after_a_partial_fill_stops_buying_but_keeps_selling():
@@ -1164,7 +1194,7 @@ def test_sell_never_includes_shares_bought_today():
     assert (broker.sent[-1].side, broker.sent[-1].shares) == ('sell', 5)
 
 
-def test_buy_too_big_for_any_day_freezes_even_when_others_used_the_day():
+def test_buy_too_big_for_the_limits_stays_active_even_when_others_used_the_day():
     broker = odd_unfilled_day()
     assert ledger.create_intent(KEY, 'j' * 20, OWNER, intent(legs=[{'board': 'odd', 'shares': 1}], shares=1,
                                                              notional='940.00', session=DAY2.isoformat()),
@@ -1173,7 +1203,7 @@ def test_buy_too_big_for_any_day_freezes_even_when_others_used_the_day():
     ex = make(broker, env={'SPARK_MAX_NOTIONAL_PER_DAY': '5000'})
     run(ex, at(DAY2, 9, 0, 5))
     run(ex, at(DAY2, 9, 1), mono=at(DAY2, 9, 1).timestamp() + 100)
-    assert ledger.get_intent('i' * 20).state == 'frozen'
+    assert ledger.get_intent('i' * 20).state == 'active'
 
 
 def test_sold_out_then_partial_rebuy_deleted_in_app_still_sells_the_new_shares():
