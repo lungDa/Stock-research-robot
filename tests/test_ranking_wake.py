@@ -19,6 +19,7 @@ class Fake:
         self.lease = None
         self.session_value = session
         self.on_send = None
+        self.runs_done = None
 
     def clock(self):
         return self.t
@@ -65,6 +66,15 @@ class Fake:
     def used(self, key):
         return self.budget.get(key, 0)
 
+    def claim(self, key, value):
+        if key in self.store:
+            return False
+        self.store[key] = value
+        return True
+
+    def runs_finished(self, since, env):
+        return self.runs_done
+
     def result(self, slot, outcome, **extra):
         day = self.now().date().isoformat()
         self.store[f'jobs:github_ranking_latest:{day}:{slot}'] = {
@@ -73,16 +83,17 @@ class Fake:
     def run(self):
         return rw.run({}, clock=self.clock, sleep=self.sleep, session=self.session, read=self.read,
                       send=self.send, acquire=self.acquire, renew=self.renew, release=self.release,
-                      reserve=self.reserve, used=self.used)
+                      reserve=self.reserve, used=self.used, claim=self.claim, runs_finished=self.runs_finished)
 
 
 def test_plan():
     yes = lambda day: True  # noqa: E731
     never = lambda slot: False  # noqa: E731
     assert rw.plan(at(9, 0), yes, never) == ('wait', 'morning', at(11, 30))
-    assert rw.plan(at(12, 0), yes, never) == ('act', 'morning')
+    assert rw.plan(at(12, 0), yes, never) == ('act', ['morning'])
     assert rw.plan(at(12, 0), yes, lambda s: s == 'morning') == ('wait', 'evening', at(19, 30))
-    assert rw.plan(at(20, 0), yes, lambda s: s == 'morning') == ('act', 'evening')
+    assert rw.plan(at(20, 0), yes, lambda s: s == 'morning') == ('act', ['evening'])
+    assert rw.plan(at(20, 0), yes, never) == ('act', ['evening', 'morning'])
     assert rw.plan(at(23, 40), yes, never) == ('idle', 'done_for_today')
     assert rw.plan(at(9, 0), lambda day: False, never) == ('idle', 'closed')
     assert rw.plan(at(9, 0), lambda day: None, never)[0] == 'wait'  # Worker decides on unknown calendar.
@@ -128,13 +139,73 @@ def test_retries_until_the_push_is_done():
     assert [s[0] for s in fake.sent] == ['19:30', '19:40', '19:50']
 
 
-def test_no_result_is_retried_and_capped():
+def test_no_result_is_retried_and_reported():
     fake = Fake(at(19, 30))
     fake.store['jobs:github_ranking_latest:2026-12-17:morning'] = {'at': 0, 'diagnostic': {'outcome': 'already_sent'}}
     result = fake.run()
-    assert result['state'] == 'done_for_today'
+    # Worker never reports: wait RESULT_WAIT each time, stop at 23:30 and say so.
+    assert result['state'] == 'unfinished' and result['slots'] == ['evening']
+    assert [s[0] for s in fake.sent] == ['19:30', '20:00', '20:30', '21:00', '21:30', '22:00', '22:30', '23:00']
+
+
+def test_worker_run_finished_without_result_retries_every_ten_minutes():
+    fake = Fake(at(19, 30))
+    fake.runs_done = True
+    fake.store['jobs:github_ranking_latest:2026-12-17:morning'] = {'at': 0, 'diagnostic': {'outcome': 'already_sent'}}
+    result = fake.run()
+    assert result['state'] == 'unfinished'
     assert len(fake.sent) == rw.RETRY_CAP
-    assert fake.sent[1][0] == '19:55'  # Waited RESULT_WAIT for a result that never came.
+    assert fake.sent[1][0] == '19:40'
+
+
+def test_early_start_still_dispatches_on_time():
+    # Regression: a 06:00 start must not reach 11:30 with no time left to dispatch.
+    fake = Fake(at(6, 0))
+    fake.on_send = lambda f, wf: f.result('morning', 'already_sent') if wf == 'recommendations.yml' else None
+    runs = [fake.run()]
+    while runs[-1]['state'] == 'relayed' and fake.now().hour < 12:
+        runs.append(fake.run())
+    workers = [s[0] for s in fake.sent if s[1] == 'recommendations.yml']
+    assert workers[0] == '11:30'
+
+
+def test_morning_retries_do_not_delay_the_evening_slot():
+    fake = Fake(at(19, 24))
+    fake.on_send = lambda f, wf: f.result('evening', 'already_sent') if f.now().hour >= 19 and \
+        f.now().minute >= 30 else None
+    fake.run()
+    times = [s[0] for s in fake.sent if s[1] == 'recommendations.yml']
+    assert times[:2] == ['19:24', '19:30']
+
+
+def test_dispatch_failure_keeps_waiting_and_done_is_sticky():
+    fake = Fake(at(11, 30))
+    calls = []
+
+    def answer(f, wf):
+        calls.append(wf)
+        if len(calls) <= 3:
+            raise RuntimeError('http_503')  # First dispatch: all three tries fail.
+        f.result('morning', 'already_sent')
+    fake.on_send = answer
+    result = fake.run()
+    assert result['dispatch_errors'] == 1 and result['dispatched'] == {'morning': 1}
+    assert fake.store['ranking:wake:done:2026-12-17:morning']
+    # A later failed run overwrites the latest record; the slot stays done.
+    fake.result('morning', 'failed')
+    assert rw.plan(fake.now(), fake.session, lambda s: False)[0] in ('wait', 'act')
+    fake2 = Fake(at(12, 0))
+    fake2.store = fake.store
+    fake2.lease = None
+    out = fake2.run()
+    assert [s for s in fake2.sent if s[1] == 'recommendations.yml'] == []
+    assert out['state'] == 'relayed'
+
+
+def test_too_early():
+    fake = Fake(at(5, 59))
+    assert fake.run() == {'state': 'too_early'}
+    assert fake.lease is None
 
 
 def test_late_start_acts_at_once_and_second_copy_exits():

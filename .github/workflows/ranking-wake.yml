@@ -21,7 +21,7 @@ on:
     branches: [main]
 permissions:
   contents: read
-  actions: write   # dispatch recommendations.yml / this workflow
+  actions: write   # dispatch recommendations.yml / this workflow, read their run status
 jobs:
   wake:
     if: github.ref == 'refs/heads/main' && (github.event_name != 'workflow_run' || github.event.workflow_run.event == 'schedule')
@@ -37,6 +37,10 @@ jobs:
       - name: Install database driver
         run: |
           python -m pip install -q "sqlalchemy>=2.0,<3" "psycopg[binary]>=3.2,<4" "python-dotenv>=1,<2" "requests>=2.32,<3"
+      - name: Validate shared database
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: python -c "import os; assert os.environ.get('DATABASE_URL','').startswith(('postgres','postgresql'))"
       - name: Wait for the ranking slot and start the push
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
