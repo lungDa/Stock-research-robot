@@ -177,7 +177,10 @@ def run():
             six_expected += six['expected_items']
             observations[symbol]={'six_known':six['complete_items'],'six_expected':six['expected_items'],
                 'missing_by_factor':{f:len(gaps) for f,gaps in six['missing_years'].items()},
-                'unproven_by_factor':{f:len(gaps) for f,gaps in six['unproven_years'].items()}}
+                'unproven_by_factor':{f:len(gaps) for f,gaps in six['unproven_years'].items()},
+                # Which years are missing (non-empty factors only), for the
+                # per-year diagnostic; same gaps as missing_by_factor.
+                'missing_years':{f:sorted(gaps) for f,gaps in six['missing_years'].items() if gaps}}
             for field, gaps in six['missing_years'].items():
                 six_missing[field] = six_missing.get(field, 0) + len(gaps)
             status = inspect(symbol, docs, years)

@@ -260,18 +260,24 @@ def _with_month_history(data, target_date):
     symbol=data['symbol'];code,market=symbol.rsplit('.',1)
     try:
         day=date.fromisoformat(target_date)
-        keys=[f'official:month:{market}:{code}:{first:%Y%m}' for first in months(day)]
+        plan=months(day)
+        keys=[f'official:month:{market}:{code}:{first:%Y%m}' for first in plan]
         records=get_many(keys)
-        if any(not records.get(k) for k in keys):return data
-        rows={r['date']:r for k in keys for r in records[k].get('data',[]) if r.get('date','')<=target_date}
+        # Older months must be cached. The current month may be missing or
+        # behind: _snapshot_sessions fills it only if every session is found.
+        if any(not records.get(k) for k in keys[1:]):return data
+        rows={r['date']:r for k in keys if records.get(k)
+              for r in records[k].get('data',[]) if r.get('date','')<=target_date}
         if not rows:return data
-        last=max(rows)
         close=data.get('price')
-        if last==target_date:
-            if rows[last].get('close')!=close:return data
-        elif last==_previous_session(day):
+        if target_date in rows and rows[target_date].get('close')!=close:return data
+        filled=_snapshot_sessions(market,code,max(rows),day)
+        if filled is None:return data
+        rows.update(filled)
+        if target_date not in rows:
+            if _previous_session(day)!=max(rows):return data
             rows[target_date]={'date':target_date,'close':close,'volume':None}
-        else:
+        elif rows[target_date].get('close')!=close:
             return data
         ordered=sorted(rows.values(),key=lambda r:r['date'])[-DAILY_WINDOW:]
         if not _continuous(ordered,target_date):return data
@@ -281,6 +287,38 @@ def _with_month_history(data, target_date):
     candidate={**data,**{k:rebuilt[k] for k in ('ma20','ma60','history')},'technical_history_incomplete':False}
     from app.db import get
     return attach(candidate,get)
+
+
+SNAPSHOT_FILL_SESSIONS=25   # At most about one month of sessions per stock.
+
+
+def _snapshot_sessions(market, code, last, target_day):
+    """Official closes for every session after `last` and before target_day.
+
+    Read from the dated whole-market snapshots jobs.recommend stores
+    (recommendations:prices:<market>:<date>). Only rows dated exactly that
+    session with a positive close count. Returns {} when nothing is needed,
+    None when any session lacks a row (no partial fill, no network)."""
+    from datetime import date, timedelta
+    from app.db import get_many
+    from app.services.market_coverage import date_rows
+    sessions=[]
+    cursor=date.fromisoformat(last)+timedelta(days=1)
+    while cursor<target_day:
+        if _is_session(cursor):
+            sessions.append(cursor.isoformat())
+            if len(sessions)>SNAPSHOT_FILL_SESSIONS:return None
+        cursor+=timedelta(days=1)
+    if not sessions:return {}
+    keys={day:f'recommendations:prices:{market}:{day}' for day in sessions}
+    docs=get_many(list(keys.values()))
+    filled={}
+    for day,key in keys.items():
+        row=date_rows(docs.get(key) or {},day).get(code)
+        if row is None:return None
+        # Snapshot and monthly volumes are counted differently: never mix them.
+        filled[day]={'date':day,'close':float(row['close']),'volume':None}
+    return filled
 
 
 def _official_close(quote, official):

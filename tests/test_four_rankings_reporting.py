@@ -386,3 +386,104 @@ def test_missing_calendar_is_reread_after_a_minute(monkeypatch):
     now[0] += 31
     assert reporting._calendar_read('recommendations:calendar:2099', {}) == {'year': 2099}
     reporting._CALENDAR_DOCS.clear()
+
+
+def _patch_months_and_snapshots(monkeypatch, rows, snapshots):
+    """Month caches from rows (empty months absent) plus dated market snapshots."""
+    from app import db
+    from app.providers import corporate_actions as ca
+    from app.day_trader import reporting
+    months = {}
+    for r in rows:
+        months.setdefault(r['date'][:7].replace('-', ''), []).append(r)
+    reads = []
+
+    def get_many(keys):
+        keys = list(keys)
+        reads.append(keys)
+        out = {}
+        for k in keys:
+            if k.startswith('official:month:') and k.rsplit(':', 1)[1] in months:
+                out[k] = {'at': 0, 'data': months[k.rsplit(':', 1)[1]]}
+            elif k in snapshots:
+                out[k] = snapshots[k]
+        return out
+    monkeypatch.setattr(db, 'get_many', get_many)
+    monkeypatch.setattr('app.day_trader.reporting.is_session', lambda day: day.weekday() < 5)
+    reporting._SESSIONS.clear(); reporting._PREVIOUS.clear()
+    monkeypatch.setattr(ca, 'attach', lambda data, read=None: {**data, 'adjustment_status': 'verified'})
+    return reads
+
+
+def _snap(market, day, code, close, **extra):
+    return {f'recommendations:prices:{market}:{day}': {code: {'date': day, 'close': close, **extra},
+                                                       '_meta': {'complete': True}}}
+
+
+def test_month_history_fills_lagging_current_month_from_dated_snapshots(monkeypatch):
+    from app.day_trader import reporting
+    rows = [r for r in _month_rows('2026-09-01', 90) if r['date'] <= '2026-12-08']
+    snaps = {}
+    for day, close in (('2026-12-09', 101.0), ('2026-12-10', 102.0), ('2026-12-11', 103.0)):
+        snaps.update(_snap('TW', day, '2330', close))
+    _patch_months_and_snapshots(monkeypatch, rows, snaps)
+    out = reporting._with_month_history({'symbol': '2330.TW', 'date': '2026-12-14', 'price': 105.0}, '2026-12-14')
+    assert out['adjustment_status'] == 'verified' and out['ma60'] is not None
+    tail = out['history'][-4:]
+    assert [r['date'] for r in tail] == ['2026-12-09', '2026-12-10', '2026-12-11', '2026-12-14']
+    assert [r['close'] for r in tail] == [101.0, 102.0, 103.0, 105.0]
+    assert all(r['volume'] is None for r in tail)
+
+
+def test_month_history_snapshot_fill_is_all_or_nothing(monkeypatch):
+    from app.day_trader import reporting
+    rows = [r for r in _month_rows('2026-09-01', 90) if r['date'] <= '2026-12-08']
+    snaps = {}
+    for day in ('2026-12-09', '2026-12-11'):     # 12-10 missing
+        snaps.update(_snap('TW', day, '2330', 101.0))
+    _patch_months_and_snapshots(monkeypatch, rows, snaps)
+    data = {'symbol': '2330.TW', 'date': '2026-12-14', 'price': 105.0}
+    assert reporting._with_month_history(data, '2026-12-14') is data
+
+
+def test_month_history_snapshot_rows_must_match_date_market_and_code(monkeypatch):
+    from app.day_trader import reporting
+    rows = [r for r in _month_rows('2026-09-01', 90) if r['date'] <= '2026-12-10']
+    data = {'symbol': '2330.TW', 'date': '2026-12-14', 'price': 105.0}
+    for snaps in (
+        {'recommendations:prices:TW:2026-12-11': {'2330': {'date': '2026-12-10', 'close': 101.0}}},  # wrong date
+        _snap('TWO', '2026-12-11', '2330', 101.0),                                                    # wrong market
+        _snap('TW', '2026-12-11', '2317', 101.0),                                                     # wrong code
+        _snap('TW', '2026-12-11', '2330', 0),                                                         # bad close
+        _snap('TW', '2026-12-11', '2330', '101'),                                                     # not a number
+    ):
+        _patch_months_and_snapshots(monkeypatch, rows, snaps)
+        assert reporting._with_month_history(data, '2026-12-14') is data
+
+
+def test_month_history_current_month_missing_filled_by_snapshots(monkeypatch):
+    from app.day_trader import reporting
+    rows = [r for r in _month_rows('2026-08-03', 90) if r['date'] <= '2026-11-30']
+    snaps = {}
+    for day in ('2026-12-01', '2026-12-02', '2026-12-03'):
+        snaps.update(_snap('TWO', day, '6488', 50.0))
+    _patch_months_and_snapshots(monkeypatch, rows, snaps)
+    out = reporting._with_month_history({'symbol': '6488.TWO', 'date': '2026-12-04', 'price': 51.0}, '2026-12-04')
+    assert out['adjustment_status'] == 'verified'
+    assert [r['date'] for r in out['history'][-4:]] == ['2026-12-01', '2026-12-02', '2026-12-03', '2026-12-04']
+
+
+def test_month_history_older_month_missing_is_not_filled(monkeypatch):
+    from app.day_trader import reporting
+    rows = [r for r in _month_rows('2026-09-01', 90) if r['date'] <= '2026-12-11' and not r['date'].startswith('2026-10')]
+    _patch_months_and_snapshots(monkeypatch, rows, {})
+    data = {'symbol': '2330.TW', 'date': '2026-12-14', 'price': 105.0}
+    assert reporting._with_month_history(data, '2026-12-14') is data
+
+
+def test_month_history_snapshot_fill_is_bounded(monkeypatch):
+    from app.day_trader import reporting
+    rows = [r for r in _month_rows('2026-07-01', 60) if r['date'] <= '2026-09-22']
+    _patch_months_and_snapshots(monkeypatch, rows, {})
+    # Last month row more than SNAPSHOT_FILL_SESSIONS sessions back: no reads of snapshots.
+    assert reporting._snapshot_sessions('TW', '2330', '2026-10-01', __import__('datetime').date(2026, 12, 14)) is None

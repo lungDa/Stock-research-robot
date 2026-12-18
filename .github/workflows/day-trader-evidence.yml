@@ -1,0 +1,70 @@
+name: Day Trader cross-stock evidence (manual)
+# Research only: re-runs the guarded leave-one-stock-out replay on a longer,
+# pre-registered window. No database, secrets, orders or LINE messages.
+on:
+  workflow_dispatch:
+    inputs:
+      months:
+        description: 'YYYY-MM list (space separated). Default = pre-registered window in docs/DAY_TRADER_INTEGRATION.md'
+        required: false
+        default: ''
+permissions:
+  contents: read
+concurrency:
+  group: day-trader-evidence
+  cancel-in-progress: false
+jobs:
+  evidence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      SYMBOLS: '2002 2303 2330'
+      # Pre-registered 2026-12-18 before any result was seen: every complete
+      # month after the 2024-05/06 evaluation up to the archive's last
+      # complete month. Bad sessions are rejected by the existing preflight,
+      # not hand-picked out.
+      DEFAULT_MONTHS: >-
+        2024-07 2024-08 2024-09 2024-10 2024-11 2024-12
+        2025-01 2025-02 2025-03 2025-04 2025-05 2025-06
+        2025-07 2025-08 2025-09 2025-10 2025-11 2025-12
+        2026-01 2026-02 2026-03
+      INPUT_MONTHS: ${{ inputs.months }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: requirements-worker.txt
+      - run: pip install --disable-pip-version-check -r requirements-worker.txt
+      - name: Download pinned archives and TWSE monthly reports
+        timeout-minutes: 15
+        run: |
+          months="${INPUT_MONTHS:-$DEFAULT_MONTHS}"
+          echo "MONTHS=$months" >> "$GITHUB_ENV"
+          python -m scripts.fetch_twse_evidence_inputs ./evidence-data --symbols $SYMBOLS --months $months
+      - name: Import and verify monthly reports
+        run: python -m scripts.prepare_twse_replay_inputs import-batch ./evidence-data/originals/batch.json ./evidence-data
+      - name: Guarded evidence report (thresholds unchanged)
+        shell: bash
+        run: |
+          set +e
+          python -m scripts.report_cross_symbol_evidence ./evidence-data \
+            --symbols $SYMBOLS --months $MONTHS \
+            --raw-manifest ./evidence-data/originals/batch.json > evidence-report.json
+          status=$?
+          set -e
+          echo "evidence exit code: $status (0 ready, 2 input blocked, 3 insufficient coverage, 4 evaluation blocked)"
+          python -m scripts.summarize_cross_symbol_evidence evidence-report.json | tee evidence-summary.md
+          cat evidence-summary.md >> "$GITHUB_STEP_SUMMARY"
+          echo "$status" > evidence-exit-code.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: day-trader-evidence
+          path: |
+            evidence-report.json
+            evidence-summary.md
+            evidence-exit-code.txt
+            evidence-data/originals/
+          retention-days: 90

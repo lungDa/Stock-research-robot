@@ -33,8 +33,18 @@ def accumulate(previous, symbols, observations, year, now, universe_verified):
         gaps = Counter()
         unproven = Counter()
         split = 0
+        by_year = {}
+        year_split = 0
         for row in audited:
             gaps.update(row['missing_by_factor'])
+            # Observations stored before the per-year field existed are left
+            # out of the year breakdown (counted in year_split_symbols).
+            years = row.get('missing_years')
+            if isinstance(years, dict):
+                year_split += 1
+                for field, items in years.items():
+                    bucket = by_year.setdefault(field, Counter())
+                    bucket.update(str(y) for y in items if type(y) is int)
             # Observations from before this split was recorded carry no
             # breakdown: they count as unknown, not as zero.
             if isinstance(row.get('unproven_by_factor'), dict):
@@ -51,6 +61,8 @@ def accumulate(previous, symbols, observations, year, now, universe_verified):
             # Subset of the missing counts: a stored number lacks provenance.
             'unproven_by_factor_audited': dict(unproven),
             'unproven_split_symbols': split,
+            'missing_by_year_audited': {f: dict(sorted(c.items())) for f, c in sorted(by_year.items())},
+            'year_split_symbols': year_split,
         }
     known = sum(m['known_items'] for m in counts.values())
     expected = sum(m['expected_items_audited'] for m in counts.values())
