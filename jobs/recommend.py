@@ -183,7 +183,7 @@ def four_payload(report,summary):
 
 def ranking_snapshots(target):
     """Keep same-date market evidence across partial responses."""
-    from app.providers.taiwan_official import snapshot, dated_tw_snapshot
+    from app.providers.taiwan_official import snapshot, dated_tw_snapshot, dated_tpex_snapshot
     from app.services.market_coverage import date_rows, merge_date_snapshot
     snapshots={}
     for market in ('TW','TWO'):
@@ -213,15 +213,14 @@ def ranking_snapshots(target):
         except Exception as exc:
             diagnostics['snapshot_error']=type(exc).__name__
             print({'stage':'ranking_snapshot','market':market,'error_type':type(exc).__name__},flush=True)
-        if market=='TW' and (not date_rows(quotes,target) or quotes.get('_meta',{}).get('complete') is not True):
+        if not date_rows(quotes,target) or quotes.get('_meta',{}).get('complete') is not True:
             try:
-                backup=dated_tw_snapshot(target)
+                backup=(dated_tw_snapshot if market=='TW' else dated_tpex_snapshot)(target)
                 # Preserve the primary close for overlapping rows; the dated
                 # report supplements gaps without overriding fresh primary data.
-                # Keep the primary's no-close list: the dated report has none.
-                no_close=(quotes.get('_meta') or {}).get('no_close')
+                # merge_date_snapshot keeps the primary's no-close list.
                 source={**date_rows(backup,target),**date_rows(quotes,target),
-                        '_meta':{**backup.get('_meta',{}),'complete':False,**({'no_close':no_close} if no_close else {})}}
+                        '_meta':{**backup.get('_meta',{}),'complete':False}}
                 quotes=merge_date_snapshot(quotes,source,target)
                 if quotes:put(key,quotes)
             except Exception as exc:

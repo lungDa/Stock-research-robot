@@ -88,6 +88,9 @@ jobs:
           {
             echo "**執行結果：$label**（exit $status，commit ${GITHUB_SHA::7}，run ${GITHUB_RUN_ID}）"
             echo
+            echo "視窗：${WINDOW:-default}$([ -n "$INPUT_MONTHS" ] && echo '（自訂月份，探索性）')；月份：$MONTHS"
+            if [ "$WINDOW" = "maximal" ]; then echo "此視窗包含先前已檢視的月份，不是新的獨立樣本外證據。"; fi
+            echo
           } >> "$GITHUB_STEP_SUMMARY"
           python -m scripts.summarize_cross_symbol_evidence evidence-report.json | tee evidence-summary.md
           cat evidence-summary.md >> "$GITHUB_STEP_SUMMARY"

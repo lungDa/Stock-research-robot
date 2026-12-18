@@ -73,3 +73,12 @@ def verified_actions():
                     'feed_contract':FEED_CONTRACT})
     return install
 
+
+
+@pytest.fixture(autouse=True)
+def no_live_tpex_dated_report(monkeypatch):
+    """The dated TPEx supplement is a live request; tests opt in by patching it."""
+    from app.providers import taiwan_official
+    def offline(day):
+        raise RuntimeError('offline test: dated TPEx report not stubbed')
+    monkeypatch.setattr(taiwan_official, 'dated_tpex_snapshot', offline)

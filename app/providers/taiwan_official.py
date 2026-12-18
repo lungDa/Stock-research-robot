@@ -75,14 +75,20 @@ def _request(url, params=None, *, seconds=6, socket_timeout=(2, 2)):
                       seconds=seconds, array=is_snapshot, socket_timeout=socket_timeout)
 
 
-def cached(key, ttl, loader, min_fetched_at=None):
+def cached(key, ttl, loader, min_fetched_at=None, report=None, accept=None):
     """min_fetched_at: a copy fetched before this epoch time is too old even
-    within its TTL (e.g. fetched before the session's close was published)."""
+    within its TTL (e.g. fetched before the session's close was published).
+    accept(data): a stored copy failing it is fetched again (e.g. a cut-short
+    market file for a background caller). report (dict): filled with
+    'source' ('cache' or 'network') and 'previous' (the stored data seen
+    before this call, or None)."""
     key = 'official:' + key
     def usable(record):
         if not record:
             return False
         if min_fetched_at is not None and record.get('at', 0) < min_fetched_at:
+            return False
+        if accept is not None and not accept(record.get('data')):
             return False
         if key.startswith('official:snapshot:'):
             dates = [v.get('date','') for v in record['data'].values() if isinstance(v,dict) and 'date' in v]
@@ -90,12 +96,16 @@ def cached(key, ttl, loader, min_fetched_at=None):
                 return False
         return time.time() - record['at'] < ttl
     record = get(key)
+    if report is not None:
+        report.update(source='cache', previous=(record or {}).get('data'))
     if usable(record):
         return record['data']
     # A run-wide shared copy may predate another job's fresh write: check the
     # database itself before downloading or applying the failure cooldown.
     if forget_shared([key]):
         record = get(key)
+        if report is not None:
+            report['previous'] = (record or {}).get('data')
         if usable(record):
             return record['data']
     failure = get(key + ':failure', {})
@@ -104,6 +114,8 @@ def cached(key, ttl, loader, min_fetched_at=None):
     try:
         data = loader()
         put(key, {'at': time.time(), 'data': data})
+        if report is not None:
+            report['source'] = 'network'
         return data
     except Exception:
         # 失敗也快取，避免掃描數百檔時重打整個市場端點。
@@ -157,7 +169,10 @@ def snapshot(market, *, background=False):
             raise ValueError('官方每日行情沒有可解析的日期與收盤價')
         out['_meta'] = {'complete': complete, 'no_close': no_close}
         return out
-    return cached('snapshot:' + market, 3600, load)
+    # A background caller has time for the whole file: a cut-short copy
+    # saved by a short interactive call is fetched again.
+    accept = (lambda data: (data or {}).get('_meta', {}).get('complete') is not False) if background else None
+    return cached('snapshot:' + market, 3600, load, accept=accept)
 
 
 
@@ -205,6 +220,21 @@ def dated_tw_snapshot(day):
     return cached('dated_tw_snapshot:'+day.isoformat(),86400,load)
 
 
+def dated_tpex_snapshot(day):
+    """Date-bound TPEx daily quotes (stocks and managed stocks only, ~5 s).
+
+    The whole-market openapi file also lists ~12,000 warrants (~5.3 MB) and
+    TPEx often stalls mid-stream, so it can arrive cut short; this report is
+    the supplement, never an override. None-session days give no rows."""
+    from app.providers.year_end_close import fetch_day
+    def load():
+        closes=fetch_day('otc',day) or {}
+        out={code:{'date':day.isoformat(),'close':close,'name':code} for code,close in closes.items()}
+        out['_meta']={'complete':False,'source':'TPEX_DAILY_QUOTES'}
+        return out
+    return cached('dated_tpex_snapshot:'+day.isoformat(),86400,load)
+
+
 def catalog(market):
     # 商品分類屬後續完善項目；掃描不再下載龐大的ISIN HTML。
     record = get('official:catalog:' + market)
@@ -250,7 +280,7 @@ def parse_month(payload, market):
     return out
 
 
-def month(code, market, first, today, min_fetched_at=None):
+def month(code, market, first, today, min_fetched_at=None, report=None):
     def load():
         if market == 'TW':
             payload = _request('https://www.twse.com.tw/exchangeReport/STOCK_DAY',
@@ -263,7 +293,7 @@ def month(code, market, first, today, min_fetched_at=None):
             raise ValueError('官方回傳月份不符')
         return rows
     ttl = 3600 if first.year == today.year and first.month == today.month else 7 * 86400
-    return cached(f'month:{market}:{code}:{first:%Y%m}', ttl, load, min_fetched_at)
+    return cached(f'month:{market}:{code}:{first:%Y%m}', ttl, load, min_fetched_at, report)
 
 
 def build_result(symbol, rows, meta, warnings):

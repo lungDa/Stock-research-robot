@@ -95,49 +95,118 @@ def test_min_fetched_at_refetches_a_copy_inside_its_ttl():
     assert calls == [1]
 
 
-def test_run_refetches_lagging_month_through_cached_and_counts_honestly(monkeypatch):
-    """Integration: a current month fetched 30 min ago (inside the 1 h TTL) but
-    before the close was published is fetched again, counted as network and
-    repaired, and the symbol is finished only when nothing is left."""
+def _setup(monkeypatch, symbol, want_for_current=True):
+    """Real run -> month -> cached path; only the HTTP call (_request) is fake."""
     import time
-    from app.db import get, put
+    from app.db import put
     from app.providers import taiwan_official as official
     from app.services.data_queue import enqueue
-    enqueue('9998.TW')
+    enqueue(symbol)
     now = time.time()
     today = job.datetime.now(job.ZoneInfo('Asia/Taipei')).date()
     plan = job.months(today)
     want = today.isoformat()
     monkeypatch.setattr(job, 'published_at', lambda day: now - 600)
     monkeypatch.setattr(job, 'last_closed_session', lambda local, read: today)
-    monkeypatch.setattr(job, 'expected_last_rows', lambda plan_, latest, read: {plan[0]: want})
-    put(f'official:month:TW:9998:{plan[0]:%Y%m}', {'at': now - 1800, 'data': [{'date': '2000-01-01', 'close': 1.0}]})
+    monkeypatch.setattr(job, 'expected_last_rows',
+                        lambda plan_, latest, read: {plan[0]: want} if want_for_current else {})
+    rebuilt = []
+    monkeypatch.setattr(job, '_rebuild', rebuilt.append)
+    served = {}   # YYYYMM -> list of ISO dates the fake TWSE returns
+    calls = []
+    def request(url, params=None, **options):
+        key = params['date'][:6]
+        calls.append(key)
+        if served.get(key) == 'fail':
+            raise RuntimeError('source down')
+        roc = lambda iso: f"{int(iso[:4]) - 1911}/{iso[5:7]}/{iso[8:]}"
+        return {'stat': 'OK', 'fields': ['日期', '成交股數', '收盤價'],
+                'data': [[roc(d), '1,000', '10.00'] for d in served.get(key, [])]}
+    monkeypatch.setattr(official, '_request', request)
+    code = symbol.split('.')[0]
+    def seed(first, dates, at):
+        put(f'official:month:TW:{code}:{first:%Y%m}',
+            {'at': at, 'data': [{'date': d, 'close': 10.0, 'volume': 1000.0} for d in dates]})
+    return now, today, plan, want, served, calls, rebuilt, seed
+
+
+def test_run_refetches_lagging_month_through_the_real_cache_path(monkeypatch):
+    """A current month fetched 30 min ago (inside the 1 h TTL) but before the
+    close was published is fetched again through month() -> cached() ->
+    _request, counted as network and repaired, and rebuilt."""
+    from app.db import get
+    now, today, plan, want, served, calls, rebuilt, seed = _setup(monkeypatch, '9998.TW')
+    seed(plan[0], ['2000-01-01'], now - 1800)
     for first in plan[1:]:
-        put(f'official:month:TW:9998:{first:%Y%m}', {'at': now, 'data': [{'date': first.isoformat(), 'close': 1.0}]})
-    def month(code, market, first, today_, min_fetched_at=None):
-        return official.cached(f'month:{market}:{code}:{first:%Y%m}', 3600,
-                               lambda: [{'date': want, 'close': 2.0}], min_fetched_at)
-    monkeypatch.setattr(job, 'month', month)
+        seed(first, [first.isoformat()], now)
+    served[f'{plan[0]:%Y%m}'] = [want]
     result = job.run()
-    assert result['attempted'] == 1 and result['network'] == 1 and result['cache_hits'] == 0
-    assert result['repaired'] == 1 and result['still_missing'] == 0 and result['pending'] == 0
-    assert get('history:state:9998.TW')['state'] == 'finished'
-    # Nothing left: the next run does no work.
+    assert calls == [f'{plan[0]:%Y%m}']
+    assert (result['network'], result['cache_hits'], result['repaired'], result['still_missing']) == (1, 0, 1, 0)
+    assert result['state'] == 'finished' and rebuilt == ['9998.TW']
+    assert get('history:state:9998.TW')['rebuild'] is False
     assert job.run()['attempted'] == 0
 
 
-def test_symbol_with_work_left_is_not_marked_finished(monkeypatch):
-    import time
-    from app.db import get, put
-    from app.services.data_queue import enqueue
-    enqueue('9997.TW')
-    monkeypatch.setattr(job, 'MAX_REQUESTS', 1)
-    monkeypatch.setattr(job, 'expected_last_rows', lambda plan_, latest, read: {})
-    def month(code, market, first, today_, min_fetched_at=None):
-        put(f'official:month:{market}:{code}:{first:%Y%m}', {'at': time.time(), 'data': []})
-        return []
-    monkeypatch.setattr(job, 'month', month)
+def test_official_month_still_lacking_the_session_is_unresolved_not_finished(monkeypatch):
+    now, today, plan, want, served, calls, rebuilt, seed = _setup(monkeypatch, '9996.TW')
+    seed(plan[0], ['2000-01-01'], now - 1800)
+    for first in plan[1:]:
+        seed(first, [first.isoformat()], now)
+    if plan[0].isoformat() == want:
+        import pytest; pytest.skip('needs a session before today in this month')
+    served[f'{plan[0]:%Y%m}'] = [plan[0].isoformat()]   # official file still behind
     result = job.run()
-    assert result['attempted'] == 1 and result['network'] == 1 and result['verified_empty'] == 1
-    assert result['pending'] >= 3
-    assert get('history:state:9997.TW')['state'] == 'partial'
+    assert result['still_missing'] == 1 and result['repaired'] == 0 and result['unresolved'] == 1
+    assert result['state'] == 'partial'
+    # Fetched after the close: it waits for ordinary expiry, no loop.
+    assert job.run()['attempted'] == 0
+
+
+def test_ordinary_expiry_of_a_complete_month_is_not_a_repair(monkeypatch):
+    now, today, plan, want, served, calls, rebuilt, seed = _setup(monkeypatch, '9995.TW')
+    seed(plan[0], [want], now - 7200)   # complete, expired (1 h TTL)
+    for first in plan[1:]:
+        seed(first, [first.isoformat()], now)
+    served[f'{plan[0]:%Y%m}'] = [want]
+    result = job.run()
+    assert result['network'] == 1 and result['repaired'] == 0 and result['state'] == 'finished'
+
+
+def test_rebuild_flag_is_persisted_and_resumed_by_a_run_with_no_fetches(monkeypatch):
+    import pytest
+    from app.db import get
+    now, today, plan, want, served, calls, rebuilt, seed = _setup(monkeypatch, '9994.TW', want_for_current=False)
+    seed(plan[0], [], 0)   # expired current month
+    for first in plan[1:]:
+        seed(first, [first.isoformat()], now)
+    def crash(symbol):
+        raise RuntimeError('run cut short during rebuild')
+    monkeypatch.setattr(job, '_rebuild', crash)
+    with pytest.raises(RuntimeError):
+        job.run()
+    assert get('history:state:9994.TW')['rebuild'] is True
+    monkeypatch.setattr(job, '_rebuild', rebuilt.append)
+    result = job.run()
+    assert result['attempted'] == 0 and rebuilt == ['9994.TW'] and result['state'] == 'finished'
+    assert get('history:state:9994.TW')['rebuild'] is False
+
+
+def test_partial_failure_still_rebuilds_fetched_months_and_stays_partial(monkeypatch):
+    from app.db import get
+    now, today, plan, want, served, calls, rebuilt, seed = _setup(monkeypatch, '9993.TW', want_for_current=False)
+    served[f'{plan[1]:%Y%m}'] = 'fail'
+    result = job.run()   # four missing months: first ok, second fails
+    assert result['network'] == 1 and result['failed'] == 1
+    assert rebuilt == ['9993.TW'] and result['state'] == 'partial'
+    assert get('history:state:9993.TW')['state'] == 'partial'
+
+
+def test_cooling_symbols_keep_the_run_partial(monkeypatch):
+    from app.db import put
+    now, today, plan, want, served, calls, rebuilt, seed = _setup(monkeypatch, '9992.TW', want_for_current=False)
+    put('history:state:9992.TW', {'next_attempt': now + 300, 'state': 'partial'})
+    result = job.run()
+    assert result['attempted'] == 0 and result['cooling_symbols'] == 1 and result['state'] == 'partial'
+
+

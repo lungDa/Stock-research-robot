@@ -85,8 +85,24 @@ def month_priority(plan, records, expected, now_ts):
     return sorted(out,key=lambda item:(item[0],plan.index(item[1])))
 
 
+def _rebuild(symbol):
+    from app.providers.taiwan_official import refresh_cached_history
+    from app.providers.fundamentals import attach
+    from app.services.analysis import enrich
+    cached_quote=get('quote:'+symbol)
+    if cached_quote:
+        rebuilt=refresh_cached_history(cached_quote)
+        if rebuilt!=cached_quote:put('quote:'+symbol,enrich(attach(rebuilt)))
+
+
+def _has(rows, day):
+    return any(isinstance(r,dict) and r.get('date')==day for r in (rows or []))
+
+
 def run():
     init_db()
+    started=time.monotonic()   # The whole run, reads included, shares one budget.
+    def late(extra=0):return time.monotonic()-started>SECONDS+extra
     with leased('history:worker',90) as owned:
         if not owned:return {'state':'busy'}
         from app.services.data_queue import requested
@@ -96,7 +112,6 @@ def run():
         symbols=list(dict.fromkeys(list(requested())+sorted(watched)))
         symbols=[s for s in symbols if s.endswith(('.TW','.TWO'))]
         if not symbols:return {'state':'idle','attempted':0}
-        started=time.monotonic()
         local=datetime.now(ZoneInfo('Asia/Taipei'));today=local.date();now=time.time()
         plan=months(today)
         calendar={}
@@ -108,36 +123,40 @@ def run():
             expected=expected_last_rows(plan,latest,read)
         except Exception:
             latest,expected=None,{}   # Calendar unreadable: plain expiry order.
-        # Same-month rank-3 refreshes of fresh complete months are skipped.
-        # Read every tracked symbol's months once, then fetch in priority
-        # order across symbols (lagging current months first), round-robin
-        # from the cursor so no symbol is starved.
         cursor=get('history:cursor',{}).get('cursor',0)%len(symbols)
         ordered=symbols[cursor:]+symbols[:cursor]
         keys={(s,d):f"official:month:{s.rsplit('.',1)[1]}:{s.rsplit('.',1)[0]}:{d:%Y%m}" for s in ordered for d in plan}
-        cached={}
-        values=list(keys.values())
-        for offset in range(0,len(values),80):cached.update(get_many(values[offset:offset+80]))
-        states={}
         state_keys=['history:state:'+s for s in ordered]
-        for offset in range(0,len(state_keys),80):states.update(get_many(state_keys[offset:offset+80]))
-        work=[]
+        cached={};states={}
+        values=list(keys.values())+state_keys
+        for offset in range(0,len(values),80):
+            if late():return _save({'state':'partial','stop_reason':'budget_during_reads','attempted':0,
+                                    'latest_session':latest.isoformat() if latest else None})
+            batch=get_many(values[offset:offset+80])
+            cached.update({k:v for k,v in batch.items() if k.startswith('official:')})
+            states.update({k:v for k,v in batch.items() if k.startswith('history:')})
+        def state(symbol):return states.get('history:state:'+symbol) or {}
+        work=[];cooling=set()
         for position,symbol in enumerate(ordered):
-            if now<(states.get('history:state:'+symbol) or {}).get('next_attempt',0):continue
+            if now<state(symbol).get('next_attempt',0):
+                cooling.add(symbol);continue
             records={d:cached.get(keys[(symbol,d)]) for d in plan}
-            for turn,(rank,first) in enumerate(month_priority(plan,records,expected,now)):
-                work.append((rank,turn,position,symbol,first))
-        # Within a rank: members' tracked stocks (the four-mode report) first,
-        # then one month per symbol per turn so no symbol is starved.
+            for rank,first in month_priority(plan,records,expected,now):
+                work.append([rank,0,position,symbol,first])
+        # Fair order within a rank: members' tracked stocks (the four-mode
+        # report) first, then one month per symbol per turn.
+        turns={}
+        for item in sorted(work,key=lambda item:(item[0],item[2],plan.index(item[4]))):
+            item[1]=turns[(item[0],item[3])]=turns.get((item[0],item[3]),-1)+1
+        work=[tuple(item) for item in work]
         work.sort(key=lambda item:(item[0],item[3] not in watched,item[1],item[2]))
         counts={'network':0,'cache_hits':0,'repaired':0,'still_missing':0,'verified_empty':0,'failed':0}
-        attempted=0;by_rank={};done=set()
-        touched=set();failed=set()
+        attempted=0;by_rank={};done=set();unresolved=set();failed=set()
+        rebuild={s for s in ordered if state(s).get('rebuild')}   # left over from earlier runs
         for item in work:
             rank,turn,position,symbol,first=item
-            # The budget covers the reads above too; leave room for the
-            # quote rebuilds below within the step's 65 s limit.
-            if attempted>=MAX_REQUESTS or time.monotonic()-started>SECONDS:break
+            # Leave room for the quote rebuilds below within the step's 65 s.
+            if attempted>=MAX_REQUESTS or late():break
             if symbol in failed:continue
             code,market=symbol.rsplit('.',1)
             want=expected.get(first)
@@ -145,42 +164,58 @@ def run():
             # a copy fetched before the close was published cannot hold it.
             floor=published_at(want) if rank in (0,1) and want else None
             attempted+=1;by_rank[rank]=by_rank.get(rank,0)+1
-            began=time.time()
+            report={}
             try:
-                rows=month(code,market,first,today,min_fetched_at=floor)
+                rows=month(code,market,first,today,min_fetched_at=floor,report=report)
             except Exception:
                 counts['failed']+=1;failed.add(symbol)
-                put('history:state:'+symbol,{'next_attempt':now+300,'state':'partial'})
+                states['history:state:'+symbol]={**state(symbol),'next_attempt':now+300}
+                put('history:state:'+symbol,states['history:state:'+symbol])
+                put('history:cursor',{'cursor':(cursor+position+1)%len(symbols)})
                 continue
-            done.add(item)
-            record=get(keys[(symbol,first)]) or {}
-            if record.get('at',0)>=began:
-                counts['network']+=1;touched.add(symbol)
+            if report.get('source')=='network':
+                counts['network']+=1
                 if not rows:counts['verified_empty']+=1
+                if not rebuild.__contains__(symbol):
+                    # Persist before rebuilding so a cut-short run resumes it.
+                    rebuild.add(symbol)
+                    states['history:state:'+symbol]={**state(symbol),'rebuild':True}
+                    put('history:state:'+symbol,states['history:state:'+symbol])
             else:
                 counts['cache_hits']+=1
-            if want:
-                last=max((r.get('date','') for r in (rows or []) if isinstance(r,dict)),default='')
-                counts['repaired' if last>=want else 'still_missing']+=1
+            if want and not _has(rows,want):
+                # Official month still lacks the expected session (suspension,
+                # no trade, late publish): it waits for ordinary expiry.
+                counts['still_missing']+=1;unresolved.add(item)
+            else:
+                if want and not _has(report.get('previous'),want):counts['repaired']+=1
+                done.add(item)
             put('history:cursor',{'cursor':(cursor+position+1)%len(symbols)})
+        rebuilt=0
+        for symbol in sorted(rebuild,key=lambda s:(s not in watched,s)):
+            if late(15):break   # the persisted flag lets the next run resume
+            _rebuild(symbol);rebuilt+=1
+            states['history:state:'+symbol]={**state(symbol),'rebuild':False}
+            put('history:state:'+symbol,states['history:state:'+symbol])
+        rebuild_pending=sum(1 for s in rebuild if state(s).get('rebuild'))
         remaining={item[3] for item in work if item not in done}
-        for symbol in touched-failed:
-            if time.monotonic()-started>SECONDS+15:break   # next run rebuilds the rest
-            cached_quote=get('quote:'+symbol)
-            if cached_quote:
-                from app.providers.taiwan_official import refresh_cached_history
-                from app.providers.fundamentals import attach
-                from app.services.analysis import enrich
-                rebuilt=refresh_cached_history(cached_quote)
-                if rebuilt!=cached_quote:put('quote:'+symbol,enrich(attach(rebuilt)))
-            # Finished only when nothing is left for this symbol.
-            put('history:state:'+symbol,{'next_attempt':0,'state':'partial' if symbol in remaining else 'finished'})
-        pending=len(work)-len(done)
-        result={'state':'partial' if failed or pending>0 else 'finished','attempted':attempted,
-                'completed':len(done),'pending':pending,**counts,
+        for symbol in ordered:
+            old=state(symbol)
+            label='partial' if symbol in remaining or symbol in failed or old.get('rebuild') or symbol in cooling else 'finished'
+            if old.get('state')!=label and symbol not in cooling:
+                put('history:state:'+symbol,{**old,'state':label,'next_attempt':old.get('next_attempt',0) if symbol in failed else 0})
+        pending=len(work)-len(done)-len(unresolved)
+        finished=not (pending or failed or cooling or rebuild_pending or unresolved)
+        result={'state':'finished' if finished else 'partial','attempted':attempted,
+                'completed':len(done),'pending':pending,'unresolved':len(unresolved),
+                'cooling_symbols':len(cooling),'rebuilt':rebuilt,'rebuild_pending':rebuild_pending,**counts,
                 'by_priority':{str(k):v for k,v in sorted(by_rank.items())},
                 'latest_session':latest.isoformat() if latest else None}
-        put('jobs:history',result);return result
+        return _save(result)
+
+
+def _save(result):
+    put('jobs:history',result);return result
 
 
 if __name__=='__main__':print(run())

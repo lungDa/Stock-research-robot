@@ -285,3 +285,37 @@ def test_missing_price_reasons_keep_no_close_and_other_dates_through_backup(monk
     assert missing_price_reason(snaps['TW'],'9999',DAY,catalog)==('absent_from_snapshot','in_registry')
     assert missing_price_reason(snaps['TW'],'8888',DAY,catalog)==('absent_from_snapshot','not_in_registry')
     assert missing_price_reason(snaps['TWO'],'6488',DAY,{})==('snapshot_unavailable','registry_unavailable')
+
+
+def test_cut_short_tpex_file_is_supplemented_by_dated_report_and_counted(monkeypatch):
+    """ranking_snapshots -> collect: a partial TPEx file is filled from the
+    dated report, and the remaining gaps are counted with their reasons."""
+    from jobs import recommend
+    from app.providers import taiwan_official as provider
+    from app.services.market_recommendations import collect
+    seed_registry(('2330',),('6488','7402','8069','5555'))
+    two={'6488':quote('6488'),'_meta':{'complete':False,'no_close':{'5555':str(DAY)}}}
+    monkeypatch.setattr(provider,'snapshot',lambda m,**k:{'2330':quote('2330'),'_meta':{'complete':True}} if m=='TW' else two)
+    monkeypatch.setattr(provider,'dated_tpex_snapshot',lambda day:{'7402':quote('7402'),'_meta':{'complete':False}})
+    snaps=recommend.ranking_snapshots(DAY)
+    assert set(snaps['TWO'])-{'_meta'}=={'6488','7402'}
+    items,stats=collect(['2330.TW','6488.TWO','7402.TWO','8069.TWO','5555.TWO','9999.TWO'],snaps,DAY,'public',time.monotonic()+10)
+    assert stats['snapshot_quotes']==3
+    # 8069 is absent, 5555 was listed without a close; 9999 (not a known
+    # stock) never reaches the price check.
+    assert stats['missing_price_reasons']=={'TWO:absent_from_snapshot':1,'TWO:no_close_on_target':1}
+    assert stats['missing_price_registry']=={'TWO:in_registry':2}
+
+
+def test_partial_merge_keeps_same_day_no_close_across_rounds():
+    first={'2330':quote('2330'),'_meta':{'complete':False,'no_close':{'2412':str(DAY),'1101':'2026-11-26'}}}
+    saved=merge_date_snapshot({},first,DAY)
+    assert saved['_meta']['no_close']=={'2412':str(DAY)}
+    # Second, cut-short response without 2412: the evidence stays.
+    again=merge_date_snapshot(saved,{'1301':quote('1301'),'_meta':{'complete':False}},DAY)
+    assert again['_meta']['no_close']=={'2412':str(DAY)}
+    # A later valid close removes it; a complete response is authoritative.
+    traded=merge_date_snapshot(again,{'2412':quote('2412'),'_meta':{'complete':False}},DAY)
+    assert 'no_close' not in traded['_meta']
+    full=merge_date_snapshot(again,{'2330':quote('2330'),'_meta':{'complete':True}},DAY)
+    assert 'no_close' not in full['_meta']
