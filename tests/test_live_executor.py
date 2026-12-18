@@ -1194,6 +1194,26 @@ def test_a_ledger_error_after_the_reservation_marks_it_not_sent():
     assert ledger.get_intent('i' * 20).state == 'active'
 
 
+def test_when_even_the_unreserve_fails_the_reservation_stays_and_counts():
+    arm(legs=[{'board': 'odd', 'shares': 1}], shares=1, notional='940.00')
+    broker = Broker()
+    ex = make(broker)
+    real_move = ledger.move_order
+
+    def broken(order, today, orders=None):
+        raise RuntimeError('database is locked')
+    ex.usage_before = broken
+    ledger.move_order = lambda *a, **k: (_ for _ in ()).throw(RuntimeError('database is locked'))
+    try:
+        run(ex, at(DAY1, 9, 0, 5))
+    finally:
+        ledger.move_order = real_move
+    assert broker.sent == []
+    assert [o.state for o in ledger.orders_for('i' * 20)] == ['submitting']  # Fail-closed: counted, reconciled.
+    del ex.usage_before
+    assert ex.usage(DAY1).orders == 1
+
+
 @pytest.mark.parametrize('state,code,counts', [
     ('accepted', '', True), ('rejected', 'no_funds', True), ('rejected', 'err_13033', True),
     ('rejected', 'halted', False), ('rejected', 'orders_disabled', False), ('rejected', 'pre_band', False),

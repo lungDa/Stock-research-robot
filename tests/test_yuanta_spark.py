@@ -1017,6 +1017,16 @@ def test_place_stock_order_needs_both_switches_and_validates(pfx, monkeypatch):
         monkeypatch.setenv("SPARK_MAX_SHARES_PER_ORDER", "1000")
         # Failures before the SDK order call are "not sent" (never unknown): no limits used, no report to wait for.
         sent = len([c for c in trader.calls if c[0] == ys.ORDER_METHOD])
+        class NoOrderMethod:  # The SDK object lost its order method: fails before any call.
+            def __getattr__(self, name):
+                if name == ys.ORDER_METHOD:
+                    raise AttributeError(name)
+                return getattr(trader, name)
+        session._trader = NoOrderMethod()
+        with pytest.raises(so.OrderNotSent, match="prepare_failed"):
+            session.place_stock_order(request, **kwargs)
+        session._trader = trader
+        assert len([c for c in trader.calls if c[0] == ys.ORDER_METHOD]) == sent
         def broken_guard():
             raise RuntimeError("database is locked")
         with pytest.raises(so.OrderNotSent, match="guard_failed"):  # The ledger read failed: nothing sent.
