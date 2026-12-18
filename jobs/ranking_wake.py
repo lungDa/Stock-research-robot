@@ -4,11 +4,13 @@ GitHub's cron runs hours late or not at all around 11:30 and 19:30 Taipei
 (2026-12-15..17: pushes arrived at 12:58-14:42 and 21:56-23:30, and one evening
 push was never sent). This job is started by any earlier trigger of the day,
 holds a database lease so only one copy waits, sleeps until the slot, then
-dispatches ``recommendations.yml`` (slot=auto, send=true). It watches the result
-that run stores and dispatches again every RETRY_EVERY until every started slot
-is done, its retry cap is used, or RETRY_UNTIL passes. One run lasts at most
-RUN_MAX; it hands over to a fresh run of itself early enough that the fresh run
-is waiting before the next slot starts.
+dispatches ``recommendations.yml`` for that one slot (catch_up=true, send=true).
+It follows that run and dispatches again every RETRY_EVERY until the slot is
+complete, its retry cap is used, or RETRY_UNTIL passes. Work is for the day the
+run started; a run never carries over into the next day. One run lasts at most
+RUN_MAX and hands over to a fresh run of itself before that, at the latest
+RELAY_AHEAD before a slot it cannot reach. The last dispatch per slot is kept in
+the database, so a fresh run keeps the same pacing.
 
 Duplicate sends are not possible from here: recommendations.yml keeps its own
 worker lease and per-user outboxes, so an extra dispatch ends as already_sent.
@@ -19,135 +21,89 @@ Usage: python -m jobs.ranking_wake
 import json
 import os
 import time
-from datetime import datetime, timezone, time as clock_time
+from datetime import datetime, timedelta, time as clock_time
 
 from app.services.freshness import TAIPEI
 
 SLOTS = (('morning', clock_time(11, 30)), ('evening', clock_time(19, 30)))
 EARLIEST = clock_time(6, 0)        # Earlier triggers exit at once: no all-night waiting.
-RETRY_UNTIL = clock_time(23, 30)   # recommend.py catch-up window ends at 24:00.
-RETRY_EVERY = 10 * 60              # Seconds between dispatches while a slot is not done.
-RESULT_WAIT = 30 * 60              # recommendations.yml job timeout is 27 min, plus queueing.
-RETRY_CAP = 10                     # Worker dispatches covering one slot per day, across wake runs.
+RETRY_UNTIL = clock_time(23, 30)   # Last dispatch; recommend.py catch-up window ends at 24:00.
+RETRY_EVERY = 10 * 60              # Seconds between dispatches for a slot that is not complete.
+RESULT_WAIT = 30 * 60              # Longest wait for one run (job timeout 27 min plus queueing).
+RETRY_CAP = 10                     # Worker dispatches per slot and day, across wake runs.
 RUN_MAX = 5 * 3600 + 40 * 60       # Job allows 355 min; leave room for setup.
-RELAY_AHEAD = 45 * 60              # Hand over this long before a slot, so the new run is ready.
+SPARE = 3 * 60                     # Hand over this long before RUN_MAX.
+RELAY_AHEAD = 45 * 60              # A slot this run cannot reach: hand over at least this early.
 LEASE = 'ranking:wake'
 LEASE_SECONDS = 180
-TICK = 60                          # Lease renewal / polling interval.
+TICK = 60                          # Longest sleep between lease renewals / checks.
 SELF = 'ranking-wake.yml'
 WORKER = 'recommendations.yml'
-DONE = frozenset({'already_sent', 'closed', 'no_subscribers'})
-SENT = frozenset({'top10_api_accepted', 'no_top10_message_accepted'})
-OK_STATES = frozenset({'already_waiting', 'too_early', 'closed', 'done_for_today', 'relayed'})
+OK_STATES = frozenset({'already_waiting', 'too_early', 'closed', 'done_for_today', 'relayed', 'handed_over'})
 
 
-def slot_done(record, since=None):
-    """True when a stored GitHub result shows nothing is left for this slot."""
-    if not isinstance(record, dict):
-        return False
-    if since is not None and not (isinstance(record.get('at'), (int, float)) and record['at'] >= since):
-        return False
-    diagnostic = record.get('diagnostic') or {}
-    outcome = diagnostic.get('outcome')
-    if outcome in DONE:
-        return True
-    return outcome in SENT and not diagnostic.get('four_build_failed')
-
-
-def plan(now, session, finished):
-    """Next step: ('act', [slots]), ('wait', slot, at) or ('idle', reason).
-
-    ``session(day)`` is True/False/None (None = calendar unknown: let the
-    worker decide, it reports 'closed' on holidays). ``finished(slot)`` is True
-    when the slot is done or its retry cap is used. Started slots that are not
-    finished come first, evening before morning, like recommend.py's auto mode.
-    """
-    if session(now.date()) is False:
-        return ('idle', 'closed')
-    started = [slot for slot, start in SLOTS if now >= datetime.combine(now.date(), start, now.tzinfo)]
-    pending = [slot for slot in reversed(started) if not finished(slot)]
-    if pending and now.time() < RETRY_UNTIL:
-        return ('act', pending)
-    for slot, start in SLOTS:
-        begin = datetime.combine(now.date(), start, now.tzinfo)
-        if now < begin:
-            return ('wait', slot, begin)
-    return ('idle', 'done_for_today')
-
-
-def next_start(now):
-    """Start of the next slot later today, or None."""
-    for _, start in SLOTS:
-        begin = datetime.combine(now.date(), start, now.tzinfo)
-        if now < begin:
-            return begin
-    return None
+class PermanentDispatchError(RuntimeError):
+    """GitHub refused the request itself (auth, missing workflow, bad input)."""
 
 
 def _github(env):  # pragma: no cover - calls GitHub
     token = env.get('GITHUB_TOKEN', '').strip()
     repo = env.get('GITHUB_REPOSITORY', '').strip()
     if not token or not repo:
-        raise RuntimeError('not_configured')
+        raise PermanentDispatchError('not_configured')
     return repo, {'Authorization': 'Bearer ' + token, 'Accept': 'application/vnd.github+json',
                   'X-GitHub-Api-Version': '2022-11-28'}
 
 
 def dispatch(workflow, inputs, env):  # pragma: no cover - calls GitHub
+    """POST one workflow_dispatch; returns the new run id when GitHub reports it."""
     import requests
     repo, headers = _github(env)
-    body = {'ref': 'main'}
+    body = {'ref': 'main', 'return_run_details': True}
     if inputs:
         body['inputs'] = inputs
     reply = requests.post(f'https://api.github.com/repos/{repo}/actions/workflows/{workflow}/dispatches',
                           json=body, timeout=(5, 15), headers=headers)
-    if reply.status_code != 204:
+    if reply.status_code in (401, 403, 404, 422):
+        raise PermanentDispatchError(f'http_{reply.status_code}')
+    if reply.status_code not in (200, 204):
         raise RuntimeError(f'http_{reply.status_code}')
+    try:
+        data = reply.json() if reply.status_code == 200 else {}
+    except ValueError:
+        data = {}
+    run_id = data.get('workflow_run_id') or data.get('run_id') or data.get('id')
+    return run_id if type(run_id) is int else None
 
 
-def worker_runs_finished(since, env):  # pragma: no cover - calls GitHub
-    """True when every worker run dispatched since ``since`` has completed;
-    False while any is queued or running, or none is listed yet; None when
-    GitHub cannot be read."""
+def run_finished(run_id, env):  # pragma: no cover - calls GitHub
+    """True/False for a known run; None when GitHub cannot be read."""
     import requests
     try:
         repo, headers = _github(env)
-        created = datetime.fromtimestamp(since - 30, timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
-        reply = requests.get(f'https://api.github.com/repos/{repo}/actions/workflows/{WORKER}/runs',
-                             params={'event': 'workflow_dispatch', 'branch': 'main', 'per_page': 10,
-                                     'created': '>=' + created},
+        reply = requests.get(f'https://api.github.com/repos/{repo}/actions/runs/{int(run_id)}',
                              timeout=(5, 15), headers=headers)
         if reply.status_code != 200:
             return None
-        runs = reply.json().get('workflow_runs') or []
+        return reply.json().get('status') == 'completed'
     except Exception:
         return None
-    return bool(runs) and all(r.get('status') == 'completed' for r in runs)
 
 
-def send_retrying(send, workflow, inputs, env, sleep, tries=3):
-    """Dispatch with bounded retries (5 s, 20 s); raises the last error."""
-    for attempt in range(tries):
-        try:
-            return send(workflow, inputs, env)
-        except Exception:
-            if attempt == tries - 1:
-                raise
-            sleep(5 * 4 ** attempt)
-
-
-def run(env=None, *, clock=time.time, sleep=time.sleep, session=None, read=None, send=dispatch,
-        runs_finished=worker_runs_finished, acquire=None, renew=None, release=None,
-        reserve=None, used=None, claim=None):
+def run(env=None, *, clock=time.time, sleep=time.sleep, session=None, read=None, write=None, send=dispatch,
+        finished_run=run_finished, acquire=None, renew=None, release=None, reserve=None, used=None,
+        claim=None):
     env = os.environ if env is None else env
 
     def now():
         return datetime.fromtimestamp(clock(), TAIPEI)
 
-    if now().time() < EARLIEST:
+    first = now()
+    if first.time() < EARLIEST:
         return {'state': 'too_early'}
+    today = first.date()
     if read is None:
-        from app.db import get as read
+        from app.db import get as read, put as write, claim
     if session is None:
         from app.services.trading_calendar import session as calendar_session
         session = lambda day: calendar_session(day, read)  # noqa: E731
@@ -155,132 +111,178 @@ def run(env=None, *, clock=time.time, sleep=time.sleep, session=None, read=None,
         from app.db import acquire_lease as acquire, renew_lease as renew, release_lease as release
     if reserve is None:
         from app.db import reserve_budget as reserve, budget_used as used
-    if claim is None:
-        from app.db import claim
-    from app.services.ranking_diagnostics import github_latest_key
+    from app.services.ranking_diagnostics import github_completed_key, github_latest_key, slot_complete
 
     started = clock()
     owner = acquire(LEASE, LEASE_SECONDS)
     if not owner:
         return {'state': 'already_waiting'}
-    held = True
-    dispatched = {}
-    dispatch_errors = 0
+    state = {'owner': owner, 'relay_failed': False}
+    dispatched, errors = {}, {}
+    iso = today.isoformat()
 
-    def day():
-        return now().date().isoformat()
+    def at(t):
+        return datetime.combine(today, t, TAIPEI).timestamp()
 
-    def done_key(slot):
-        return f'ranking:wake:done:{day()}:{slot}'
+    start_of = {slot: at(t) for slot, t in SLOTS}
+    retry_until = at(RETRY_UNTIL)
+    day_end = datetime.combine(today + timedelta(days=1), clock_time(0), TAIPEI).timestamp()
+    deadline = started + RUN_MAX - SPARE
 
-    def cap_key(slot):
-        return f'ranking:wake:dispatch:{day()}:{slot}'
+    def renewed():
+        return bool(state['owner']) and renew(LEASE, state['owner'], LEASE_SECONDS)
 
-    def latest(slot):
-        return read(github_latest_key(slot, day()), None)
-
-    def done(slot):
-        """Sticky: a later failed run cannot overwrite a slot already seen done."""
-        if read(done_key(slot), None):
-            return True
-        if slot_done(latest(slot)):
-            claim(done_key(slot), {'at': clock()})
-            return True
-        return False
-
-    def finished(slot):
-        return done(slot) or used(cap_key(slot)) >= RETRY_CAP
-
-    def left():
-        return RUN_MAX - (clock() - started)
-
-    def nap(seconds):
-        """Sleep in TICKs, renewing the lease; False if the lease was lost."""
-        end = clock() + seconds
-        while clock() < end:
-            sleep(min(TICK, end - clock()))
-            if not renew(LEASE, owner, LEASE_SECONDS):
+    def nap_until(target):
+        """Sleep to ``target`` in TICKs, renewing the lease; False if it was lost."""
+        while clock() < target:
+            sleep(min(TICK, target - clock()))
+            if not renewed():
                 return False
         return True
 
-    def result(state, **extra):
-        return {'state': state, 'dispatched': dispatched, 'dispatch_errors': dispatch_errors, **extra}
+    def complete(slot):
+        if read(github_completed_key(slot, iso), None):
+            return True
+        record = read(github_latest_key(slot, iso), None)
+        if isinstance(record, dict) and slot_complete(record.get('diagnostic')):
+            claim(github_completed_key(slot, iso), {'at': clock(), **record['diagnostic']})
+            return True
+        return False
+
+    def last_key(slot):
+        return f'ranking:wake:last:{iso}:{slot}'
+
+    def cap_key(slot):
+        return f'ranking:wake:dispatch:{iso}:{slot}'
+
+    def last_run(slot):
+        """(dispatch time, still running?) of this slot's last dispatch, or None."""
+        last = read(last_key(slot), None)
+        if not isinstance(last, dict) or not isinstance(last.get('at'), (int, float)):
+            return None
+        mark = last['at']
+        if not last.get('accepted') or clock() >= mark + RESULT_WAIT:
+            return mark, False
+        record = read(github_latest_key(slot, iso), None)
+        if isinstance(record, dict) and isinstance(record.get('at'), (int, float)) and record['at'] >= mark:
+            return mark, False
+        if type(last.get('run_id')) is int and finished_run(last['run_id'], env) is True:
+            return mark, False
+        return mark, True
+
+    def ready_at(slot):
+        """When this slot may be dispatched again (<= now: at once)."""
+        last = last_run(slot)
+        if last is None:
+            return 0
+        mark, running = last
+        return mark + (RESULT_WAIT if running else RETRY_EVERY)
+
+    def result(name, **extra):
+        return {'state': name, 'dispatched': dispatched, 'dispatch_errors': errors, **extra}
+
+    def finish():
+        begun = [s for s, _ in SLOTS if clock() >= start_of[s] and session(today) is not False]
+        missing = [s for s in begun if not complete(s)]
+        return result('unfinished', slots=missing) if missing else result('done_for_today')
 
     def lost():
-        nonlocal held
-        held = False
+        state['owner'] = None
         return result('lease_lost')
 
+    def start_worker(slot):
+        """Dispatch one slot. Returns None to go on, or a result to stop with."""
+        if not reserve(cap_key(slot), RETRY_CAP):
+            return None
+        mark, run_id, accepted = clock(), None, False
+        for attempt in range(3):
+            if not renewed():
+                return lost()  # Another waiter may hold the lease now: never dispatch for it.
+            if clock() >= retry_until:
+                break
+            try:
+                run_id = send(WORKER, {'slot': slot, 'catch_up': 'true', 'send': 'true'}, env)
+                accepted = True
+                break
+            except PermanentDispatchError:
+                break
+            except Exception:
+                if attempt < 2:
+                    sleep(5 * 4 ** attempt)
+        write(last_key(slot), {'at': mark, 'run_id': run_id, 'accepted': accepted})
+        if accepted:
+            dispatched[slot] = dispatched.get(slot, 0) + 1
+        else:
+            errors[slot] = errors.get(slot, 0) + 1
+        return None
+
     def relay():
-        nonlocal held
-        release(LEASE, owner)  # Let the fresh run take the lease.
-        held = False
+        release(LEASE, state['owner'])  # Let the fresh run take the lease.
+        state['owner'] = None
         try:
-            send_retrying(send, SELF, None, env, sleep)
+            send(SELF, None, env)
+            return result('relayed')
         except Exception:
-            return result('relay_failed')
-        return result('relayed')
+            if state['relay_failed']:
+                return result('relay_failed')
+        state['owner'] = acquire(LEASE, LEASE_SECONDS)
+        if not state['owner']:
+            return result('handed_over')  # Another waiter took over in the meantime.
+        state['relay_failed'] = True     # Keep going; try once more near the end of this run.
+        return None
 
     try:
         while True:
-            if not renew(LEASE, owner, LEASE_SECONDS):
+            if not renewed():
                 return lost()
-            step = plan(now(), session, finished)
-            if step[0] == 'idle':
-                if step[1] == 'closed':
-                    return result('closed')
-                begun = [s for s, start in SLOTS if now().time() >= start]
-                missing = [s for s in begun if not done(s)]
-                return result('unfinished', slots=missing) if missing else result('done_for_today')
-            if step[0] == 'wait':
-                wait = (step[2] - now()).total_seconds()
-                spare = left() - RELAY_AHEAD
-                if wait > spare:
-                    if spare > 0 and not nap(spare):
-                        return lost()
-                    return relay()
-                if not nap(wait):
-                    return lost()
+            moment = clock()
+            if moment >= day_end:
+                return finish()
+            if session(today) is False:
+                return result('closed')
+            # Evening before morning, like recommend.py's auto mode after 19:30.
+            due = [s for s, _ in reversed(SLOTS) if moment >= start_of[s] and not complete(s)]
+            open_slots = [s for s in due if moment < retry_until and used(cap_key(s)) < RETRY_CAP]
+            wake = []
+            acted = False
+            for slot in open_slots:
+                when = ready_at(slot)
+                if when <= clock():
+                    stop = start_worker(slot)
+                    if stop is not None:
+                        return stop
+                    acted = True
+                    break
+                wake.append(when)
+            if acted:
                 continue
-            # A slot is due: dispatch first, even if this run must hand over right after.
-            covered = [s for s in step[1] if reserve(cap_key(s), RETRY_CAP)]
-            if not covered:
-                continue  # Caps reached by another run: finished() now skips them.
-            mark = clock()
-            try:
-                send_retrying(send, WORKER, {'slot': 'auto', 'send': 'true'}, env, sleep)
-            except Exception:
-                dispatch_errors += 1  # Cap stays used: a timed-out POST may still have started a run.
+            upcoming = [start_of[s] for s, _ in SLOTS if start_of[s] > moment]
+            # No more dispatches for these, but a run already started may still complete them.
+            watching = any((last_run(s) or (0, False))[1] for s in due if s not in open_slots)
+            if watching:
+                wake.append(min(moment + TICK, day_end))
+            if not open_slots and not upcoming and not watching:
+                return finish()
+            if wake:
+                target = min(wake + upcoming + [moment + TICK])
             else:
-                for s in covered:
-                    dispatched[s] = dispatched.get(s, 0) + 1
-            upcoming = next_start(now())
-            ended = False  # The worker finished without completing every covered slot.
-            while clock() - mark < RESULT_WAIT:
-                if left() < TICK * 3:
-                    return relay()
-                if not nap(TICK):
+                target = upcoming[0]
+            if target > deadline:
+                if wake or state['relay_failed']:
+                    handover = deadline
+                else:
+                    handover = max(moment, min(target - RELAY_AHEAD, deadline))
+                if not nap_until(handover):
                     return lost()
-                if all(done(s) for s in covered):
-                    break
-                if upcoming is not None and now() >= upcoming:
-                    break  # The next slot starts now: plan again instead of waiting here.
-                if not ended:
-                    ended = any(isinstance(r, dict) and isinstance(r.get('at'), (int, float)) and r['at'] >= mark
-                                for r in map(latest, covered)) or runs_finished(mark, env) is True
-                if ended and clock() - mark >= RETRY_EVERY:
-                    break
-            if upcoming is not None and now() >= upcoming:
+                stop = relay()
+                if stop is not None:
+                    return stop
                 continue
-            if not all(done(s) for s in covered) and clock() - mark < RETRY_EVERY:
-                pause = RETRY_EVERY - (clock() - mark)
-                if upcoming is not None:
-                    pause = min(pause, (upcoming - now()).total_seconds())
-                if not nap(max(0, pause)):
-                    return lost()
+            if not nap_until(target):
+                return lost()
     finally:
-        if held:
-            release(LEASE, owner)
+        if state['owner']:
+            release(LEASE, state['owner'])
 
 
 def main():  # pragma: no cover - entry point
