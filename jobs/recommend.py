@@ -244,6 +244,11 @@ GLOBAL_BLOCKS=frozenset({'worker_lease_lost','send_window_expired','line_quota_u
                          'line_quota_token_missing','line_push_auth_rejected','outbox_claim_unresolved'})
 
 
+# A push whose result is unknown may have used one message of the quota.
+UNCERTAIN_PUSH=frozenset({'line_push_transport_uncertain','line_push_server_uncertain',
+                          'line_push_conflict_unconfirmed','line_push_failed'})
+
+
 def _is_global(exc):
     return isinstance(exc,RankingBlocked) and exc.reason in GLOBAL_BLOCKS
 
@@ -283,23 +288,31 @@ def run(slot,dry_run=True,now=None,catch_up=False,*,observe_top10_acceptance=Non
         worker=_Worker(owner)
         started=time.monotonic()
         members=[u for u in member_users() if can_use_personal(u)]
-        users=[u for u in members if preferences(u)['enabled']]
-        four_users,four_setup_failed=[],0
-        try:
-            from app.day_trader.reporting import preferences as four_preferences
-            four_users=[u for u in members if four_preferences(u).get('enabled')]
-        except Exception:
-            four_setup_failed=1  # Four-mode settings unreadable: Top 10 still goes out.
-        if not users and not four_users and not four_setup_failed:return {'status':'no_subscribers'}
 
         def completed(prefix, user):
             state = get(f'{prefix}:outbox:{today}:{slot}:{user}') or {}
             return bool(state.get('messages')) and all(m.get('sent') for m in state['messages'])
-        if not dry_run:
-            users = [u for u in users if not completed('recommendations', u)]
-            four_users = [u for u in four_users if not completed('four_rankings', u)]
-            if not users and not four_users and not four_setup_failed:
-                return {'status':'already_sent','date':str(today),'slot':slot}
+
+        def subscribers(prefix, enabled):
+            """(subscribed, still to send) for one report; its own errors stay its own."""
+            wanted=[u for u in members if enabled(u)]
+            return wanted,(wanted if dry_run else [u for u in wanted if not completed(prefix,u)])
+        errors=[]
+        top10_setup_failed=four_setup_failed=0
+        try:
+            top10_wanted,users=subscribers('recommendations',lambda u:preferences(u)['enabled'])
+        except Exception as exc:
+            top10_wanted,users,top10_setup_failed=[],[],1
+            errors.append(exc)  # Raised after the four-mode report had its turn.
+        try:
+            from app.day_trader.reporting import preferences as four_preferences
+            four_wanted,four_users=subscribers('four_rankings',lambda u:four_preferences(u).get('enabled'))
+        except Exception:
+            four_wanted,four_users,four_setup_failed=[],[],1  # Top 10 still goes out.
+        broken=top10_setup_failed or four_setup_failed
+        if not top10_wanted and not four_wanted and not broken:return {'status':'no_subscribers'}
+        if not dry_run and not users and not four_users and not broken:
+            return {'status':'already_sent','date':str(today),'slot':slot}
         target=target_day(today,slot)
         initial_remaining=0 if dry_run else _line_request('line_quota_unavailable',quota)
         progress={'remaining':initial_remaining,'top10':0,'four':0}
@@ -326,17 +339,17 @@ def run(slot,dry_run=True,now=None,catch_up=False,*,observe_top10_acceptance=Non
             try:
                 after=deliver(user,key,texts,dry_run,before,before_send=before_send,on_accept=on_accept,
                               save_state=worker.save)
-            except Exception:
-                # Count what LINE accepted, plus one push that may have gone out unconfirmed.
+            except Exception as exc:
+                # Count what LINE accepted, plus one push only when its result is unknown.
                 progress[kind]+=accepted[0]
-                progress['remaining']=before-accepted[0]-1
+                unsure=isinstance(exc,RankingBlocked) and exc.reason in UNCERTAIN_PUSH
+                progress['remaining']=before-accepted[0]-(1 if unsure else 0)
                 raise
             progress[kind]+=before-after if not dry_run else 0
             progress['remaining']=after
 
         top10_out={'reports':[]}
         four_out={'reports':0,'build_failed':four_setup_failed,'rows':{},'inputs':{}}
-        errors=[]
         for stage,budget,work in (('top10',TOP10_BUDGET,lambda deadline:_run_top10(
                                         users,today,slot,target,now,dry_run,deadline,market_rows,send,
                                         require_current_window,top10_out)),
@@ -424,12 +437,19 @@ def _run_four(users,today,slot,target,dry_run,deadline,market_rows,send,out):
     from app.day_trader.reporting import refresh_cached, summary as four_summary
     from app.day_trader.ranking import LABELS as FOUR_LABELS
     four_inputs=out['inputs']
+    if not dry_run:
+        # Resend stored outboxes first: they need no fresh market data.
+        pending_users=[]
+        for user in users:
+            four_key=f'four_rankings:outbox:{today}:{slot}:{user}'
+            if get(four_key):send(user,four_key,[],'four')
+            else:pending_users.append(user)
+        users=pending_users
+        if not users:return
     began=time.monotonic()
-    snapshots=None
-    if any(dry_run or not get(f'four_rankings:outbox:{today}:{slot}:{u}') for u in users):
-        # Same target-day market rows as Top 10, so watchlist stocks whose
-        # cached quote already moved to another session still rank.
-        snapshots=market_rows()
+    # Same target-day market rows as Top 10, so watchlist stocks whose
+    # cached quote already moved to another session still rank.
+    snapshots=market_rows()
     four_inputs['snapshot_seconds']=int(time.monotonic()-began)
     four_started=time.monotonic()
     for user in users:

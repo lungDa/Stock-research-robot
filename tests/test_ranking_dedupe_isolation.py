@@ -127,3 +127,60 @@ def test_top10_does_not_change_the_rows_four_mode_gets(worker, monkeypatch):
     monkeypatch.setattr(reporting, 'refresh_cached', refresh)
     recommend.run('evening', dry_run=False, now=NOW)
     assert seen['TWO'] == {'6488': {'date': '1999-01-01'}, '_meta': {'complete': True}}
+
+
+def test_top10_settings_error_still_sends_four_then_reports_it(worker, monkeypatch):
+    store, pushes = worker
+    monkeypatch.setattr(recommend, 'preferences', lambda user: {})  # No 'enabled' key.
+    with pytest.raises(KeyError):
+        recommend.run('evening', dry_run=False, now=NOW)
+    assert [p[0] for p in pushes] == ['four-mode report']
+
+
+def test_four_outbox_read_error_does_not_stop_top10(worker, monkeypatch):
+    store, pushes = worker
+    real_get = recommend.get
+
+    def get(key, default=None):
+        if key.startswith('four_rankings:outbox:'):
+            raise RuntimeError('read failed')
+        return real_get(key, default)
+    monkeypatch.setattr(recommend, 'get', get)
+    result = recommend.run('evening', dry_run=False, now=NOW)
+    assert result['status'] == 'partial'
+    assert [p[0] for p in pushes] == ['top10 report']
+
+
+def test_stored_four_outbox_is_resent_even_when_market_rows_fail(worker, monkeypatch):
+    store, pushes = worker
+    monkeypatch.setattr(recommend, 'member_users', lambda: ['test-person', 'other'])
+    monkeypatch.setattr(recommend, 'preferences', lambda user: {'enabled': False})
+    store['four_rankings:outbox:' + str(NOW.date()) + ':evening:test-person'] = {
+        'created_at': __import__('time').time(),
+        'messages': [{'text': 'saved four', 'retry_key': 'k1', 'sent': False}]}
+
+    def broken(target):
+        raise RuntimeError('market feed down')
+    monkeypatch.setattr(recommend, 'ranking_snapshots', broken)
+    with pytest.raises(RuntimeError):
+        recommend.run('evening', dry_run=False, now=NOW)
+    assert pushes[0] == ('saved four', 'k1')
+
+
+def test_rejected_top10_push_does_not_use_up_quota_for_four(worker, monkeypatch):
+    store, pushes = worker
+    from requests import HTTPError, Response
+    monkeypatch.setattr(recommend, 'quota', lambda: 6)
+
+    def push(user, message, key):
+        if message == 'top10 report':
+            response = Response()
+            response.status_code = 400
+            raise HTTPError(response=response)
+        pushes.append((message, key))
+        return {'delivery_status': 'api_accepted_only'}
+    monkeypatch.setattr(recommend, 'push', push)
+    with pytest.raises(recommend.RankingBlocked) as exc:
+        recommend.run('evening', dry_run=False, now=NOW)
+    assert exc.value.reason == 'line_push_request_rejected'
+    assert [p[0] for p in pushes] == ['four-mode report']
