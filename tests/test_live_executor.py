@@ -1129,6 +1129,28 @@ def test_an_order_refused_by_yuanta_still_counts_toward_the_daily_order_limit():
     assert len(broker.sent) == 1  # The refused send used the only order of the day.
 
 
+def test_a_send_that_failed_before_the_sdk_call_is_not_counted_and_not_reconciled():
+    from app.providers import yuanta_spark_orders as so
+    arm(legs=[{'board': 'odd', 'shares': 1}], shares=1, notional='940.00', buy_rule='until_filled')
+    broker = Broker()
+
+    def lost(request):
+        raise so.OrderNotSent('disconnected')
+    broker.before_send = lost
+    ex = make(broker, env={'SPARK_MAX_ORDERS_PER_DAY': '1'})
+    run(ex, at(DAY1, 9, 0, 5))
+    orders = ledger.orders_for('i' * 20)
+    assert broker.sent == [] and [(o.state, o.code) for o in orders] == [('rejected', 'pre_disconnected')]
+    assert ex.usage(DAY1).orders == 0
+    broker.before_send = None
+    close(ex, DAY1)  # Nothing to reconcile: not frozen, the buy goes out again next session.
+    assert ledger.get_intent('i' * 20).state == 'active'
+    ex.release()
+    new_day(broker, DAY2)
+    run(make(broker, env={'SPARK_MAX_ORDERS_PER_DAY': '1'}), at(DAY2, 9, 0, 5))
+    assert len(broker.sent) == 1
+
+
 @pytest.mark.parametrize('state,code,counts', [
     ('accepted', '', True), ('rejected', 'no_funds', True), ('rejected', 'err_13033', True),
     ('rejected', 'halted', False), ('rejected', 'orders_disabled', False), ('rejected', 'pre_band', False),

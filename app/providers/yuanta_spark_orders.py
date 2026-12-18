@@ -54,6 +54,13 @@ class OrderRejected(ValueError):
         self.code = code
 
 
+class OrderNotSent(OrderRejected):
+    """A failure before the SDK order call (quote read, lost session, rate-limit wait).
+
+    Nothing reached the broker, so it does not count toward the day's limits and needs no
+    reconciliation. code is a fixed phrase, safe to log."""
+
+
 class OrderHalted(Exception):
     """The caller's last check (right before the SDK call) said stop. Nothing was sent."""
 
@@ -107,7 +114,8 @@ SELL_LIMIT_VARS = ("SPARK_MAX_SELL_SHARES_PER_ORDER", "SPARK_MAX_SELL_NOTIONAL_P
                    "SPARK_MAX_SELL_ORDERS_PER_DAY", "SPARK_MAX_SELL_NOTIONAL_PER_DAY")
 # Sells with no sell limits set: the caller caps every sell by the position it came from
 # (shares actually bought for that order and not yet sold, broker's sellable count). These
-# numbers only keep validate() working; they are never what limits a sell.
+# numbers are a system backstop far above any real use (999,000 shares or 1e9 TWD per order,
+# 200 sells or 1e11 TWD a day, sells counted on their own): the position is what limits a sell.
 POSITION_ONLY = OrderLimits(max_shares_per_order=999_000, max_notional_per_order=Decimal("1000000000"),
                             max_orders_per_day=200, max_notional_per_day=Decimal("100000000000"))
 

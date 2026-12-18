@@ -1014,3 +1014,16 @@ def test_place_stock_order_needs_both_switches_and_validates(pfx, monkeypatch):
         monkeypatch.setenv("SPARK_MAX_SHARES_PER_ORDER", "5")
         with pytest.raises(so.OrderRejected):
             session.place_stock_order(request, **{**kwargs, "limits": so.OrderLimits(max_shares_per_order=999_000)})
+        monkeypatch.setenv("SPARK_MAX_SHARES_PER_ORDER", "1000")
+        # Failures before the SDK order call are "not sent" (never unknown): no limits used, no report to wait for.
+        sent = len([c for c in trader.calls if c[0] == ys.ORDER_METHOD])
+        real_wait = session._limiter.wait
+        session._limiter.wait = lambda method: (trader.emit(0, 2, "", "Disconnect")  # Drops while waiting to send.
+                                                if method == ys.ORDER_METHOD else real_wait(method))
+        with pytest.raises(so.OrderNotSent) as caught:
+            session.place_stock_order(request, **kwargs)
+        assert caught.value.code == "disconnected" and session.state == "closed"
+        session._limiter.wait = real_wait
+        with pytest.raises(so.OrderNotSent, match="quote_unavailable"):  # The quote read fails first now.
+            session.place_stock_order(request, **kwargs)
+        assert len([c for c in trader.calls if c[0] == ys.ORDER_METHOD]) == sent

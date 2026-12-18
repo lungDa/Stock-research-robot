@@ -1164,7 +1164,10 @@ class SparkSession:
         band = None
         if request.action == "new":
             symbol = f"{request.symbol}.{'TWO' if market == 'TWO' else 'TW'}"
-            quotes, _ = self.watchlist([symbol])
+            try:
+                quotes, _ = self.watchlist([symbol])
+            except Exception:  # Before the order call: nothing was sent.
+                raise so.OrderNotSent("quote_unavailable") from None
             snap = quotes.get(symbol) or {}
             try:
                 band = so.PriceBand(request.symbol, self._now().date(), Decimal(str(snap.get("limit_down"))),
@@ -1193,11 +1196,16 @@ class SparkSession:
         orders = self._list[self._sdk.StockOrder]()
         orders.Add(order)
         with self._lock:
+            # Every failure up to the order call below is "not sent": it must not count toward
+            # the day's limits or wait for a report that can never come.
             if self._state != "logged_in" or self._trader is None:
-                raise SparkError("not_logged_in")
-            self._check_events()
-            self._limiter.wait(ORDER_METHOD)
-            self._check_events()  # A disconnect while waiting ends the session before anything is sent.
+                raise so.OrderNotSent("not_logged_in")
+            try:
+                self._check_events()
+                self._limiter.wait(ORDER_METHOD)
+                self._check_events()  # A disconnect while waiting ends the session before anything is sent.
+            except SparkError as exc:
+                raise so.OrderNotSent(exc.code or "session_lost") from None  # Fixed SDK phrases, safe to log.
             if not enabled():
                 raise PermissionError("orders are not enabled for this session")
             if guard is not None and not guard():
