@@ -556,3 +556,14 @@ def test_send_pending_stops_before_a_page_when_told():
     assert sent == []
     out = d.send_pending(lambda *a: sent.append(a) or True, 100)
     assert out["sent"] == 1
+
+
+def test_corrected_numbers_on_an_old_gift_filing_are_sent():
+    gift = {**INSIDER_TW, "預定轉讓方式及股數-轉讓方式": "贈與", "預定轉讓方式及股數-轉讓股數": "",
+            "預定轉讓總股數-自有持股": "150000", "受讓人": "己", "目前持有股數-自有持股": "10572254"}
+    a = d.parse_insider(gift, "TW")
+    old = {**a, "event_key": a["legacy_key"]}
+    old.pop("legacy_key")
+    d.ingest([old], {"Ualice": {"3535.TW"}})
+    fixed = d.parse_insider({**gift, "目前持有股數-自有持股": "10572000"}, "TW")
+    assert len(d.ingest([fixed], {"Ualice": {"3535.TW"}})) == 1

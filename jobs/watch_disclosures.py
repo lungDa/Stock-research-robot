@@ -7,7 +7,7 @@ Logs counts and exception class names only, never subscriber ids or message text
 (the repository and its Actions logs are public).
 
 GitHub's cron fires this workflow only a few times a day, so ``--loop`` keeps
-one run polling every 15 minutes for about 5 h 40 min and then dispatches the
+one run polling every 15 minutes for about 5 h 10 min and then dispatches the
 workflow again (self-relay). A DB lease keeps a single loop alive; late
 scheduled runs see it and exit at once, and they restart the chain if it broke.
 """
@@ -63,6 +63,7 @@ def _run_owned(owner, *, dry_run, loader, push, quota):
         except Exception as exc:
             errors += 1
             if not dry_run:
+                keep()
                 disclosures.save_state(kind, market, last_error_at=time.time(), last_error=type(exc).__name__)
             feeds[f"{kind}:{market}"] = {"status": "error", "error": type(exc).__name__}
             continue
