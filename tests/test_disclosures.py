@@ -200,3 +200,131 @@ def test_correction_after_a_quota_stop_replaces_the_unsent_original():
     pages = []
     r = d.send_pending(lambda u, t, k: pages.append(t), 100)
     assert r["sent"] == 1 and len(pages) == 1 and "（更正）" in visible_text(pages[0])
+
+
+# --- network retry and the self-relaying loop ---------------------------------------------------
+
+def test_load_retries_timeouts_and_5xx_but_not_bad_bodies():
+    import requests
+    calls, waits = [], []
+
+    def flaky(url, **kw):
+        calls.append(kw)
+        if len(calls) == 1:
+            raise requests.ReadTimeout("slow")
+        if len(calls) == 2:
+            raise requests.HTTPError(response=type("R", (), {"status_code": 503})())
+        return [{"ok": 1}]
+    assert d._load("u", fetch=flaky, sleep=waits.append) == [{"ok": 1}]
+    assert waits == [3, 10] and calls[0]["socket_timeout"] == (5, 20) and calls[0]["seconds"] == 45
+
+    def always(url, **kw):
+        raise requests.ConnectionError("down")
+    waits.clear()
+    with pytest.raises(requests.ConnectionError):
+        d._load("u", fetch=always, sleep=waits.append)
+    assert waits == [3, 10]
+
+    def not_found(url, **kw):
+        raise requests.HTTPError(response=type("R", (), {"status_code": 404})())
+    waits.clear()
+    with pytest.raises(requests.HTTPError):
+        d._load("u", fetch=not_found, sleep=waits.append)
+    with pytest.raises(ValueError):
+        d._load("u", fetch=lambda url, **kw: (_ for _ in ()).throw(ValueError("bad json")), sleep=waits.append)
+    assert waits == []
+
+
+def test_next_slot_aligns_to_quarter_hours_plus_seven_minutes():
+    assert job.next_slot(0) == 7 * 60
+    assert job.next_slot(7 * 60) == 22 * 60
+    assert job.next_slot(8 * 60) == 22 * 60
+    assert job.next_slot(3600 + 52 * 60 + 1) == 2 * 3600 + 7 * 60
+
+
+class Clock:
+    def __init__(self, now=0):
+        self.now = now
+
+    def __call__(self):
+        return self.now
+
+    def sleep(self, s):
+        self.now += s
+
+
+def fake_lease(held=None, lose_after=None):
+    log = {"renews": 0, "released": False}
+
+    def acquire(key, seconds):
+        return None if held else "me"
+
+    def renew(key, owner, seconds):
+        log["renews"] += 1
+        return lose_after is None or log["renews"] <= lose_after
+
+    def release(key, owner):
+        log["released"] = True
+    return (acquire, renew, release), log
+
+
+def fresh_state(clock):
+    return lambda kind, market: {"last_success_at": clock()}
+
+
+def test_loop_polls_every_slot_then_relays_once():
+    clock = Clock(7 * 60)
+    lease, log = fake_lease()
+    passes, sent = [], []
+    out = job.loop(seconds=3600, relay=True, env={}, clock=clock, sleep=clock.sleep,
+                   once=lambda: passes.append(clock()) or {"status": "finished"},
+                   send=lambda wf, env: sent.append(wf), maintenance=lambda: False, lease=lease,
+                   state=fresh_state(clock))
+    assert passes == [420, 1320, 2220, 3120]  # :07 :22 :37 :52, the next slot is past the deadline
+    assert sent == ["disclosures.yml"] and log["released"] and out["status"] == "done"
+    assert out["relayed"] and not out.get("failed") and out["stale"] == []
+
+
+def test_loop_exits_when_another_loop_holds_the_lease():
+    lease, log = fake_lease(held=True)
+    out = job.loop(seconds=3600, relay=True, env={}, once=lambda: pytest.fail("must not poll"),
+                   send=lambda *a: pytest.fail("must not relay"), maintenance=lambda: False, lease=lease)
+    assert out == {"status": "loop_running"} and not log["released"]
+
+
+def test_loop_stops_without_relay_on_maintenance_or_lost_lease():
+    clock = Clock(0)
+    lease, _ = fake_lease()
+    out = job.loop(seconds=3600, relay=True, env={}, clock=clock, sleep=clock.sleep,
+                   once=lambda: pytest.fail("must not poll"), send=lambda *a: pytest.fail("no relay"),
+                   maintenance=lambda: True, lease=lease, state=fresh_state(clock))
+    assert out["status"] == "maintenance" and out["passes"] == 0 and not out.get("failed")
+    lease, log = fake_lease(lose_after=1)
+    out = job.loop(seconds=3600, relay=True, env={}, clock=clock, sleep=clock.sleep,
+                   once=lambda: {"status": "finished"}, send=lambda *a: pytest.fail("no relay"),
+                   maintenance=lambda: False, lease=lease, state=fresh_state(clock))
+    assert out["status"] == "lease_lost" and out["passes"] == 1 and log["released"]
+
+
+def test_loop_survives_failing_passes_but_flags_stale_feeds_and_failed_relay():
+    clock = Clock(4 * 3600 + 7 * 60)
+    lease, _ = fake_lease()
+
+    def boom():
+        raise RuntimeError("db down")
+    out = job.loop(seconds=1800, relay=True, env={}, clock=clock, sleep=clock.sleep, once=boom,
+                   send=lambda *a: (_ for _ in ()).throw(RuntimeError("http_500")),
+                   maintenance=lambda: False, lease=lease, state=lambda kind, market: {"last_success_at": 0})
+    assert out["passes"] == 2 and out["partial_passes"] == 2 and not out["relayed"]
+    assert out["failed"] and len(out["stale"]) == 4
+
+
+def test_loop_without_relay_on_branches_and_zero_minutes_is_one_pass():
+    clock = Clock(100)
+    lease, _ = fake_lease()
+    passes = []
+    out = job.loop(seconds=0, relay=False, env={}, clock=clock, sleep=clock.sleep,
+                   once=lambda: passes.append(1) or {"status": "partial"},
+                   send=lambda *a: pytest.fail("no relay"), maintenance=lambda: False, lease=lease,
+                   state=fresh_state(clock))
+    assert passes == [1] and out["partial_passes"] == 1 and not out["relayed"] and not out.get("failed")

@@ -5,7 +5,13 @@ filed outside trading hours. The first COMPLETE answer of each feed only
 records a baseline, so turning this on never floods anyone with old notices.
 Logs counts and exception class names only, never subscriber ids or message text
 (the repository and its Actions logs are public).
+
+GitHub's cron fires this workflow only a few times a day, so ``--loop`` keeps
+one run polling every 15 minutes for about 5 h 40 min and then dispatches the
+workflow again (self-relay). A DB lease keeps a single loop alive; late
+scheduled runs see it and exit at once, and they restart the chain if it broke.
 """
+import os
 import time
 
 from app.db import init_db, leased
@@ -66,7 +72,125 @@ def run(*, dry_run=False, loader=None, push=None, quota=None):
         return result
 
 
+LOOP_KEY = "disclosures:loop"
+LOOP_LEASE = 30 * 60               # Renewed at every pass and while waiting.
+INTERVAL = 15 * 60
+OFFSET = 7 * 60                    # Passes at :07, :22, :37, :52.
+LOOP_SECONDS = 5 * 3600 + 40 * 60  # The job allows 6 h; leave room for setup and the last pass.
+STALE = 3 * 3600                   # A feed without success this long fails the run.
+SELF = "disclosures.yml"
+
+
+def next_slot(now):
+    return ((int(now) - OFFSET) // INTERVAL + 1) * INTERVAL + OFFSET
+
+
+def stale_feeds(now, state=None):
+    state = state or disclosures.feed_state
+    out = []
+    for (kind, market) in disclosures.FEEDS:
+        last = state(kind, market).get("last_success_at")
+        if not isinstance(last, (int, float)) or now - last > STALE:
+            out.append(f"{kind}:{market}")
+    return out
+
+
+def maintenance_on():
+    from app.db import get
+    value = get("system:maintenance", {})
+    if not isinstance(value, dict):
+        raise ValueError("invalid maintenance state")
+    return value.get("enabled") is True
+
+
+def dispatch(workflow, env):  # pragma: no cover - calls GitHub
+    import requests
+    token = env.get("GITHUB_TOKEN", "").strip()
+    repo = env.get("GITHUB_REPOSITORY", "").strip()
+    if not token or not repo:
+        raise RuntimeError("not_configured")
+    reply = requests.post(f"https://api.github.com/repos/{repo}/actions/workflows/{workflow}/dispatches",
+                          json={"ref": "main"}, timeout=(5, 15),
+                          headers={"Authorization": "Bearer " + token, "Accept": "application/vnd.github+json",
+                                   "X-GitHub-Api-Version": "2022-11-28"})
+    if reply.status_code != 204:
+        raise RuntimeError(f"http_{reply.status_code}")
+
+
+def loop(*, seconds=LOOP_SECONDS, relay=False, env=None, clock=time.time, sleep=time.sleep,
+         once=None, send=dispatch, maintenance=maintenance_on, lease=None, state=None):
+    """Poll every INTERVAL until ``seconds`` pass, then hand over to a fresh run when ``relay``."""
+    from app import db
+    env = os.environ if env is None else env
+    once = once or run
+    acquire, renew, release = lease or (db.acquire_lease, db.renew_lease, db.release_lease)
+    init_db()
+    owner = acquire(LOOP_KEY, LOOP_LEASE)
+    if not owner:
+        result = {"status": "loop_running"}
+        print(result)
+        return result
+    started = clock()
+    deadline = started + seconds
+    passes, partial, stop = 0, 0, ""
+    try:
+        while True:
+            try:
+                if maintenance():
+                    stop = "maintenance"
+                    break
+                outcome = once()
+            except Exception as exc:
+                outcome = {"status": "error", "error": type(exc).__name__}
+                print(outcome)
+            passes += 1
+            partial += outcome.get("status") != "finished"
+            slot = next_slot(clock())
+            if slot >= deadline:
+                break
+            while clock() < slot:  # Wait in steps so the lease never lapses.
+                if not renew(LOOP_KEY, owner, LOOP_LEASE):
+                    stop = "lease_lost"
+                    break
+                sleep(min(300, max(1, slot - clock())))
+            if stop:
+                break
+            if not renew(LOOP_KEY, owner, LOOP_LEASE):
+                stop = "lease_lost"
+                break
+    finally:
+        release(LOOP_KEY, owner)
+    relayed = False
+    if relay and not stop:
+        for attempt in range(3):
+            try:
+                send(SELF, env)
+                relayed = True
+                break
+            except Exception:
+                if attempt < 2:
+                    sleep(5 * 4 ** attempt)
+    stale = [] if stop == "maintenance" else stale_feeds(clock(), state)
+    result = {"status": stop or "done", "passes": passes, "partial_passes": partial,
+              "minutes": int((clock() - started) // 60), "relayed": relayed, "stale": stale}
+    print(result)
+    if (relay and not stop and not relayed) or stale:
+        result["failed"] = True
+    return result
+
+
 def main(argv):
+    if "--loop" in argv:
+        try:
+            minutes = int(os.getenv("LOOP_MINUTES") or LOOP_SECONDS // 60)
+            minutes = max(0, min(minutes, LOOP_SECONDS // 60))
+            outcome = loop(seconds=minutes * 60, relay=os.getenv("GITHUB_REF") == "refs/heads/main")
+        except Exception as exc:
+            print({"status": "error", "error": type(exc).__name__})
+            raise SystemExit(1) from None
+        if outcome.get("failed"):
+            raise SystemExit(1)
+        return
     try:
         outcome = run(dry_run="--dry-run" in argv)
     except Exception as exc:

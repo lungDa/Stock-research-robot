@@ -11,6 +11,7 @@ revision changes. LINE delivery rows are unique per user and revision.
 import hashlib
 import json
 import re
+import time
 import unicodedata
 import uuid
 from datetime import datetime, timezone
@@ -186,10 +187,32 @@ PLACEHOLDER_KEYS = {"material": ("Date", "SecuritiesCompanyCode", "發言日期"
                     "insider": ("Date", "SecuritiesCompanyCode", "姓名", "預定轉讓方式及股數-轉讓股數")}
 
 
-def _load(url):
+# TPEx often takes more than 2 s to send its first byte to GitHub's US runners, so a short read
+# timeout failed most runs. Network errors and 5xx/429 are retried; a bad body is not.
+LOAD_SECONDS = 45
+LOAD_TIMEOUT = (5, 20)
+RETRY_DELAYS = (3, 10)
+
+
+def _retryable(exc):
+    import requests
+    if not isinstance(exc, requests.RequestException):
+        return False
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    return status is None or status >= 500 or status == 429
+
+
+def _load(url, *, fetch=None, sleep=time.sleep):
     """Whole-document JSON with a size cap: a truncated body fails to parse instead of looking empty."""
-    from app.providers.bounded_http import fetch_json
-    return fetch_json(url, max_bytes=MAX_BYTES, seconds=20)
+    if fetch is None:
+        from app.providers.bounded_http import fetch_json as fetch
+    for attempt in range(len(RETRY_DELAYS) + 1):
+        try:
+            return fetch(url, max_bytes=MAX_BYTES, seconds=LOAD_SECONDS, socket_timeout=LOAD_TIMEOUT)
+        except Exception as exc:
+            if attempt == len(RETRY_DELAYS) or not _retryable(exc):
+                raise
+            sleep(RETRY_DELAYS[attempt])
 
 
 def _is_placeholder(rows, kind):
