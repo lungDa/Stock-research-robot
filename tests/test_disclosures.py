@@ -506,3 +506,25 @@ def test_same_key_duplicates_keep_one_whatever_the_order():
     twin = {**e, "revision": "zzz"}
     assert len(d.ingest([e, twin])) == 1
     assert d.ingest([twin, e]) == [] and d.ingest([e, twin]) == []
+
+
+def test_a_new_transferee_of_an_old_filing_is_still_sent():
+    gift = {**INSIDER_TW, "預定轉讓方式及股數-轉讓方式": "贈與", "預定轉讓方式及股數-轉讓股數": "",
+            "預定轉讓總股數-自有持股": "150000", "受讓人": "丁", "目前持有股數-自有持股": "10572254"}
+    a = d.parse_insider(gift, "TW")
+    old = {**a, "event_key": a["legacy_key"]}
+    old.pop("legacy_key")
+    d.ingest([old], {"Ualice": {"3535.TW"}})
+    b = d.parse_insider({**gift, "受讓人": "戊"}, "TW")
+    assert len(d.ingest([a, b], {"Ualice": {"3535.TW"}})) == 1 and d.ingest([a, b]) == []
+
+
+def test_worker_that_lost_its_lease_sends_nothing(monkeypatch):
+    sent = []
+    monkeypatch.setattr(job, "recipients", lambda: {"Ualice": {"6488.TWO"}})
+    monkeypatch.setattr(job, "renew_lease", lambda *a: False)
+    with pytest.raises(job.LeaseLost):
+        job.run(loader=lambda url: pytest.fail("no fetch"), push=lambda *a: sent.append(a), quota=lambda: 200)
+    assert sent == []
+    from app.db import acquire_lease
+    assert acquire_lease(job.WORKER_KEY, 5)  # Released on the way out.

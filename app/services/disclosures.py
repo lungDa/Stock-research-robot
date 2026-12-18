@@ -266,9 +266,12 @@ def ingest(events, recipients=None, *, baseline=False):
             row = s.scalar(select(DisclosureEvent).where(DisclosureEvent.kind == e["kind"],
                                                          DisclosureEvent.event_key == e["event_key"]))
             quiet = baseline
-            if row is None and e.get("legacy_key") and s.scalar(select(DisclosureEvent.id).where(
-                    DisclosureEvent.kind == e["kind"], DisclosureEvent.event_key == e["legacy_key"])):
-                quiet = True  # Stored and sent under the old key: record it under the new key silently.
+            if row is None and e.get("legacy_key"):
+                legacy = s.scalar(select(DisclosureEvent.payload).where(
+                    DisclosureEvent.kind == e["kind"], DisclosureEvent.event_key == e["legacy_key"]))
+                # Stored (and sent) under the old key for this very transferee: move it over silently.
+                # Another transferee of the same filing is still a new event.
+                quiet = quiet or (legacy is not None and json.loads(legacy).get("transferee") == e["transferee"])
             if row is None:
                 # The worker lease makes this the only writer; a duplicate key would abort the
                 # whole batch (retried next run) rather than half-commit it.

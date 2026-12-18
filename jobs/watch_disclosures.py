@@ -14,7 +14,7 @@ scheduled runs see it and exit at once, and they restart the chain if it broke.
 import os
 import time
 
-from app.db import init_db, leased
+from app.db import acquire_lease, init_db, release_lease, renew_lease
 from app.services import disclosures
 from app.services.accounts import can_use_personal
 from app.services.watchlist import subscribed, watches
@@ -23,54 +23,77 @@ QUOTA_RESERVE = 25
 WORKER_LEASE = 20 * 60  # Four feeds with retries can take ~10 min before LINE sends start.
 
 
+class LeaseLost(RuntimeError):
+    pass
+
+
 def recipients():
     return {u: set(watches(u)) for u in subscribed() if can_use_personal(u)}
 
 
+WORKER_KEY = "disclosures:worker"
+
+
 def run(*, dry_run=False, loader=None, push=None, quota=None):
     init_db()
-    with leased("disclosures:worker", WORKER_LEASE) as owned:
-        if not owned:
-            return {"status": "busy"}
-        audience = {} if dry_run else recipients()
-        feeds, errors, fresh = {}, 0, 0
-        for (kind, market) in disclosures.FEEDS:
-            state = disclosures.feed_state(kind, market)
-            try:
-                events, complete = disclosures.fetch(kind, market, loader)
-            except Exception as exc:
-                errors += 1
-                if not dry_run:
-                    disclosures.save_state(kind, market, last_error_at=time.time(), last_error=type(exc).__name__)
-                feeds[f"{kind}:{market}"] = {"status": "error", "error": type(exc).__name__}
-                continue
-            if dry_run:  # preview: read only, nothing stored or queued
-                feeds[f"{kind}:{market}"] = {"status": "preview", "events": len(events), "complete": complete}
-                continue
-            baseline = not state.get("baselined")
-            if baseline and not complete:
-                # A partial first answer would make the rest look new next time.
-                feeds[f"{kind}:{market}"] = {"status": "waiting_complete_baseline", "events": len(events)}
-                continue
-            new_ids = disclosures.ingest(events, audience, baseline=baseline)
-            fresh += len(new_ids)
-            disclosures.save_state(kind, market, baselined=True, last_success_at=time.time(),
-                                   last_count=len(events), complete=complete)
-            feeds[f"{kind}:{market}"] = {"status": "baseline" if baseline else "ok", "events": len(events),
-                                         "new": len(new_ids), "complete": complete}
-        delivery = {"sent": 0, "failed": 0}
-        if not dry_run:
-            if push is None:
-                from app.channels.line import push_payload as line_push, quota as line_quota
-                push, quota = line_push, (quota or line_quota)
-            # Keep LINE quota for the scheduled ranking and watchlist reports.
-            delivery = disclosures.send_pending(
-                push, (quota() if quota else 1000) - QUOTA_RESERVE,
-                allowed=lambda user, symbol: symbol in audience.get(user, ()))
-        result = {"status": "partial" if errors or delivery.get("failed") else "finished",
-                  "feeds": feeds, "new_or_revised": fresh, **delivery}
-        print(result)
-        return result
+    owner = acquire_lease(WORKER_KEY, WORKER_LEASE)
+    if not owner:
+        return {"status": "busy"}
+    try:
+        return _run_owned(owner, dry_run=dry_run, loader=loader, push=push, quota=quota)
+    finally:
+        try:
+            release_lease(WORKER_KEY, owner)
+        except Exception:
+            pass  # It lapses on its own.
+
+
+def _run_owned(owner, *, dry_run, loader, push, quota):
+    # Renewed before every feed and before LINE sends: a worker that lost its lease writes nothing more.
+    def keep():
+        if not renew_lease(WORKER_KEY, owner, WORKER_LEASE):
+            raise LeaseLost()
+    audience = {} if dry_run else recipients()
+    feeds, errors, fresh = {}, 0, 0
+    for (kind, market) in disclosures.FEEDS:
+        keep()
+        state = disclosures.feed_state(kind, market)
+        try:
+            events, complete = disclosures.fetch(kind, market, loader)
+        except Exception as exc:
+            errors += 1
+            if not dry_run:
+                disclosures.save_state(kind, market, last_error_at=time.time(), last_error=type(exc).__name__)
+            feeds[f"{kind}:{market}"] = {"status": "error", "error": type(exc).__name__}
+            continue
+        if dry_run:  # preview: read only, nothing stored or queued
+            feeds[f"{kind}:{market}"] = {"status": "preview", "events": len(events), "complete": complete}
+            continue
+        baseline = not state.get("baselined")
+        if baseline and not complete:
+            # A partial first answer would make the rest look new next time.
+            feeds[f"{kind}:{market}"] = {"status": "waiting_complete_baseline", "events": len(events)}
+            continue
+        new_ids = disclosures.ingest(events, audience, baseline=baseline)
+        fresh += len(new_ids)
+        disclosures.save_state(kind, market, baselined=True, last_success_at=time.time(),
+                               last_count=len(events), complete=complete)
+        feeds[f"{kind}:{market}"] = {"status": "baseline" if baseline else "ok", "events": len(events),
+                                     "new": len(new_ids), "complete": complete}
+    delivery = {"sent": 0, "failed": 0}
+    if not dry_run:
+        keep()
+        if push is None:
+            from app.channels.line import push_payload as line_push, quota as line_quota
+            push, quota = line_push, (quota or line_quota)
+        # Keep LINE quota for the scheduled ranking and watchlist reports.
+        delivery = disclosures.send_pending(
+            push, (quota() if quota else 1000) - QUOTA_RESERVE,
+            allowed=lambda user, symbol: symbol in audience.get(user, ()))
+    result = {"status": "partial" if errors or delivery.get("failed") else "finished",
+              "feeds": feeds, "new_or_revised": fresh, **delivery}
+    print(result)
+    return result
 
 
 LOOP_KEY = "disclosures:loop"
@@ -79,7 +102,7 @@ LOOP_LEASE = 30 * 60               # Renewed at every pass and while waiting.
 SAFE_UNCONFIRMED = LOOP_LEASE - 5 * 60  # Without a confirmed renewal this long, stop polling.
 INTERVAL = 15 * 60
 OFFSET = 7 * 60                    # Passes at :07, :22, :37, :52.
-LOOP_SECONDS = 5 * 3600 + 25 * 60  # The job allows 355 min: keep room for setup, the last pass and hand-over.
+LOOP_SECONDS = 5 * 3600 + 10 * 60  # The step allows 350 min: 40 min left for the last pass and hand-over.
 HANDOFF_WAIT = LOOP_LEASE + 5 * 60  # A hand-over run waits this long for a lease the old run failed to release.
 STALE = 3 * 3600                   # A feed without success this long fails the run.
 BAD_STREAK = 4                     # Consecutive passes with a crash or failed LINE sends (1 h) fail the run.
@@ -186,7 +209,7 @@ def loop(*, seconds=LOOP_SECONDS, relay=False, handoff=False, key=LOOP_KEY, env=
             try:
                 stale_seen.update(stale_feeds(clock(), state))
             except Exception:
-                pass
+                stale_seen.add("unknown")
             slot = next_slot(clock())
             if slot >= deadline:
                 break
