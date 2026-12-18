@@ -174,15 +174,18 @@ def parse_insider(row, market):
     # One gift filing can list several transferees with the same shares and period; without the
     # transferee they shared a key and flipped its revision every run (a "revised" push each time).
     # Rows without a transferee keep their old key, so stored events are not re-sent.
-    key = ("insider", market, code, day, role, person, method, str(planned), period) + ((transferee,) if transferee else ())
-    return {"kind": "insider", "market": market, "symbol": f"{code}.{market}",
+    key = ("insider", market, code, day, role, person, method, str(planned), period)
+    event = {"kind": "insider", "market": market, "symbol": f"{code}.{market}",
             "name": _pick(row, "公司名稱", "CompanyName"),
-            "event_key": _hash(*key),
+            "event_key": _hash(*key, transferee) if transferee else _hash(*key),
             "revision": _hash(str(holding), str(after), str(trust), transferee),
             "published": day, "role": role, "person": person, "method": method,
             "planned_shares": planned, "trust_shares": trust, "holding_shares": holding,
             "after_shares": after, "period": period, "transferee": _pick(row, "受讓人"),
             "daily_max": _shares(_pick(row, "每日於盤中交易最大得轉讓股數"))}
+    if transferee:
+        event["legacy_key"] = _hash(*key)  # Key used before 2026-12-18: such events were already sent.
+    return event
 
 
 PARSERS = {"material": parse_material, "insider": parse_insider}
@@ -201,10 +204,10 @@ RETRY_DELAYS = (3, 10)
 
 def _retryable(exc):
     import requests
-    if not isinstance(exc, requests.RequestException):
-        return False
+    if isinstance(exc, (requests.Timeout, requests.ConnectionError, requests.exceptions.ChunkedEncodingError)):
+        return True
     status = getattr(getattr(exc, "response", None), "status_code", None)
-    return status is None or status >= 500 or status == 429
+    return isinstance(exc, requests.HTTPError) and status is not None and (status >= 500 or status == 429)
 
 
 def _load(url, *, fetch=None, sleep=time.sleep):
@@ -256,18 +259,23 @@ def ingest(events, recipients=None, *, baseline=False):
     recipients = recipients or {}
     fresh = []
     # Two rows with one key in the same answer would overwrite each other's revision on every run.
-    events = list({e["event_key"]: e for e in events}.values())
+    # Keep the same one whatever the row order (highest revision), so it cannot flip between runs.
+    events = list({e["event_key"]: e for e in sorted(events, key=lambda e: e["revision"])}.values())
     with Session.begin() as s:
         for e in events:
             row = s.scalar(select(DisclosureEvent).where(DisclosureEvent.kind == e["kind"],
                                                          DisclosureEvent.event_key == e["event_key"]))
+            quiet = baseline
+            if row is None and e.get("legacy_key") and s.scalar(select(DisclosureEvent.id).where(
+                    DisclosureEvent.kind == e["kind"], DisclosureEvent.event_key == e["legacy_key"])):
+                quiet = True  # Stored and sent under the old key: record it under the new key silently.
             if row is None:
                 # The worker lease makes this the only writer; a duplicate key would abort the
                 # whole batch (retried next run) rather than half-commit it.
                 row = DisclosureEvent(kind=e["kind"], market=e["market"], symbol=e["symbol"],
                                       event_key=e["event_key"], revision=e["revision"],
                                       published=e["published"], payload=json.dumps(e, ensure_ascii=False),
-                                      baseline=int(baseline))
+                                      baseline=int(quiet))
                 s.add(row)
                 s.flush()
                 payload = e
@@ -278,7 +286,7 @@ def ingest(events, recipients=None, *, baseline=False):
                 row.updated_at = _utcnow()
             else:
                 continue
-            if baseline:
+            if quiet:
                 continue
             fresh.append(row.id)
             text = format_event(payload)

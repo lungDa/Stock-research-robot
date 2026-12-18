@@ -4,7 +4,7 @@ name: Material news and insider filings
 # successful run of each feed only records a baseline; after that, new notices
 # for stocks on a subscriber's watchlist are pushed to LINE once.
 # GitHub fires this cron only a few times a day, so one run polls every 15 min
-# for ~5 h 40 min and then dispatches this workflow again (on main only). A DB
+# for ~5 h 25 min and then dispatches this workflow again (on main only). A DB
 # lease keeps one loop alive: scheduled runs that find it exit within a minute,
 # and restart the chain if a hand-over was lost.
 on:
@@ -15,9 +15,13 @@ on:
         type: boolean
         default: false
       loop_minutes:
-        description: 'Minutes to keep polling (max 340; branches never hand over)'
+        description: 'Minutes to keep polling (max 325). On main the run still hands over when done; branches never do'
         type: string
-        default: '340'
+        default: '325'
+      handoff:
+        description: 'Set by the previous loop when it hands over (leave off)'
+        type: boolean
+        default: false
   schedule:
     - cron: '7,37 * * * *'
 permissions:
@@ -32,7 +36,8 @@ jobs:
       USER_TOKENS_JSON: ${{ secrets.USER_TOKENS_JSON }}
       LINE_CHANNEL_ACCESS_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
       MODE: ${{ inputs.dry_run && '--dry-run' || '--loop' }}
-      LOOP_MINUTES: ${{ inputs.loop_minutes || '340' }}
+      LOOP_MINUTES: ${{ inputs.loop_minutes || '325' }}
+      HANDOFF: ${{ inputs.handoff && 'true' || '' }}
       PYTHONUNBUFFERED: '1'   # show each pass in the log as it happens
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

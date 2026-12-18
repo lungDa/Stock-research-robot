@@ -292,7 +292,7 @@ def test_loop_exits_when_another_loop_holds_the_lease():
     assert out == {"status": "loop_running"} and not log["released"]
 
 
-def test_loop_stops_without_relay_on_maintenance_or_lost_lease():
+def test_loop_stops_on_maintenance_or_lost_lease():
     clock = Clock(0)
     lease, _ = fake_lease()
     out = job.loop(seconds=3600, relay=True, env={}, clock=clock, sleep=clock.sleep,
@@ -300,10 +300,12 @@ def test_loop_stops_without_relay_on_maintenance_or_lost_lease():
                    maintenance=lambda: True, lease=lease, state=fresh_state(clock))
     assert out["status"] == "maintenance" and out["passes"] == 0 and not out.get("failed")
     lease, log = fake_lease(lose_after=1)
+    sent = []
     out = job.loop(seconds=3600, relay=True, env={}, clock=clock, sleep=clock.sleep,
-                   once=lambda: {"status": "finished"}, send=lambda *a: pytest.fail("no relay"),
+                   once=lambda: {"status": "finished"}, send=lambda *a: sent.append(a),
                    maintenance=lambda: False, lease=lease, state=fresh_state(clock))
-    assert out["status"] == "lease_lost" and out["passes"] == 1 and log["released"]
+    # Still hands over: if nobody holds the lease the chain goes on; if someone does, the new run exits.
+    assert out["status"] == "lease_lost" and out["passes"] == 1 and log["released"] and len(sent) == 1
 
 
 def test_loop_survives_failing_passes_but_flags_stale_feeds_and_failed_relay():
@@ -364,3 +366,143 @@ def test_loop_rides_out_a_database_blip_while_waiting():
                    lease=(lambda k, s: "me", renew, lambda k, o: (_ for _ in ()).throw(RuntimeError("down"))),
                    state=fresh_state(clock))
     assert len(passes) == 2 and out["status"] == "done"
+
+
+def test_load_does_not_retry_bad_urls_or_client_errors():
+    import requests
+    waits = []
+    with pytest.raises(requests.exceptions.InvalidURL):
+        d._load("u", fetch=lambda url, **kw: (_ for _ in ()).throw(requests.exceptions.InvalidURL("x")),
+                sleep=waits.append)
+    calls = []
+
+    def limited(url, **kw):
+        calls.append(1)
+        if len(calls) == 1:
+            raise requests.HTTPError(response=type("R", (), {"status_code": 429})())
+        raise requests.exceptions.ChunkedEncodingError("cut")
+    with pytest.raises(requests.exceptions.ChunkedEncodingError):
+        d._load("u", fetch=limited, sleep=waits.append)
+    assert waits == [3, 10] and len(calls) == 3
+
+
+def test_handoff_run_waits_for_a_lease_the_old_run_could_not_release():
+    clock = Clock(7 * 60)
+    tries = {"n": 0}
+
+    def acquire(key, seconds):
+        tries["n"] += 1
+        return "me" if tries["n"] >= 4 else None
+    lease = (acquire, lambda k, o, s: True, lambda k, o: None)
+    out = job.loop(seconds=1800, relay=False, handoff=True, env={}, clock=clock, sleep=clock.sleep,
+                   once=lambda: {"status": "finished"}, maintenance=lambda: False, lease=lease,
+                   state=fresh_state(clock))
+    assert tries["n"] == 4 and out["status"] == "done"
+    # A plain scheduled run does not wait.
+    tries["n"] = -100
+    out = job.loop(seconds=1800, relay=False, handoff=False, env={}, clock=clock, sleep=clock.sleep,
+                   once=lambda: pytest.fail("no poll"), maintenance=lambda: False, lease=lease)
+    assert out == {"status": "loop_running"} and tries["n"] == -99
+    # A hand-over run gives up after HANDOFF_WAIT.
+    clock2 = Clock(0)
+    out = job.loop(seconds=1800, relay=False, handoff=True, env={}, clock=clock2, sleep=clock2.sleep,
+                   once=lambda: pytest.fail("no poll"), maintenance=lambda: False,
+                   lease=(lambda k, s: None, None, None))
+    assert out == {"status": "loop_running"} and job.HANDOFF_WAIT <= clock2() <= job.HANDOFF_WAIT + 60
+
+
+def test_release_is_retried_and_reported():
+    clock = Clock(7 * 60)
+    calls = {"n": 0}
+
+    def release(key, owner):
+        calls["n"] += 1
+        raise RuntimeError("db down")
+    out = job.loop(seconds=0, relay=False, env={}, clock=clock, sleep=clock.sleep,
+                   once=lambda: {"status": "finished"}, maintenance=lambda: False,
+                   lease=(lambda k, s: "me", lambda k, o, s: True, release), state=fresh_state(clock))
+    assert calls["n"] == 3 and out["released"] is False
+
+
+def test_an_hour_of_crashes_or_failed_line_sends_fails_the_run():
+    clock = Clock(7 * 60)
+    lease, _ = fake_lease()
+    out = job.loop(seconds=3600, relay=False, env={}, clock=clock, sleep=clock.sleep,
+                   once=lambda: {"status": "partial", "failed": 2}, maintenance=lambda: False, lease=lease,
+                   state=fresh_state(clock))
+    assert out["worst_bad_streak"] == 4 and out["failed"]
+    seq = iter([{"status": "error"}] * 3 + [{"status": "finished"}])
+    out = job.loop(seconds=3600, relay=False, env={}, clock=clock, sleep=clock.sleep, once=lambda: next(seq),
+                   maintenance=lambda: False, lease=fake_lease()[0], state=fresh_state(clock))
+    assert out["worst_bad_streak"] == 3 and not out.get("failed")
+
+
+def test_a_feed_stale_in_the_middle_still_fails_the_run():
+    clock = Clock(7 * 60)
+    states = iter([0, 0] + [None] * 10)
+
+    def state(kind, market):
+        v = next(states, None)
+        return {"last_success_at": v if v is not None else clock()}
+    clock.now = 4 * 3600 + 7 * 60
+    out = job.loop(seconds=1800, relay=False, env={}, clock=clock, sleep=clock.sleep,
+                   once=lambda: {"status": "finished"}, maintenance=lambda: False, lease=fake_lease()[0],
+                   state=state)
+    assert out["stale"] == ["material:TW", "material:TWO"] and out["failed"]
+
+
+def test_unconfirmed_lease_stops_before_it_could_have_lapsed():
+    clock = Clock(7 * 60)
+
+    def renew(key, owner, seconds):
+        raise RuntimeError("db down")
+    passes = []
+    out = job.loop(seconds=5 * 3600, relay=False, env={}, clock=clock, sleep=clock.sleep,
+                   once=lambda: passes.append(1) or {"status": "finished"}, maintenance=lambda: False,
+                   lease=(lambda k, s: "me", renew, lambda k, o: None), state=fresh_state(clock))
+    assert out["status"] == "lease_lost" and len(passes) <= 2
+
+
+def test_relay_failure_reports_only_the_http_status():
+    clock = Clock(7 * 60)
+    out = job.loop(seconds=0, relay=True, env={}, clock=clock, sleep=clock.sleep,
+                   once=lambda: {"status": "finished"}, maintenance=lambda: False, lease=fake_lease()[0],
+                   send=lambda *a: (_ for _ in ()).throw(job.DispatchError(403)), state=fresh_state(clock))
+    assert out["relay_error"] == "http_403" and out["failed"]
+
+
+def test_main_uses_a_separate_lease_and_no_relay_off_main(monkeypatch):
+    seen = {}
+    monkeypatch.setattr(job, "loop", lambda **kw: seen.update(kw) or {"status": "done"})
+    monkeypatch.setenv("GITHUB_REF", "refs/heads/claude/x")
+    monkeypatch.setenv("HANDOFF", "true")
+    monkeypatch.setenv("LOOP_MINUTES", "999")
+    job.main(["x", "--loop"])
+    assert seen == {"seconds": job.LOOP_SECONDS, "relay": False, "key": job.TEST_LOOP_KEY, "handoff": False}
+    monkeypatch.setenv("GITHUB_REF", "refs/heads/main")
+    monkeypatch.setenv("LOOP_MINUTES", "20")
+    job.main(["x", "--loop"])
+    assert seen == {"seconds": 1200, "relay": True, "key": job.LOOP_KEY, "handoff": True}
+    monkeypatch.setenv("LOOP_MINUTES", "-1")
+    with pytest.raises(SystemExit):
+        job.main(["x", "--loop"])
+
+
+def test_gift_events_already_sent_under_the_old_key_are_not_sent_again():
+    gift = {**INSIDER_TW, "預定轉讓方式及股數-轉讓方式": "贈與", "預定轉讓方式及股數-轉讓股數": "",
+            "預定轉讓總股數-自有持股": "150000", "受讓人": "丙", "目前持有股數-自有持股": "10572254"}
+    e = d.parse_insider(gift, "TW")
+    old = {**e, "event_key": e["legacy_key"]}
+    old.pop("legacy_key")
+    assert len(d.ingest([old], {"Ualice": {"3535.TW"}})) == 1
+    assert d.ingest([e], {"Ualice": {"3535.TW"}}) == []
+    with d.Session() as s:
+        rows = s.scalars(d.select(d.DisclosureDelivery).where(d.DisclosureDelivery.user == "Ualice")).all()
+        assert len(rows) == 1
+
+
+def test_same_key_duplicates_keep_one_whatever_the_order():
+    e = d.parse_insider(INSIDER_TW, "TW")
+    twin = {**e, "revision": "zzz"}
+    assert len(d.ingest([e, twin])) == 1
+    assert d.ingest([twin, e]) == [] and d.ingest([e, twin]) == []

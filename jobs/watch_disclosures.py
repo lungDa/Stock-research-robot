@@ -20,6 +20,7 @@ from app.services.accounts import can_use_personal
 from app.services.watchlist import subscribed, watches
 
 QUOTA_RESERVE = 25
+WORKER_LEASE = 20 * 60  # Four feeds with retries can take ~10 min before LINE sends start.
 
 
 def recipients():
@@ -28,7 +29,7 @@ def recipients():
 
 def run(*, dry_run=False, loader=None, push=None, quota=None):
     init_db()
-    with leased("disclosures:worker", 600) as owned:
+    with leased("disclosures:worker", WORKER_LEASE) as owned:
         if not owned:
             return {"status": "busy"}
         audience = {} if dry_run else recipients()
@@ -73,11 +74,15 @@ def run(*, dry_run=False, loader=None, push=None, quota=None):
 
 
 LOOP_KEY = "disclosures:loop"
+TEST_LOOP_KEY = "disclosures:loop:branch"  # Branch test runs never block the main chain.
 LOOP_LEASE = 30 * 60               # Renewed at every pass and while waiting.
+SAFE_UNCONFIRMED = LOOP_LEASE - 5 * 60  # Without a confirmed renewal this long, stop polling.
 INTERVAL = 15 * 60
 OFFSET = 7 * 60                    # Passes at :07, :22, :37, :52.
-LOOP_SECONDS = 5 * 3600 + 40 * 60  # The job allows 6 h; leave room for setup and the last pass.
+LOOP_SECONDS = 5 * 3600 + 25 * 60  # The job allows 355 min: keep room for setup, the last pass and hand-over.
+HANDOFF_WAIT = LOOP_LEASE + 5 * 60  # A hand-over run waits this long for a lease the old run failed to release.
 STALE = 3 * 3600                   # A feed without success this long fails the run.
+BAD_STREAK = 4                     # Consecutive passes with a crash or failed LINE sends (1 h) fail the run.
 SELF = "disclosures.yml"
 
 
@@ -103,6 +108,12 @@ def maintenance_on():
     return value.get("enabled") is True
 
 
+class DispatchError(RuntimeError):
+    def __init__(self, status):
+        super().__init__(f"http_{status}")
+        self.status = status
+
+
 def dispatch(workflow, env):  # pragma: no cover - calls GitHub
     import requests
     token = env.get("GITHUB_TOKEN", "").strip()
@@ -110,35 +121,54 @@ def dispatch(workflow, env):  # pragma: no cover - calls GitHub
     if not token or not repo:
         raise RuntimeError("not_configured")
     reply = requests.post(f"https://api.github.com/repos/{repo}/actions/workflows/{workflow}/dispatches",
-                          json={"ref": "main"}, timeout=(5, 15),
+                          json={"ref": "main", "inputs": {"handoff": "true"}}, timeout=(5, 15),
                           headers={"Authorization": "Bearer " + token, "Accept": "application/vnd.github+json",
                                    "X-GitHub-Api-Version": "2022-11-28"})
     if reply.status_code != 204:
-        raise RuntimeError(f"http_{reply.status_code}")
+        raise DispatchError(reply.status_code)
 
 
-def loop(*, seconds=LOOP_SECONDS, relay=False, env=None, clock=time.time, sleep=time.sleep,
-         once=None, send=dispatch, maintenance=maintenance_on, lease=None, state=None):
-    """Poll every INTERVAL until ``seconds`` pass, then hand over to a fresh run when ``relay``."""
+def _bad(outcome):
+    return outcome.get("status") == "error" or bool(outcome.get("failed"))
+
+
+def loop(*, seconds=LOOP_SECONDS, relay=False, handoff=False, key=LOOP_KEY, env=None, clock=time.time,
+         sleep=time.sleep, once=None, send=dispatch, maintenance=maintenance_on, lease=None, state=None):
+    """Poll every INTERVAL until ``seconds`` pass, then hand over to a fresh run when ``relay``.
+
+    ``handoff`` marks a run dispatched by the previous loop: if that loop could not release its
+    lease, wait for it to lapse instead of exiting, so the chain does not break.
+    """
     from app import db
     env = os.environ if env is None else env
     once = once or run
     acquire, renew, release = lease or (db.acquire_lease, db.renew_lease, db.release_lease)
+    started = clock()                  # Counted from job start, so a hand-over wait is inside the budget.
+    deadline = started + seconds
     init_db()
-    owner = acquire(LOOP_KEY, LOOP_LEASE)
+    owner = acquire(key, LOOP_LEASE)
+    while not owner and handoff and clock() - started < HANDOFF_WAIT:
+        sleep(60)
+        owner = acquire(key, LOOP_LEASE)
     if not owner:
         result = {"status": "loop_running"}
         print(result)
         return result
-    started = clock()
-    deadline = started + seconds
-    passes, partial, stop = 0, 0, ""
+    passes = partial = streak = worst_streak = 0
+    stop, stale_seen = "", set()
+    confirmed = clock()
 
     def still_ours():
+        nonlocal confirmed
         try:
-            return renew(LOOP_KEY, owner, LOOP_LEASE)
+            ok = renew(key, owner, LOOP_LEASE)
         except Exception:
-            return True  # A DB blip: keep going; a lapsed lease shows up as False once it is back.
+            # A DB blip: keep going while the lease cannot have lapsed yet.
+            return clock() - confirmed < SAFE_UNCONFIRMED
+        if ok:
+            confirmed = clock()
+        return ok
+
     try:
         while True:
             try:
@@ -151,6 +181,12 @@ def loop(*, seconds=LOOP_SECONDS, relay=False, env=None, clock=time.time, sleep=
                 print(outcome)
             passes += 1
             partial += outcome.get("status") != "finished"
+            streak = streak + 1 if _bad(outcome) else 0
+            worst_streak = max(worst_streak, streak)
+            try:
+                stale_seen.update(stale_feeds(clock(), state))
+            except Exception:
+                pass
             slot = next_slot(clock())
             if slot >= deadline:
                 break
@@ -164,29 +200,41 @@ def loop(*, seconds=LOOP_SECONDS, relay=False, env=None, clock=time.time, sleep=
             if not still_ours():
                 stop = "lease_lost"
                 break
+        # Health snapshot before letting a new run in: it could change the feed state.
+        if stop != "maintenance":
+            try:
+                stale_seen.update(stale_feeds(clock(), state))
+            except Exception:
+                stale_seen.add("unknown")
     finally:
-        try:
-            release(LOOP_KEY, owner)
-        except Exception:
-            pass  # It expires on its own within LOOP_LEASE.
-    relayed = False
-    if relay and not stop:
+        released = False
+        for attempt in range(3):
+            try:
+                release(key, owner)
+                released = True
+                break
+            except Exception:
+                if attempt < 2:
+                    sleep(5 * 3 ** attempt)
+    relayed, relay_error = False, ""
+    if relay and stop != "maintenance":
+        # Hand over even after a lost lease or bad health: the next run sorts out who owns the loop.
         for attempt in range(3):
             try:
                 send(SELF, env)
                 relayed = True
                 break
-            except Exception:
+            except Exception as exc:
+                relay_error = f"http_{exc.status}" if isinstance(exc, DispatchError) else type(exc).__name__
                 if attempt < 2:
                     sleep(5 * 4 ** attempt)
-    try:
-        stale = [] if stop == "maintenance" else stale_feeds(clock(), state)
-    except Exception:
-        stale = ["unknown"]
     result = {"status": stop or "done", "passes": passes, "partial_passes": partial,
-              "minutes": int((clock() - started) // 60), "relayed": relayed, "stale": stale}
+              "worst_bad_streak": worst_streak, "minutes": int((clock() - started) // 60),
+              "released": released, "relayed": relayed, "stale": sorted(stale_seen)}
+    if relay_error and not relayed:
+        result["relay_error"] = relay_error
     print(result)
-    if (relay and not stop and not relayed) or stale:
+    if (relay and stop != "maintenance" and not relayed) or stale_seen or worst_streak >= BAD_STREAK:
         result["failed"] = True
     return result
 
@@ -195,8 +243,12 @@ def main(argv):
     if "--loop" in argv:
         try:
             minutes = int(os.getenv("LOOP_MINUTES") or LOOP_SECONDS // 60)
-            minutes = max(0, min(minutes, LOOP_SECONDS // 60))
-            outcome = loop(seconds=minutes * 60, relay=os.getenv("GITHUB_REF") == "refs/heads/main")
+            if minutes < 0:
+                raise ValueError("negative minutes")
+            minutes = min(minutes, LOOP_SECONDS // 60)
+            on_main = os.getenv("GITHUB_REF") == "refs/heads/main"
+            outcome = loop(seconds=minutes * 60, relay=on_main, key=LOOP_KEY if on_main else TEST_LOOP_KEY,
+                           handoff=on_main and os.getenv("HANDOFF") == "true")
         except Exception as exc:
             print({"status": "error", "error": type(exc).__name__})
             raise SystemExit(1) from None
