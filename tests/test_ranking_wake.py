@@ -325,3 +325,18 @@ def test_unknown_status_of_our_run_keeps_waiting_despite_other_failures():
     fake.on_send = lambda f, wf, inputs: f.result('evening', 'failed', delay=60)
     fake.chain()
     assert [w[0] for w in fake.workers()][:2] == ['19:30:00', '20:00:00']
+
+
+def test_slot_that_starts_during_db_calls_goes_first():
+    fake = Fake(at(19, 29, 59))
+    fake.store[f'ranking:wake:last:{DAY}:morning'] = {'at': at(19, 18).timestamp(), 'run_id': 3, 'accepted': True}
+    fake.run_done = True
+    plain = fake.reserve
+
+    def slow_reserve(key, cap):
+        fake.sleep(3)
+        return plain(key, cap)
+    fake.reserve = slow_reserve
+    fake.on_send = succeed
+    fake.run()
+    assert fake.workers()[0] == ('19:30:05', 'evening')

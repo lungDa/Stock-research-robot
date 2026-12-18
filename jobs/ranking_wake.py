@@ -213,13 +213,18 @@ def run(env=None, *, clock=time.time, sleep=time.sleep, session=None, read=None,
         state['owner'] = None
         return result('lease_lost')
 
-    def start_worker(slot):
+    def slot_started_since(moment):
+        return any(moment < start_of[s] <= clock() for s, _ in SLOTS)
+
+    def start_worker(slot, moment):
         """One POST for one slot (the main loop paces retries, so a later slot is never
         held up here). Returns None to go on, or a result to stop with."""
         if not renewed():
             return lost()  # Another waiter may hold the lease now: never dispatch for it.
         if not reserve(cap_key(slot), RETRY_CAP):
             return None
+        if slot_started_since(moment):
+            return None  # Another slot began during these DB calls: it goes first (one cap unit unused).
         mark, run_id = clock(), None
         try:
             run_id = send(WORKER, {'slot': slot, 'catch_up': 'true', 'send': 'true'}, env)
@@ -269,11 +274,11 @@ def run(env=None, *, clock=time.time, sleep=time.sleep, session=None, read=None,
             acted = False
             for slot in open_slots:
                 when = ready_at(slot)
-                if any(moment < start_of[s] <= clock() for s, _ in SLOTS):
+                if slot_started_since(moment):
                     acted = True  # A slot started while checking: plan again so it goes first.
                     break
                 if when <= clock():
-                    stop = start_worker(slot)
+                    stop = start_worker(slot, moment)
                     if stop is not None:
                         return stop
                     acted = True
