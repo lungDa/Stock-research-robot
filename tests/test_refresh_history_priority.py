@@ -240,3 +240,32 @@ def test_rebuild_reports_why_nothing_changed():
     assert job._rebuild('9990.TW') == 'no_quote'
     put('quote:9990.TW', {'symbol': '9990.TW', 'date': '2026-12-14', 'price': 1.0})
     assert job._rebuild('9990.TW') == 'months_incomplete'
+
+
+def test_real_rebuild_keeps_a_close_conflict_pending_until_it_clears(monkeypatch):
+    """Real _rebuild: a month close that disagrees with the quote's close is
+    not a finished rebuild; once the month agrees, the run finishes."""
+    import time
+    from app.db import get, put
+    from app.services.data_queue import enqueue
+    enqueue('9989.TW')
+    today = job.datetime.now(job.ZoneInfo('Asia/Taipei')).date()
+    plan = job.months(today)
+    now = time.time()
+    monkeypatch.setattr(job, 'expected_last_rows', lambda plan_, latest, read: {})
+    day = plan[0].isoformat()
+    def seed(close):
+        for first in plan:
+            dates = [day] if first == plan[0] else [first.isoformat()]
+            put(f'official:month:TW:9989:{first:%Y%m}',
+                {'at': time.time(), 'data': [{'date': d, 'close': close, 'volume': 1000.0} for d in dates]})
+    seed(10.0)
+    put('quote:9989.TW', {'symbol': '9989.TW', 'date': day, 'price': 11.0, 'history_cache_stamp': 0})
+    put('history:state:9989.TW', {'rebuild': True, 'state': 'partial', 'next_attempt': 0})
+    assert job._rebuild('9989.TW') == 'close_conflict'
+    result = job.run()
+    assert result['rebuild_outcomes'] == {'close_conflict': 1} and result['state'] == 'partial'
+    assert get('history:state:9989.TW')['rebuild'] is True
+    put('quote:9989.TW', {'symbol': '9989.TW', 'date': day, 'price': 10.0, 'history_cache_stamp': now + 3600})
+    result = job.run()
+    assert result['rebuild_outcomes'] == {'up_to_date': 1} and result['state'] == 'finished'

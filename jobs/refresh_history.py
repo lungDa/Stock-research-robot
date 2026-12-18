@@ -89,7 +89,9 @@ def _rebuild(symbol):
     """Rebuild the cached quote's technicals from the month caches.
 
     Returns rebuilt, up_to_date, quote_behind (the quote's own refresh reads
-    the months later), months_incomplete (months still to fetch) or no_quote."""
+    the months later) or no_quote, which end the job for this symbol; or
+    months_incomplete, months_behind_quote, no_history_rows, close_conflict
+    or not_rebuilt, which keep it pending (the run stays partial)."""
     from app.providers.taiwan_official import refresh_cached_history
     from app.providers.fundamentals import attach
     from app.services.analysis import enrich
@@ -103,7 +105,16 @@ def _rebuild(symbol):
     records=get_many([f'official:month:{market}:{code}:{first:%Y%m}' for first in months(today)])
     if len(records)<len(months(today)) or not all(records.values()):return 'months_incomplete'
     if max(r.get('at',0) for r in records.values())<=cached_quote.get('history_cache_stamp',0):return 'up_to_date'
-    return 'quote_behind'
+    day=cached_quote.get('date','')
+    every=[r for record in records.values() for r in record.get('data',[]) if isinstance(r,dict)]
+    upto=[r for r in every if r.get('date','')<=day]
+    if not upto:return 'no_history_rows'
+    latest=max(upto,key=lambda r:r['date'])
+    if latest['date']==day and latest.get('close')!=cached_quote.get('price'):return 'close_conflict'
+    if latest['date']<day:return 'months_behind_quote'
+    # The month rows are newer than the quote: its own refresh reads them.
+    if any(r.get('date','')>day for r in every):return 'quote_behind'
+    return 'not_rebuilt'
 
 
 def _has(rows, day):
@@ -215,8 +226,7 @@ def run():
             if late(15):break   # the persisted flag lets the next run resume
             outcome=_rebuild(symbol);outcomes[outcome]=outcomes.get(outcome,0)+1
             if outcome=='rebuilt':rebuilt+=1
-            # months_incomplete keeps the flag: those months are still work.
-            if outcome!='months_incomplete':
+            if outcome in ('rebuilt','up_to_date','quote_behind','no_quote',None):
                 states['history:state:'+symbol]={**state(symbol),'rebuild':False}
                 put('history:state:'+symbol,states['history:state:'+symbol])
         rebuild_pending=sum(1 for s in rebuild if state(s).get('rebuild'))
