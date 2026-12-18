@@ -61,13 +61,6 @@ CONFIRMED = frozenset({"regular_qty_unit_lots"})  # Yuanta sample: APCode 0 Orde
 ODD_APCODES = (4, 99)          # 盤中零股 is reported as 4 or 99
 DAY_LIMIT_CODES = ("over_orders_per_day", "over_notional_per_day")  # Tomorrow is a new day.
 TERMINAL_STATUS = (10, 24, 25, 30)  # failed, expired, price-stabilisation expired, cancelled
-# Orders confirmed before cards stored buy_rule carry no field. PR #119 (re-place unfilled buys)
-# went live on Render at 2026-12-17T07:57:54Z, but a card page loaded before that keeps its old
-# text ("buy on the session only") and its old JavaScript: its session token lasts 600 s, a
-# preview's confirmation 300 s more. So anything signed before deploy + 60 s (instance switch)
-# + 600 s + 300 s, rounded up to 08:15:00Z, may have been confirmed on the old text and keeps the
-# session-only rule. A wrong guess here only means fewer orders. created_at is signed.
-LEGACY_CUTOFF = 1_797_495_300      # 2026-12-17T08:15:00Z
 FINAL = frozenset(ledger.FINAL_STATES)
 SELL_LIMITS = so.OrderLimits(max_shares_per_order=999_000, max_notional_per_order=Decimal("1000000000"),
                              max_orders_per_day=200, max_notional_per_day=Decimal("100000000000"))
@@ -179,15 +172,13 @@ def buy_rule(row, intent):
 
     BUY_RULE_UNTIL_FILLED: unfilled shares are placed again every session. BUY_RULE_SESSION_DAY:
     the order's session only (09:00-13:20); unfilled at that close, the buying ends. A field that
-    is present but not a known name (null included) is None: the caller freezes."""
-    if "buy_rule" in intent:
-        rule = intent["buy_rule"]
-        return rule if isinstance(rule, str) and rule in BUY_RULES else None
-    try:
-        created = int(row.created_at)
-    except (TypeError, ValueError):
-        return None
-    return BUY_RULE_SESSION_DAY if created < LEGACY_CUTOFF else BUY_RULE_UNTIL_FILLED
+    is present but not a known name (null included) is None: the caller freezes. Orders signed
+    before cards stored the field cannot prove which card text the owner saw, so they keep the
+    session-only rule (owner's choice, 2026-12-18): never more buying than certainly confirmed."""
+    if "buy_rule" not in intent:
+        return BUY_RULE_SESSION_DAY
+    rule = intent["buy_rule"]
+    return rule if isinstance(rule, str) and rule in BUY_RULES else None
 
 
 def buy_left(intent, orders, rule, today=None):
@@ -425,8 +416,8 @@ class Executor:
                     # settled as "active" by a newer executor): end it, send nothing.
                     if ledger.move_intent(row, state="done", reason="not_filled"):
                         self.notice(row, f"{row.id}:legacy_end",
-                                    f"{intent['symbol']} 買單在買進日 {session} 沒有成交；這筆是依「只在買進日掛買單」"
-                                    "的規則確認的，不會續掛，已結束。需要的話請重新下單。")
+                                    f"{intent['symbol']} 買單在買進日 {session} 沒有成交；這筆是系統更新前建立的委託，"
+                                    "沒有記錄續掛規則，所以不續掛，已結束。需要的話請重新下單。")
                     return
             if not window:
                 return
@@ -990,7 +981,7 @@ class Executor:
         elif bought == 0 and rule == BUY_RULE_SESSION_DAY:
             sent_any = [o for o in buys if o.state != "rejected"]
             values.update(state="done", reason="not_filled" if sent_any else "not_sent")
-            text = (f"{intent['symbol']} 買單今天沒有成交，這筆已結束。" if sent_any
+            text = (f"{intent['symbol']} 買單今天沒有成交，這筆只在買進日掛買單，已結束。" if sent_any
                     else f"{intent['symbol']} 今天沒有送出買單，這筆已結束，請重新下單。")
         elif bought == 0:
             values["state"] = "active"
