@@ -11,6 +11,7 @@ revision changes. LINE delivery rows are unique per user and revision.
 import hashlib
 import json
 import re
+import time
 import unicodedata
 import uuid
 from datetime import datetime, timezone
@@ -169,14 +170,22 @@ def parse_insider(row, market):
     trust = _shares(_pick(row, "預定轉讓總股數-保留運用決定權信託股數"))
     if planned is None:
         return None
-    return {"kind": "insider", "market": market, "symbol": f"{code}.{market}",
+    transferee = _pick(row, "受讓人")
+    # One gift filing can list several transferees with the same shares and period; without the
+    # transferee they shared a key and flipped its revision every run (a "revised" push each time).
+    # Rows without a transferee keep their old key, so stored events are not re-sent.
+    key = ("insider", market, code, day, role, person, method, str(planned), period)
+    event = {"kind": "insider", "market": market, "symbol": f"{code}.{market}",
             "name": _pick(row, "公司名稱", "CompanyName"),
-            "event_key": _hash("insider", market, code, day, role, person, method, str(planned), period),
-            "revision": _hash(str(holding), str(after), str(trust), _pick(row, "受讓人")),
+            "event_key": _hash(*key, transferee) if transferee else _hash(*key),
+            "revision": _hash(str(holding), str(after), str(trust), transferee),
             "published": day, "role": role, "person": person, "method": method,
             "planned_shares": planned, "trust_shares": trust, "holding_shares": holding,
             "after_shares": after, "period": period, "transferee": _pick(row, "受讓人"),
             "daily_max": _shares(_pick(row, "每日於盤中交易最大得轉讓股數"))}
+    if transferee:
+        event["legacy_key"] = _hash(*key)  # Key used before 2026-12-18: such events were already sent.
+    return event
 
 
 PARSERS = {"material": parse_material, "insider": parse_insider}
@@ -186,10 +195,32 @@ PLACEHOLDER_KEYS = {"material": ("Date", "SecuritiesCompanyCode", "發言日期"
                     "insider": ("Date", "SecuritiesCompanyCode", "姓名", "預定轉讓方式及股數-轉讓股數")}
 
 
-def _load(url):
+# TPEx often takes more than 2 s to send its first byte to GitHub's US runners, so a short read
+# timeout failed most runs. Network errors and 5xx/429 are retried; a bad body is not.
+LOAD_SECONDS = 45
+LOAD_TIMEOUT = (5, 20)
+RETRY_DELAYS = (3, 10)
+
+
+def _retryable(exc):
+    import requests
+    if isinstance(exc, (requests.Timeout, requests.ConnectionError, requests.exceptions.ChunkedEncodingError)):
+        return True
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    return isinstance(exc, requests.HTTPError) and status is not None and (status >= 500 or status == 429)
+
+
+def _load(url, *, fetch=None, sleep=time.sleep):
     """Whole-document JSON with a size cap: a truncated body fails to parse instead of looking empty."""
-    from app.providers.bounded_http import fetch_json
-    return fetch_json(url, max_bytes=MAX_BYTES, seconds=20)
+    if fetch is None:
+        from app.providers.bounded_http import fetch_json as fetch
+    for attempt in range(len(RETRY_DELAYS) + 1):
+        try:
+            return fetch(url, max_bytes=MAX_BYTES, seconds=LOAD_SECONDS, socket_timeout=LOAD_TIMEOUT)
+        except Exception as exc:
+            if attempt == len(RETRY_DELAYS) or not _retryable(exc):
+                raise
+            sleep(RETRY_DELAYS[attempt])
 
 
 def _is_placeholder(rows, kind):
@@ -227,17 +258,27 @@ def ingest(events, recipients=None, *, baseline=False):
     """
     recipients = recipients or {}
     fresh = []
+    # Two rows with one key in the same answer would overwrite each other's revision on every run.
+    # Keep the same one whatever the row order (highest revision), so it cannot flip between runs.
+    events = list({e["event_key"]: e for e in sorted(events, key=lambda e: e["revision"])}.values())
     with Session.begin() as s:
         for e in events:
             row = s.scalar(select(DisclosureEvent).where(DisclosureEvent.kind == e["kind"],
                                                          DisclosureEvent.event_key == e["event_key"]))
+            quiet = baseline
+            if row is None and e.get("legacy_key"):
+                legacy = s.scalar(select(DisclosureEvent.revision).where(
+                    DisclosureEvent.kind == e["kind"], DisclosureEvent.event_key == e["legacy_key"]))
+                # Stored (and sent) under the old key with this very content (the revision includes the
+                # transferee): move it over silently. Another transferee or corrected numbers are still sent.
+                quiet = quiet or legacy == e["revision"]
             if row is None:
                 # The worker lease makes this the only writer; a duplicate key would abort the
                 # whole batch (retried next run) rather than half-commit it.
                 row = DisclosureEvent(kind=e["kind"], market=e["market"], symbol=e["symbol"],
                                       event_key=e["event_key"], revision=e["revision"],
                                       published=e["published"], payload=json.dumps(e, ensure_ascii=False),
-                                      baseline=int(baseline))
+                                      baseline=int(quiet))
                 s.add(row)
                 s.flush()
                 payload = e
@@ -248,7 +289,7 @@ def ingest(events, recipients=None, *, baseline=False):
                 row.updated_at = _utcnow()
             else:
                 continue
-            if baseline:
+            if quiet:
                 continue
             fresh.append(row.id)
             text = format_event(payload)
@@ -372,7 +413,7 @@ def _expire(ids):
             r.status = "expired"
 
 
-def send_pending(push, remaining, *, allowed=None, max_attempts=5, max_age_hours=48, now=None):
+def send_pending(push, remaining, *, allowed=None, max_attempts=5, max_age_hours=48, now=None, before_page=None):
     """Push each user's pending rows as cards (or text pages) with stable retry keys.
 
     A page gets its batch id (= LINE retry key) only when quota is confirmed and
@@ -453,6 +494,8 @@ def send_pending(push, remaining, *, allowed=None, max_attempts=5, max_age_hours
         for batch, ids, payload in pages:
             if remaining <= 5:
                 return result(stopped="line_quota")
+            if before_page:
+                before_page()  # The worker re-checks its lease; raising stops before this page.
             if batch is None:
                 batch = str(uuid.uuid4())
                 # Snapshot first: a crash before the rows are tagged leaves only an
