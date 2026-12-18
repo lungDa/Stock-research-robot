@@ -61,12 +61,14 @@ def test_cached_quote_routes_before_read(monkeypatch):
     from unittest.mock import Mock
     monkeypatch.setattr('app.services.stock_identity.load_catalogs', lambda read: CATALOGS)
     monkeypatch.setattr(service, 'shared_us_quote', lambda symbol: None)
-    read = Mock(return_value=None)
-    monkeypatch.setattr(service, 'get', read)
-    monkeypatch.setattr(service, 'prefer_tw_backup', lambda symbol, cached: cached)
+    read = Mock(return_value={})
+    monkeypatch.setattr(service, 'get_many', read)
+    monkeypatch.setattr(service, 'get', Mock(side_effect=AssertionError('single read')))
+    monkeypatch.setattr(service, 'prefer_tw_backup', lambda symbol, cached, read: cached)
     monkeypatch.setattr(service, 'mark_cached', lambda quote: quote)
     assert service.cached_quote('6488.TW') is None
-    read.assert_called_once_with('quote:6488.TWO')
+    read.assert_called_once_with(['quote:6488.TWO', 'twdaily:quote:6488.TWO',
+                                  'annual:feed:6488.TWO:TaiwanStockPrice'])
 
 
 def test_watchlist_legacy_aliases_and_user_isolation(monkeypatch):

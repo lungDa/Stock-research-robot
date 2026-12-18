@@ -1,3 +1,4 @@
+import pathlib
 import base64
 import json
 import os
@@ -64,7 +65,7 @@ def test_pfx_from_base64_is_private_and_removed():
     raw = b"\x30\x82binary-cert"
     with ys.pfx_from_env({"YUANTA_SPARK_PFX_B64": base64.b64encode(raw).decode()}) as path:
         assert os.path.isabs(path)
-        assert open(path, "rb").read() == raw
+        assert pathlib.Path(path).read_bytes() == raw
         assert os.stat(path).st_mode & 0o777 == 0o600
     assert not os.path.exists(path) and not os.path.exists(os.path.dirname(path))
     with pytest.raises(ys.SparkError):
@@ -421,7 +422,7 @@ def test_unpack_verifies_checksum_and_paths(tmp_path):
     digest = make_zip(shipped, [("pkg/YuantaSparkAPI.dll", b"dll"), ("pkg/libCGCGCrypt.so", b"crypto")])
     found = spark_unpack.unpack(str(shipped), digest, str(tmp_path / "out4"))
     alias = os.path.join(found, "libYuantaCGCrypt.so")
-    assert open(alias, "rb").read() == b"crypto" and not os.path.islink(alias)
+    assert pathlib.Path(alias).read_bytes() == b"crypto" and not os.path.islink(alias)
     with pytest.raises(ValueError, match="checksum"):
         spark_unpack.unpack(str(good), "0" * 64, str(tmp_path / "out2"))
     evil = tmp_path / "evil.zip"

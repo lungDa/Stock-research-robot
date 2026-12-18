@@ -329,6 +329,7 @@ def evaluate(data,c,rows=None,today=None,*,market_check=None):
         'market_usable':market_ok,'required_missing':required_missing,
         'checks':checks,'config_hash':config_hash(c),'reason':'；'.join(reasons+['規則分級，非報酬預測；分數僅計已知資料，缺資料不補零'])}
 
+@calendar_snapshot
 def rated(data,user,config=None,documents=None):
     if documents is None:
         from app.db import get_many

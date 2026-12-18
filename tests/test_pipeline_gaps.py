@@ -111,7 +111,7 @@ def test_history_replenishment_advances_past_current_month(monkeypatch):
     import jobs.refresh_history as job
     from app.services.data_queue import enqueue
     enqueue('2412.TW');calls=[]
-    today=job.datetime.now(job.ZoneInfo('Asia/Taipei')).date()
+    today=job.local_now().date()
     def load(code,market,first,today):
         calls.append(first)
         put(f'official:month:{market}:{code}:{first:%Y%m}',{'at':time.time(),'data':[]})

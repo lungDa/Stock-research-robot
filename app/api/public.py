@@ -6,6 +6,7 @@ from app.services.freshness import local_now,quote_due,mark_cached
 from app.services.research import cached_quote,research
 from app.services.stock_identity import resolve_input
 from app.services.multifactor import rated,rated_many
+from app.services.trading_calendar import calendar_snapshot_scope
 router=APIRouter(prefix='/public')
 from app.api.limits import quote_lock as lock
 
@@ -16,6 +17,13 @@ def reserve_refresh():
 
 @router.get('/quote/{symbol}')
 async def quote(symbol:str):
+    # One calendar read per request, shared by the worker threads and the
+    # quote_due() check that runs on the event loop.
+    with calendar_snapshot_scope():
+        return await _quote(symbol)
+
+
+async def _quote(symbol:str):
     try:
         symbol = await asyncio.to_thread(resolve_input, symbol)
         async with lock:

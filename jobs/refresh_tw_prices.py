@@ -10,7 +10,7 @@ from app.providers.tw_daily import parse
 from app.services.freshness import local_now
 from app.services.data_queue import requested,source_slot
 from app.services.accounts import member_users
-from app.services.watchlist import watches
+from app.services.watchlist import watched_symbols
 
 
 def run(symbols=None,max_requests=2):
@@ -22,7 +22,7 @@ def run(symbols=None,max_requests=2):
     with leased('annual:worker',180) as owned:
         if not owned:return {'state':'busy','tw_price_requests':0}
         if symbols is None:
-            symbols=list(requested())+[s for u in member_users() for s in watches(u)]+os.getenv('ANNUAL_SYMBOLS','').split(',')
+            symbols=list(requested())+watched_symbols(member_users())+os.getenv('ANNUAL_SYMBOLS','').split(',')
         from app.providers.market import normalize
         symbols=sorted({normalize(s) for s in symbols if s.strip()})
         symbols=[s for s in symbols if re.fullmatch(r'\d{4,6}[A-Z]?\.(TW|TWO)',s)]

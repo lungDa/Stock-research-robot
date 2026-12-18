@@ -9,7 +9,7 @@ from app.providers.annual_free import (FINMIND, SEC, TW_DATASETS, SEC_CONCEPTS,
                                       taiwan_rows, taiwan_fund_profile, sec_records, us_rows,TW_CASH_SCHEMA)
 from app.providers.market import normalize
 from app.services.accounts import member_users
-from app.services.watchlist import watches
+from app.services.watchlist import watched_symbols
 from app.services.freshness import local_now
 from app.providers.trailing import sec_period_records,us_trailing,taiwan_trailing,taiwan_eps_four_quarters
 PERIOD_SCHEMA=1
@@ -55,7 +55,7 @@ def run(symbols=None,max_requests=8,seconds=48,query=False):
 def _collect_symbols(symbols, now):
     """Explicit symbols, or watches + ANNUAL_SYMBOLS + requests + optional market batch."""
     explicit=symbols is not None
-    symbols=([normalize(s) for s in symbols] if explicit else list(dict.fromkeys(normalize(s) for u in member_users() for s in watches(u))))
+    symbols=([normalize(s) for s in symbols] if explicit else list(dict.fromkeys(normalize(s) for s in watched_symbols(member_users()))))
     # Optional operator-selected symbols allow bootstrapping before adding watches.
     for s in ([] if explicit else os.getenv('ANNUAL_SYMBOLS','').split(',')):
         if s.strip():
