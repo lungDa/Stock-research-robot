@@ -103,6 +103,9 @@ def test_first_new_acceptance_survives_later_timeout_and_retry(source, worker, m
 def test_four_mode_only_acceptance_followed_by_failed_push_is_not_top10(worker, monkeypatch, capsys):
     seed(FOUR, [False, False])
     monkeypatch.setattr(reporting, "preferences", lambda *a: {"enabled": True})
+    # Four-mode only: Top 10 now runs first, so leave it unsubscribed rather than let it
+    # build a real report from live market data.
+    monkeypatch.setattr(recommend, "preferences", lambda *a: {"enabled": False})
 
     def send(user, text, key):
         if key.endswith("1"):
