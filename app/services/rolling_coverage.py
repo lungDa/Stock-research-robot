@@ -36,6 +36,7 @@ def accumulate(previous, symbols, observations, year, now, universe_verified):
         by_year = {}
         year_split = 0
         pre_expected = pre_missing = listing_known = 0
+        subset_known = subset_expected = 0
         for row in audited:
             gaps.update(row['missing_by_factor'])
             # Observations stored before the per-year field existed are left
@@ -46,6 +47,8 @@ def accumulate(previous, symbols, observations, year, now, universe_verified):
                 listing_known += 1
                 pre_expected += pre['expected']
                 pre_missing += pre['missing']
+                subset_known += row['six_known']
+                subset_expected += row['six_expected']
             years = row.get('missing_years')
             if isinstance(years, dict):
                 year_split += 1
@@ -73,11 +76,17 @@ def accumulate(previous, symbols, observations, year, now, universe_verified):
             # Items for years before first listing on this exchange (often no
             # public filing exists). Supplementary view only: the ratio above
             # and every gate keep the full denominator.
+            # Computed only over observations that carry the listing split
+            # (older observations without it are left out, not mixed in).
             'listing_known_symbols': listing_known,
+            'listing_subset_known_items': subset_known,
+            'listing_subset_expected_items': subset_expected,
+            'coverage_ratio_listing_subset': round(subset_known/subset_expected, 4) if subset_expected else None,
             'pre_listing_expected_items': pre_expected,
             'pre_listing_missing_items': pre_missing,
-            'coverage_ratio_listed_years': (round((known - (pre_expected - pre_missing)) / (expected - pre_expected), 4)
-                                            if expected - pre_expected > 0 else None),
+            'pre_listing_known_items': pre_expected - pre_missing,
+            'coverage_ratio_listed_years': (round((subset_known - (pre_expected - pre_missing)) / (subset_expected - pre_expected), 4)
+                                            if subset_expected - pre_expected > 0 else None),
         }
     known = sum(m['known_items'] for m in counts.values())
     expected = sum(m['expected_items_audited'] for m in counts.values())

@@ -48,7 +48,7 @@ def test_tpex_background_snapshot_waits_longer(monkeypatch):
     monkeypatch.setattr(official,'_request',request)
     official.snapshot('TWO',background=True)
     # TPEx is slow to answer GitHub runners: scheduled jobs wait longer.
-    assert calls==[{'seconds':20,'socket_timeout':(5,15)}]
+    assert calls==[{'seconds':45,'socket_timeout':(5,15)}]
 
 
 def test_twse_background_snapshot_keeps_default(monkeypatch):
@@ -115,3 +115,14 @@ def test_wrong_month_rejected(monkeypatch):
     monkeypatch.setattr(official,'_request',lambda *a,**k:{'fields':['日期','成交股數','收盤價'],'data':[['115/09/01','1','100']]})
     with pytest.raises(ValueError): official.month('2330','TW',date(2026,10,1),date(2026,11,6))
 
+
+
+def test_tpex_snapshot_size_cap_fits_the_whole_market_file(monkeypatch):
+    seen=[]
+    import app.providers.bounded_http as bounded
+    monkeypatch.setattr(bounded,'fetch_json',lambda url,params=None,**k:seen.append((url,k['max_bytes'])) or [])
+    official._last_request.clear()
+    official._request('https://www.tpex.org.tw/openapi/v1/tpex_mainboard_daily_close_quotes')
+    official._request('https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL')
+    # TPEx file was ~5.4 MB on 2026-12-17; 1 MiB dropped 164 OTC stocks.
+    assert seen[0][1] >= 6*1024*1024 and seen[1][1] == 1024*1024

@@ -249,7 +249,11 @@ def test_pre_listing_items_are_counted_but_never_change_the_gate_ratio():
     assert tw['coverage_ratio_audited'] == round(88 / 93, 4)
     assert tw['listing_known_symbols'] == 2
     assert (tw['pre_listing_expected_items'], tw['pre_listing_missing_items']) == (5, 3)
-    assert tw['coverage_ratio_listed_years'] == round((88 - 2) / (93 - 5), 4)
+    # Only the two stocks with a valid listing split (58/62); 1101 is not mixed in.
+    assert (tw['listing_subset_known_items'], tw['listing_subset_expected_items']) == (58, 62)
+    assert tw['coverage_ratio_listing_subset'] == round(58 / 62, 4)
+    assert tw['pre_listing_known_items'] == 2
+    assert tw['coverage_ratio_listed_years'] == round((58 - 2) / (62 - 5), 4)
 
 
 def test_registry_keeps_listing_date_outside_identity():
@@ -261,3 +265,23 @@ def test_registry_keeps_listing_date_outside_identity():
     assert found['2330'] == {'kind': 'STOCK', 'name': '台積電', 'listed': '1994-09-05'}
     assert found['6488']['listed'] == '2015-09-25'
     assert found['1101'] == {'kind': 'STOCK', 'name': '台泥'}
+
+
+def test_missing_price_reasons_keep_no_close_and_other_dates_through_backup(monkeypatch):
+    """The TW dated backup must not drop the primary's no-close list, and a
+    code listed only under another date is reported as such."""
+    from jobs import recommend
+    from app.providers import taiwan_official as provider
+    from app.services.market_recommendations import missing_price_reason
+    tw={'2330':quote('2330'),'1101':quote('1101',day=date(2026,11,26)),
+        '_meta':{'complete':False,'no_close':{'2412':str(DAY)}}}
+    monkeypatch.setattr(provider,'snapshot',lambda m,**k:tw if m=='TW' else {'_meta':{}})
+    monkeypatch.setattr(provider,'dated_tw_snapshot',lambda day:{'2303':quote('2303'),'_meta':{'complete':False}})
+    snaps=recommend.ranking_snapshots(DAY)
+    assert get('recommendations:prices:TW:'+str(DAY))['_meta']['no_close']=={'2412':str(DAY)}
+    catalog={'2412':{},'1101':{},'9999':{}}
+    assert missing_price_reason(snaps['TW'],'2412',DAY,catalog)==('no_close_on_target','in_registry')
+    assert missing_price_reason(snaps['TW'],'1101',DAY,catalog)==('snapshot_other_date','in_registry')
+    assert missing_price_reason(snaps['TW'],'9999',DAY,catalog)==('absent_from_snapshot','in_registry')
+    assert missing_price_reason(snaps['TW'],'8888',DAY,catalog)==('absent_from_snapshot','not_in_registry')
+    assert missing_price_reason(snaps['TWO'],'6488',DAY,{})==('snapshot_unavailable','registry_unavailable')

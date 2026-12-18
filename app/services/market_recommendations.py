@@ -84,6 +84,22 @@ def rank(items,config,today):
             'eligible': eligible, 'rules': last_rules,
             'original_config_hash': config_hash(config)}
 
+def missing_price_reason(snap,code,target,catalog):
+    """(price reason, registry state) for a stock without a target close.
+
+    Price: no_close_on_target (listed, no close that day), snapshot_other_date
+    (the file listed it only under another date), snapshot_unavailable (no
+    usable file), absent_from_snapshot. Registry: in_registry,
+    not_in_registry, registry_unavailable (the catalog could not be read)."""
+    diagnostics=(snap.get('_meta') or {}).get('diagnostics') or {}
+    rows=any(k!='_meta' for k in snap)
+    if code in set(diagnostics.get('no_close') or ()):reason='no_close_on_target'
+    elif code in (diagnostics.get('other_dates') or {}):reason='snapshot_other_date'
+    elif not rows:reason='snapshot_unavailable'
+    else:reason='absent_from_snapshot'
+    registry_state='registry_unavailable' if not catalog else 'in_registry' if code in catalog else 'not_in_registry'
+    return reason,registry_state
+
 def collect(symbols,snapshots,target,user,deadline):
     from app.providers.taiwan_official import build_result
     from app.services.market_coverage import registry,cached_target_price,positive
@@ -93,7 +109,7 @@ def collect(symbols,snapshots,target,user,deadline):
     catalogs={market:registry(base['official:catalog:'+market],market) for market in ('TW','TWO')}
     stats.update(snapshot_quotes=0,backup_quotes=0,registry_classified=0,missing_price_symbols=[],
                  # Fixed reason counts for each missing price (no symbols in the log).
-                 missing_price_reasons={})
+                 missing_price_reasons={},missing_price_registry={})
     from app.providers.corporate_actions import SYMBOL_FEEDS,CATALOG_FEEDS,catalog_key,attach as adjust_technicals
     base.update({**{catalog_key(f):{} for f in CATALOG_FEEDS},**get_many([catalog_key(f) for f in CATALOG_FEEDS])})
     batch_size = 80 // (7 + len(SYMBOL_FEEDS))
@@ -116,15 +132,9 @@ def collect(symbols,snapshots,target,user,deadline):
                 current=cached_target_price(s,target,cached,docs.get('twdaily:quote:'+s,{}))
                 if not current:
                     stats['missing_price']+=1
-                    snap=snapshots.get(market,{}) or {}
-                    row=snap.get(code)
-                    no_close=(snap.get('_meta') or {}).get('no_close') or {}
-                    reason=('not_in_registry' if code not in catalogs[market]
-                            else 'no_trade_on_target' if no_close.get(code)==str(target)
-                            else 'snapshot_other_date' if isinstance(row,dict)
-                            else 'absent_from_snapshot')
-                    reasons=stats['missing_price_reasons']
-                    reasons[market+':'+reason]=reasons.get(market+':'+reason,0)+1
+                    reason,registry_state=missing_price_reason(snapshots.get(market) or {},code,target,catalogs[market])
+                    for name,value in (('missing_price_reasons',reason),('missing_price_registry',registry_state)):
+                        counter=stats[name];counter[market+':'+value]=counter.get(market+':'+value,0)+1
                     if code in catalogs[market] and len(stats['missing_price_symbols'])<500:
                         stats['missing_price_symbols'].append(s)
                     continue

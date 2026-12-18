@@ -67,14 +67,22 @@ def _request(url, params=None, *, seconds=6, socket_timeout=(2, 2)):
         if delay > 0: time.sleep(delay)
         _last_request[host] = time.monotonic()
     is_snapshot = 'STOCK_DAY_ALL' in url or 'daily_close_quotes' in url
-    return fetch_json(url, params, max_bytes=1048576 if is_snapshot else 131072,
+    # The TPEx whole-market file lists warrants too: ~5.4 MB on 2026-12-17
+    # (13,771 rows). A 1 MiB cap silently dropped the codes after ~6997,
+    # i.e. 164 registered OTC stocks. TWSE STOCK_DAY_ALL is ~0.3 MB.
+    limit = (8 * 1048576 if 'daily_close_quotes' in url else 1048576) if is_snapshot else 131072
+    return fetch_json(url, params, max_bytes=limit,
                       seconds=seconds, array=is_snapshot, socket_timeout=socket_timeout)
 
 
-def cached(key, ttl, loader):
+def cached(key, ttl, loader, min_fetched_at=None):
+    """min_fetched_at: a copy fetched before this epoch time is too old even
+    within its TTL (e.g. fetched before the session's close was published)."""
     key = 'official:' + key
     def usable(record):
         if not record:
+            return False
+        if min_fetched_at is not None and record.get('at', 0) < min_fetched_at:
             return False
         if key.startswith('official:snapshot:'):
             dates = [v.get('date','') for v in record['data'].values() if isinstance(v,dict) and 'date' in v]
@@ -113,14 +121,14 @@ def _pick(row, *names):
 def snapshot(market, *, background=False):
     """Whole-market official daily closes (cached one hour).
 
-    background=True is for scheduled jobs that can wait: TPEx often needs
+    background=True is for scheduled jobs that can wait (45 s): TPEx often needs
     more than two seconds to start answering a GitHub runner (ReadTimeout on
     2026-12-17/18 left 930 OTC stocks unranked). Interactive callers keep
     the short default so a slow TPEx cannot hold a page or a history budget."""
     url = ('https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL' if market == 'TW'
            else 'https://www.tpex.org.tw/openapi/v1/tpex_mainboard_daily_close_quotes')
     def load():
-        payload = (_request(url, seconds=20, socket_timeout=(5, 15))
+        payload = (_request(url, seconds=45, socket_timeout=(5, 15))
                    if market == 'TWO' and background else _request(url))
         complete = payload.get('complete', True) if isinstance(payload, dict) else True
         rows = payload.get('records', []) if isinstance(payload, dict) else payload
@@ -242,7 +250,7 @@ def parse_month(payload, market):
     return out
 
 
-def month(code, market, first, today):
+def month(code, market, first, today, min_fetched_at=None):
     def load():
         if market == 'TW':
             payload = _request('https://www.twse.com.tw/exchangeReport/STOCK_DAY',
@@ -255,7 +263,7 @@ def month(code, market, first, today):
             raise ValueError('官方回傳月份不符')
         return rows
     ttl = 3600 if first.year == today.year and first.month == today.month else 7 * 86400
-    return cached(f'month:{market}:{code}:{first:%Y%m}', ttl, load)
+    return cached(f'month:{market}:{code}:{first:%Y%m}', ttl, load, min_fetched_at)
 
 
 def build_result(symbol, rows, meta, warnings):

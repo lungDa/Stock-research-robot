@@ -189,8 +189,18 @@ def ranking_snapshots(target):
     for market in ('TW','TWO'):
         key='recommendations:prices:'+market+':'+str(target)
         quotes=get(key,{})
+        # In-memory diagnostics for missing-price reasons (not persisted):
+        # codes listed without a close on the target date, and 4-digit codes
+        # the official file listed only under another date.
+        diagnostics={'no_close':sorted(code for code,day in ((quotes.get('_meta') or {}).get('no_close') or {}).items() if day==str(target)),
+                     'other_dates':{},'snapshot_error':None}
         try:
             latest=snapshot(market,background=True)
+            for code,day in ((latest.get('_meta') or {}).get('no_close') or {}).items():
+                if day==str(target) and code not in diagnostics['no_close']:diagnostics['no_close'].append(code)
+            diagnostics['other_dates']={code:row['date'] for code,row in latest.items()
+                                        if code!='_meta' and isinstance(row,dict) and len(str(code))==4
+                                        and row.get('date') and row.get('date')!=str(target)}
             days={v['date'] for k,v in latest.items() if k!='_meta' and isinstance(v,dict) and 'date' in v}
             for day in days:
                 saved_key='recommendations:prices:'+market+':'+day
@@ -201,19 +211,23 @@ def ranking_snapshots(target):
                 if merged:put(saved_key,merged)
                 if day==str(target):quotes=merged
         except Exception as exc:
+            diagnostics['snapshot_error']=type(exc).__name__
             print({'stage':'ranking_snapshot','market':market,'error_type':type(exc).__name__},flush=True)
         if market=='TW' and (not date_rows(quotes,target) or quotes.get('_meta',{}).get('complete') is not True):
             try:
                 backup=dated_tw_snapshot(target)
                 # Preserve the primary close for overlapping rows; the dated
                 # report supplements gaps without overriding fresh primary data.
+                # Keep the primary's no-close list: the dated report has none.
+                no_close=(quotes.get('_meta') or {}).get('no_close')
                 source={**date_rows(backup,target),**date_rows(quotes,target),
-                        '_meta':{**backup.get('_meta',{}),'complete':False}}
+                        '_meta':{**backup.get('_meta',{}),'complete':False,**({'no_close':no_close} if no_close else {})}}
                 quotes=merge_date_snapshot(quotes,source,target)
                 if quotes:put(key,quotes)
             except Exception as exc:
                 print({'stage':'ranking_dated_backup','market':market,'error_type':type(exc).__name__},flush=True)
-        snapshots[market]=quotes if date_rows(quotes,target) else {}
+        rows=date_rows(quotes,target)
+        snapshots[market]={**rows,'_meta':{**(quotes.get('_meta') or {}),'diagnostics':diagnostics}} if rows else {'_meta':{'complete':False,'diagnostics':diagnostics}}
     return snapshots
 
 
@@ -313,7 +327,7 @@ def run(slot,dry_run=True,now=None,catch_up=False,*,observe_top10_acceptance=Non
             dates={v['date'] for k,v in quotes.items() if k!='_meta' and isinstance(v,dict) and 'date' in v}
             if str(target) not in dates:
                 missing_markets.append(market)
-                snapshots[market]={}
+                snapshots[market]={'_meta':{'complete':False,'diagnostics':(quotes.get('_meta') or {}).get('diagnostics',{})}}
         print({'stage':'ranking_market_coverage','target_date':str(target),'missing_markets':missing_markets},flush=True)
         if len(missing_markets)==2:raise RankingBlocked('target_quotes_missing','No target-date market quotes available')
         symbols=sorted(set(s for s in load() if s.endswith(('.TW','.TWO'))))

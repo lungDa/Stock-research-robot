@@ -112,7 +112,7 @@ def test_history_replenishment_advances_past_current_month(monkeypatch):
     from app.services.data_queue import enqueue
     enqueue('2412.TW');calls=[]
     today=job.datetime.now(job.ZoneInfo('Asia/Taipei')).date()
-    def load(code,market,first,today):
+    def load(code,market,first,today,**options):
         calls.append(first)
         put(f'official:month:{market}:{code}:{first:%Y%m}',{'at':time.time(),'data':[]})
     monkeypatch.setattr(job,'month',load)
