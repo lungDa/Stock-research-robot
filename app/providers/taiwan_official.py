@@ -127,20 +127,27 @@ def snapshot(market, *, background=False):
         if not isinstance(rows, list) or not rows:
             raise ValueError('官方每日行情格式異常或為空')
         out = {}
+        # Listed on the official report for a date but without a closing price
+        # (no trade that day): recorded so a missing price can be told apart
+        # from a missing row. Never used as a price.
+        no_close = {}
         for row in rows:
             code = str(_pick(row, 'Code', 'SecuritiesCompanyCode', 'CompanyCode', '代號', '證券代號') or '')
             close = numeric(_pick(row, 'ClosingPrice', 'Close', '收盤', '收盤價'))
-            if not code or close is None or close <= 0:
-                continue
             try:
                 day = trading_date(_pick(row, 'Date', '日期', '資料日期'))
             except (ValueError, TypeError):
+                continue
+            if not code:
+                continue
+            if close is None or close <= 0:
+                no_close[code] = day
                 continue
             out[code] = {'date': day, 'close': close,
                          'name': _pick(row, 'Name', 'CompanyName', 'SecuritiesCompanyName', '名稱', '證券名稱') or code}
         if not out:
             raise ValueError('官方每日行情沒有可解析的日期與收盤價')
-        out['_meta'] = {'complete': complete}
+        out['_meta'] = {'complete': complete, 'no_close': no_close}
         return out
     return cached('snapshot:' + market, 3600, load)
 

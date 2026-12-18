@@ -91,7 +91,9 @@ def collect(symbols,snapshots,target,user,deadline):
     base_keys = ('fundamentals:index:TW', 'fundamentals:index:TWO','official:catalog:TW','official:catalog:TWO')
     base = {**dict.fromkeys(base_keys, {}), **get_many(base_keys)}
     catalogs={market:registry(base['official:catalog:'+market],market) for market in ('TW','TWO')}
-    stats.update(snapshot_quotes=0,backup_quotes=0,registry_classified=0,missing_price_symbols=[])
+    stats.update(snapshot_quotes=0,backup_quotes=0,registry_classified=0,missing_price_symbols=[],
+                 # Fixed reason counts for each missing price (no symbols in the log).
+                 missing_price_reasons={})
     from app.providers.corporate_actions import SYMBOL_FEEDS,CATALOG_FEEDS,catalog_key,attach as adjust_technicals
     base.update({**{catalog_key(f):{} for f in CATALOG_FEEDS},**get_many([catalog_key(f) for f in CATALOG_FEEDS])})
     batch_size = 80 // (7 + len(SYMBOL_FEEDS))
@@ -114,6 +116,15 @@ def collect(symbols,snapshots,target,user,deadline):
                 current=cached_target_price(s,target,cached,docs.get('twdaily:quote:'+s,{}))
                 if not current:
                     stats['missing_price']+=1
+                    snap=snapshots.get(market,{}) or {}
+                    row=snap.get(code)
+                    no_close=(snap.get('_meta') or {}).get('no_close') or {}
+                    reason=('not_in_registry' if code not in catalogs[market]
+                            else 'no_trade_on_target' if no_close.get(code)==str(target)
+                            else 'snapshot_other_date' if isinstance(row,dict)
+                            else 'absent_from_snapshot')
+                    reasons=stats['missing_price_reasons']
+                    reasons[market+':'+reason]=reasons.get(market+':'+reason,0)+1
                     if code in catalogs[market] and len(stats['missing_price_symbols'])<500:
                         stats['missing_price_symbols'].append(s)
                     continue
