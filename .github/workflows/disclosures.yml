@@ -3,31 +3,46 @@ name: Material news and insider filings
 # Notices are filed outside trading hours too, so this runs all week. The first
 # successful run of each feed only records a baseline; after that, new notices
 # for stocks on a subscriber's watchlist are pushed to LINE once.
+# GitHub fires this cron only a few times a day, so one run polls every 15 min
+# for ~5 h 10 min and then dispatches this workflow again (on main only). A DB
+# lease keeps one loop alive: scheduled runs that find it exit within a minute,
+# and restart the chain if a hand-over was lost.
 on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: 'Preview only (no LINE push)'
+        description: 'Preview only (no LINE push, single pass)'
+        type: boolean
+        default: false
+      loop_minutes:
+        description: 'Minutes to keep polling (max 310). On main the run still hands over when done; branches never do'
+        type: string
+        default: '310'
+      handoff:
+        description: 'Set by the previous loop when it hands over (leave off)'
         type: boolean
         default: false
   schedule:
     - cron: '7,37 * * * *'
 permissions:
   contents: read
-concurrency:
-  group: disclosures
-  cancel-in-progress: false
+  actions: write   # hand over to the next run of this workflow
 jobs:
   disclosures:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 355
     env:
       DATABASE_URL: ${{ secrets.DATABASE_URL }}
       USER_TOKENS_JSON: ${{ secrets.USER_TOKENS_JSON }}
       LINE_CHANNEL_ACCESS_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
-      DRY_RUN: ${{ inputs.dry_run && '--dry-run' || '' }}
+      MODE: ${{ inputs.dry_run && '--dry-run' || '--loop' }}
+      LOOP_MINUTES: ${{ inputs.loop_minutes || '310' }}
+      HANDOFF: ${{ inputs.handoff && 'true' || '' }}
+      PYTHONUNBUFFERED: '1'   # show each pass in the log as it happens
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.11'
@@ -37,5 +52,7 @@ jobs:
           python -c "import os; assert os.getenv('DATABASE_URL','').startswith(('postgres','postgresql')), 'DATABASE_URL missing'"
           python -m jobs.maintenance_guard
       - name: Fetch notices and push watchlist matches
-        timeout-minutes: 6
-        run: python -m jobs.watch_disclosures $DRY_RUN
+        timeout-minutes: 350
+        env:
+          GITHUB_TOKEN: ${{ github.token }}   # only this step can hand over
+        run: python -m jobs.watch_disclosures $MODE
