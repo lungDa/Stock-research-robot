@@ -255,7 +255,7 @@ def _checked_daily(quotes, gaps=None):
 # Why the last _with_month_history call left a quote unchanged (fixed codes
 # only, counted in the public missing_reasons; never symbols or raw text).
 MONTH_REPAIR_CODES=('older_month_missing','no_month_rows','target_close_mismatch','snapshot_missing',
-                    'not_previous_session','not_continuous','error','adjustment_failed','repaired')
+                    'not_continuous','error','adjustment_failed','repaired')
 _LAST_REPAIR=[None]
 
 
@@ -288,12 +288,14 @@ def _with_month_history(data, target_date):
         if not rows:return unchanged('no_month_rows')
         close=data.get('price')
         if target_date in rows and rows[target_date].get('close')!=close:return unchanged('target_close_mismatch')
-        filled=_snapshot_sessions(market,code,max(rows),day)
+        rows[target_date]={'date':target_date,'close':close,'volume':None} if target_date not in rows else rows[target_date]
+        # Sessions of the window missing from the month caches (a lagging
+        # current month, or a month cached part-way through) come from the
+        # dated official snapshots, all or nothing.
+        missing=[d for d in _window_sessions(min(rows),day) if d not in rows]
+        filled=_snapshot_sessions(market,code,missing)
         if filled is None:return unchanged('snapshot_missing')
         rows.update(filled)
-        if target_date not in rows:
-            if _previous_session(day)!=max(rows):return unchanged('not_previous_session')
-            rows[target_date]={'date':target_date,'close':close,'volume':None}
         ordered=sorted(rows.values(),key=lambda r:r['date'])[-DAILY_WINDOW:]
         if not _continuous(ordered,target_date):return unchanged('not_continuous')
         rebuilt=build_result(symbol,ordered,data,[])
@@ -309,25 +311,32 @@ def _with_month_history(data, target_date):
 SNAPSHOT_FILL_SESSIONS=25   # At most about one month of sessions per stock.
 
 
-def _snapshot_sessions(market, code, last, target_day):
-    """Official closes for every session after `last` and before target_day.
-
-    Read from the dated whole-market snapshots jobs.recommend stores
-    (recommendations:prices:<market>:<date>). Only rows dated exactly that
-    session with a positive close count. Returns {} when nothing is needed,
-    None when any session lacks a row (no partial fill, no network)."""
+def _window_sessions(first, target_day):
+    """The last DAILY_WINDOW exchange sessions up to target_day (inclusive),
+    not earlier than the first cached row `first` (ISO date), oldest first."""
     from datetime import date, timedelta
-    from app.db import get_many
-    from app.services.market_coverage import date_rows
+    start=date.fromisoformat(first)
     sessions=[]
-    cursor=date.fromisoformat(last)+timedelta(days=1)
-    while cursor<target_day:
+    cursor=target_day
+    while cursor>=start and len(sessions)<DAILY_WINDOW:
         if _is_session(cursor):
             sessions.append(cursor.isoformat())
-            if len(sessions)>SNAPSHOT_FILL_SESSIONS:return None
-        cursor+=timedelta(days=1)
-    if not sessions:return {}
-    keys={day:f'recommendations:prices:{market}:{day}' for day in sessions}
+        cursor-=timedelta(days=1)
+    return sessions[::-1]
+
+
+def _snapshot_sessions(market, code, days):
+    """Official closes for the given sessions from the dated whole-market
+    snapshots jobs.recommend stores (recommendations:prices:<market>:<date>).
+
+    Only rows dated exactly that session with a positive close count. Returns
+    {} when nothing is needed, None when any session lacks a row or more than
+    SNAPSHOT_FILL_SESSIONS are needed (no partial fill, no network)."""
+    from app.db import get_many
+    from app.services.market_coverage import date_rows
+    if not days:return {}
+    if len(days)>SNAPSHOT_FILL_SESSIONS:return None
+    keys={day:f'recommendations:prices:{market}:{day}' for day in days}
     docs=get_many(list(keys.values()))
     filled={}
     for day,key in keys.items():

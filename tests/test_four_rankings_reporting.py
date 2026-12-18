@@ -483,10 +483,37 @@ def test_month_history_older_month_missing_is_not_filled(monkeypatch):
 
 def test_month_history_snapshot_fill_is_bounded(monkeypatch):
     from app.day_trader import reporting
-    rows = [r for r in _month_rows('2026-07-01', 60) if r['date'] <= '2026-09-22']
+    reads = _patch_months_and_snapshots(monkeypatch, [], {})
+    days = [f'2026-11-{d:02d}' for d in range(1, 27)]
+    assert reporting._snapshot_sessions('TW', '2330', days) is None
+    assert reads == []          # Too many sessions: no snapshot reads at all.
+    assert reporting._snapshot_sessions('TW', '2330', []) == {}
+
+
+def test_month_history_fills_gap_inside_partly_cached_older_month(monkeypatch):
+    from app.day_trader import reporting
+    # November cached part-way (up to 11-20), December complete up to 12-11.
+    rows = [r for r in _month_rows('2026-09-01', 90)
+            if r['date'] <= '2026-12-11' and not ('2026-11-20' < r['date'] < '2026-12-01')]
+    snaps = {}
+    for day in ('2026-11-23', '2026-11-24', '2026-11-25', '2026-11-26', '2026-11-27', '2026-11-30'):
+        snaps.update(_snap('TW', day, '2330', 100.0))
+    _patch_months_and_snapshots(monkeypatch, rows, snaps)
+    out = reporting._with_month_history({'symbol': '2330.TW', 'date': '2026-12-14', 'price': 105.0}, '2026-12-14')
+    assert out['adjustment_status'] == 'verified' and reporting._LAST_REPAIR[0] == 'repaired'
+    dates = [r['date'] for r in out['history']]
+    assert '2026-11-27' in dates and dates[-1] == '2026-12-14'
+
+
+def test_month_history_ignores_gaps_older_than_the_window(monkeypatch):
+    from app.day_trader import reporting
+    # A gap 150 sessions back is outside the 120-session window: not needed.
+    rows = [r for r in _month_rows('2026-05-04', 170) if r['date'] <= '2026-12-11' and r['date'] != '2026-05-20']
     _patch_months_and_snapshots(monkeypatch, rows, {})
-    # Last month row more than SNAPSHOT_FILL_SESSIONS sessions back: no reads of snapshots.
-    assert reporting._snapshot_sessions('TW', '2330', '2026-10-01', __import__('datetime').date(2026, 12, 14)) is None
+    monkeypatch.setattr('jobs.refresh_history.months', lambda day: [
+        __import__('datetime').date(2026, m, 1) for m in (12, 11, 10, 9, 8, 7, 6, 5)])
+    out = reporting._with_month_history({'symbol': '2330.TW', 'date': '2026-12-14', 'price': 105.0}, '2026-12-14')
+    assert reporting._LAST_REPAIR[0] == 'repaired' and len(out['history']) == reporting.DAILY_WINDOW
 
 
 def test_month_repair_reason_codes(monkeypatch):
