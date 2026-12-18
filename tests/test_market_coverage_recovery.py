@@ -228,3 +228,36 @@ def test_rolling_missing_by_year_counts_only_rows_with_year_detail():
     assert out['TWO']['missing_by_year_audited'] == {} and out['TWO']['year_split_symbols'] == 0
     # Year detail never changes the coverage ratio itself.
     assert out['TW']['coverage_ratio_audited'] == round(56 / 62, 4)
+
+
+def test_pre_listing_items_are_counted_but_never_change_the_gate_ratio():
+    from jobs.v26_market_coverage import pre_listing
+    six = {'missing_years': {'cash_dividend_years': [2016, 2017, 2018, 2024], 'eps': [2021],
+                             'revenue_cagr': [2025]}}
+    # Listed 2019: dividend years 2016-2018 and nothing else are pre-listing.
+    assert pre_listing(six, 2019, 2026) == {'expected': 3, 'missing': 3}
+    assert pre_listing(six, 2022, 2026) == {'expected': 6 + 1 * 4, 'missing': 3 + 1}
+    assert pre_listing(six, None, 2026) is None
+    now = 1_800_000_000
+    rows = {'2330.TW': {'six_known': 27, 'six_expected': 31, 'missing_by_factor': {'cash_dividend_years': 4},
+                        'pre_listing': {'expected': 3, 'missing': 3}},
+            '2317.TW': {'six_known': 31, 'six_expected': 31, 'missing_by_factor': {},
+                        'pre_listing': {'expected': 2, 'missing': 0}},
+            '1101.TW': {'six_known': 30, 'six_expected': 31, 'missing_by_factor': {'eps': 1},
+                        'pre_listing': {'expected': 1, 'missing': 5}}}   # invalid: ignored
+    tw = accumulate({}, list(rows), rows, 2026, now, True)['summary']['markets']['TW']
+    assert tw['coverage_ratio_audited'] == round(88 / 93, 4)
+    assert tw['listing_known_symbols'] == 2
+    assert (tw['pre_listing_expected_items'], tw['pre_listing_missing_items']) == (5, 3)
+    assert tw['coverage_ratio_listed_years'] == round((88 - 2) / (93 - 5), 4)
+
+
+def test_registry_keeps_listing_date_outside_identity():
+    from jobs import v26_official_catalog as catalog
+    rows = [{'公司代號': '2330', '公司名稱': '台積電', '上市日期': '19940905'},
+            {'SecuritiesCompanyCode': '6488', 'CompanyName': '環球晶', 'DateOfListing': '20150925'},
+            {'公司代號': '1101', '公司名稱': '台泥', '上市日期': '1962020'}]
+    found = catalog.parse_companies(rows)
+    assert found['2330'] == {'kind': 'STOCK', 'name': '台積電', 'listed': '1994-09-05'}
+    assert found['6488']['listed'] == '2015-09-25'
+    assert found['1101'] == {'kind': 'STOCK', 'name': '台泥'}

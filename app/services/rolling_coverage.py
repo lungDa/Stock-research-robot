@@ -35,10 +35,17 @@ def accumulate(previous, symbols, observations, year, now, universe_verified):
         split = 0
         by_year = {}
         year_split = 0
+        pre_expected = pre_missing = listing_known = 0
         for row in audited:
             gaps.update(row['missing_by_factor'])
             # Observations stored before the per-year field existed are left
             # out of the year breakdown (counted in year_split_symbols).
+            pre = row.get('pre_listing')
+            if (isinstance(pre, dict) and type(pre.get('expected')) is int
+                    and type(pre.get('missing')) is int and 0 <= pre['missing'] <= pre['expected']):
+                listing_known += 1
+                pre_expected += pre['expected']
+                pre_missing += pre['missing']
             years = row.get('missing_years')
             if isinstance(years, dict):
                 year_split += 1
@@ -63,6 +70,14 @@ def accumulate(previous, symbols, observations, year, now, universe_verified):
             'unproven_split_symbols': split,
             'missing_by_year_audited': {f: dict(sorted(c.items())) for f, c in sorted(by_year.items())},
             'year_split_symbols': year_split,
+            # Items for years before first listing on this exchange (often no
+            # public filing exists). Supplementary view only: the ratio above
+            # and every gate keep the full denominator.
+            'listing_known_symbols': listing_known,
+            'pre_listing_expected_items': pre_expected,
+            'pre_listing_missing_items': pre_missing,
+            'coverage_ratio_listed_years': (round((known - (pre_expected - pre_missing)) / (expected - pre_expected), 4)
+                                            if expected - pre_expected > 0 else None),
         }
     known = sum(m['known_items'] for m in counts.values())
     expected = sum(m['expected_items_audited'] for m in counts.values())
