@@ -163,7 +163,9 @@ def _fingerprint(payload):
         return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
     rows = payload.get("records") if isinstance(payload, dict) else payload
     if isinstance(rows, list):
-        return digest(sorted(digest(row) for row in rows))
+        # A cut-off answer turning complete matters (the first complete one sets the baseline).
+        complete = payload.get("complete") if isinstance(payload, dict) else True
+        return digest([complete, sorted(digest(row) for row in rows)])
     return digest(payload)
 
 
@@ -178,23 +180,26 @@ def quiet_passes(*, fetch=None, full=None, maintenance=None, clock=time.time, re
     fetch = fetch or disclosures._load
     full = full or run
     maintenance = maintenance or maintenance_on
-    memo = {"prints": {}, "errors": set(), "at": None, "clean": False, "started": None, "ok_at": {}}
+    memo = {"prints": {}, "errors": set(), "at": None, "clean": False, "started": None, "ok_at": {}, "before": {}}
     names = {url: f"{kind}:{market}" for (kind, market), url in disclosures.FEEDS.items()}
 
     def one():
         now = clock()
         memo["started"] = now if memo["started"] is None else memo["started"]
         payloads, prints, errors = {}, {}, set()
-        for url in disclosures.FEEDS.values():
+        for (kind, market), url in disclosures.FEEDS.items():
             try:
                 payloads[url] = fetch(url)
                 prints[url] = _fingerprint(payloads[url])
+                disclosures.fetch(kind, market, lambda _url, _p=payloads[url]: _p)  # parses = usable answer
                 memo["ok_at"][url] = now
             except Exception as exc:
-                payloads[url] = exc
+                payloads[url] = payloads.get(url, exc)  # an unparsable answer is left for run() to record
                 errors.add(url)
                 # Tracked here too: a long outage that ends before the run does must still count.
-                if now - memo["ok_at"].get(url, memo["started"]) > STALE:
+                # Before the first success of this run, count from the last success the database saw.
+                since = memo["ok_at"].get(url, memo["before"].get(url, memo["started"]))
+                if now - since > STALE:
                     one.stale_seen.add(names[url])
         changed = any(memo["prints"].get(url) != fp for url, fp in prints.items())
         recovered = bool(memo["errors"] - errors)
@@ -211,6 +216,11 @@ def quiet_passes(*, fetch=None, full=None, maintenance=None, clock=time.time, re
                 raise value
             return value
         memo["clean"] = False  # if the pass crashes, the next one writes again
+        if memo["at"] is None:  # first database pass: an outage may have started in an earlier run
+            for (kind, market), url in disclosures.FEEDS.items():
+                last = disclosures.feed_state(kind, market).get("last_success_at")
+                if isinstance(last, (int, float)):
+                    memo["before"][url] = last
         outcome = full(loader=loader)
         # A LINE quota stop waits for the refresh instead of waking the database every 15 min.
         memo.update(prints={**memo["prints"], **prints}, errors=errors, at=clock(),

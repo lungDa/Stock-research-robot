@@ -589,3 +589,23 @@ def test_a_long_outage_that_ends_before_the_run_still_fails_it():
 def test_fingerprint_ignores_row_order():
     a, b = {"x": 1}, {"y": 2}
     assert job._fingerprint([a, b]) == job._fingerprint([b, a]) != job._fingerprint([a])
+
+
+def test_unparsable_answers_and_earlier_outages_count_toward_stale(monkeypatch):
+    clock = Clock(10 * 3600)
+    url = d.FEEDS[("material", "TW")]
+    answers = {u: [] for u in d.FEEDS.values()}
+    answers[url] = [{"公司代號": "", "主旨": ""}] * 3  # answers, but nothing parses
+    monkeypatch.setattr(d, "feed_state", lambda kind, market: {"last_success_at": clock.now - 2 * 3600})
+    one = job.quiet_passes(fetch=lambda u: answers[u], full=lambda loader: {"status": "finished", "failed": 0},
+                           maintenance=lambda: False, clock=clock)
+    one()
+    assert one.stale_seen == set()
+    clock.now += 3600 + 60                 # 2 h in the previous run + 1 h here
+    one()
+    assert one.stale_seen == {"material:TW"}
+
+
+def test_fingerprint_sees_a_cut_answer_turning_complete():
+    rows = [{"x": 1}]
+    assert job._fingerprint({"records": rows, "complete": False}) != job._fingerprint({"records": rows, "complete": True})
