@@ -32,7 +32,7 @@ def intent(**kw):
 
 class Broker:
     def __init__(self):
-        self.settings = type('S', (), {'account': ACCOUNT})()
+        self.settings = type('S', (), {'account': ACCOUNT, 'environment': 'PROD'})()
         self.sent = []
         self.orders = []      # StkOrderList rows
         self.trades = []      # StkTradeList rows
@@ -89,7 +89,8 @@ class Broker:
 
 def make(broker, env=None, notices=None):
     env = {'TRADE_SIGNING_KEY': KEY, 'TRADE_OWNER_LINE_ID': OWNER, 'SPARK_MAX_SHARES_PER_ORDER': '2000',
-           'SPARK_MAX_NOTIONAL_PER_ORDER': '3000000', 'SPARK_MAX_NOTIONAL_PER_DAY': '5000000', **(env or {})}
+           'SPARK_MAX_NOTIONAL_PER_ORDER': '3000000', 'SPARK_MAX_ORDERS_PER_DAY': '5',
+           'SPARK_MAX_NOTIONAL_PER_DAY': '5000000', **(env or {})}
     sink = notices if notices is not None else []
     ex = lx.Executor(broker, env=env, is_session=lambda day: day.weekday() < 5,
                      notify_send=lambda owner, text, key: sink.append((owner, text, key)))
@@ -234,12 +235,16 @@ def test_target_above_limit_up_skips_the_day():
     assert ledger.get_intent('i' * 20).state == 'holding'  # Tries again tomorrow.
 
 
-def test_preflight_failure_sends_no_leg():
+def test_preflight_failure_sends_no_leg_and_skips_the_day_with_a_notice():
     arm()
     broker = Broker()
-    ex = make(broker, env={'SPARK_MAX_SHARES_PER_ORDER': '1000'})  # Regular leg 2000 > cap.
+    notices = []
+    ex = make(broker, env={'SPARK_MAX_SHARES_PER_ORDER': '1000'}, notices=notices)  # Regular leg 2000 > cap.
     run(ex, at(DAY1, 9, 0, 5))
-    assert broker.sent == [] and ledger.get_intent('i' * 20).state == 'frozen'
+    assert broker.sent == [] and ledger.get_intent('i' * 20).state == 'active'
+    assert [key for _, _, key in notices if 'buylimit' in key] == [f"{'i' * 20}:buylimit:{DAY1.isoformat()}"]
+    run(ex, at(DAY1, 9, 1), mono=at(DAY1, 9, 1).timestamp() + 100)
+    assert broker.sent == [] and len([1 for _, _, key in notices if 'buylimit' in key]) == 1
 
 
 def test_bad_signature_and_wrong_owner_freeze():
@@ -1076,11 +1081,13 @@ def test_daily_buy_limit_skips_the_day_and_tries_again():
     assert {ledger.get_intent(k * 20).state for k in 'ij'} == {'active'}  # Both try again tomorrow.
 
 
-def test_buy_too_big_for_any_day_freezes_instead_of_retrying_forever():
+def test_buy_too_big_for_the_limits_skips_the_day_without_freezing():
     broker = odd_unfilled_day()
     new_day(broker, DAY2)
-    run(make(broker, env={'SPARK_MAX_NOTIONAL_PER_DAY': '5000'}), at(DAY2, 9, 0, 5))
-    assert len(broker.sent) == 1 and ledger.get_intent('i' * 20).state == 'frozen'
+    notices = []
+    run(make(broker, env={'SPARK_MAX_NOTIONAL_PER_DAY': '5000'}, notices=notices), at(DAY2, 9, 0, 5))
+    assert len(broker.sent) == 1 and ledger.get_intent('i' * 20).state == 'active'
+    assert any(key == f"{'i' * 20}:buylimit:{DAY2.isoformat()}" for _, _, key in notices)
 
 
 def test_first_session_price_outside_band_retries_tomorrow():
@@ -1108,6 +1115,115 @@ def test_refused_first_leg_stops_the_second_and_all_later_buys():
     assert len(broker.sent) == 1
     close(ex, DAY1)
     assert ledger.get_intent('i' * 20).reason == 'buy_rejected'
+
+
+def test_an_order_refused_by_yuanta_still_counts_toward_the_daily_order_limit():
+    arm(legs=[{'board': 'odd', 'shares': 1}], shares=1, notional='940.00')
+    assert ledger.create_intent(KEY, 'j' * 20, OWNER, intent(legs=[{'board': 'odd', 'shares': 1}], shares=1,
+                                                             notional='940.00'), now=1_765_000_001)
+    broker = Broker()
+    broker.outcome = lambda request: ys.OrderOutcome('rejected', 'no_funds')
+    ex = make(broker, env={'SPARK_MAX_ORDERS_PER_DAY': '1'})
+    run(ex, at(DAY1, 9, 0, 5))
+    run(ex, at(DAY1, 9, 5), mono=at(DAY1, 9, 5).timestamp() + 100)
+    assert len(broker.sent) == 1  # The refused send used the only order of the day.
+
+
+def test_a_send_that_failed_before_the_sdk_call_is_not_counted_and_not_reconciled():
+    from app.providers import yuanta_spark_orders as so
+    arm(legs=[{'board': 'odd', 'shares': 1}], shares=1, notional='940.00', buy_rule='until_filled')
+    broker = Broker()
+
+    def lost(request):
+        raise so.OrderNotSent('disconnected')
+    broker.before_send = lost
+    ex = make(broker, env={'SPARK_MAX_ORDERS_PER_DAY': '1'})
+    run(ex, at(DAY1, 9, 0, 5))
+    orders = ledger.orders_for('i' * 20)
+    assert broker.sent == [] and [(o.state, o.code) for o in orders] == [('rejected', 'pre_disconnected')]
+    assert ex.usage(DAY1).orders == 0
+    broker.before_send = None
+    close(ex, DAY1)  # Nothing to reconcile: not frozen, the buy goes out again next session.
+    assert ledger.get_intent('i' * 20).state == 'active'
+    ex.release()
+    new_day(broker, DAY2)
+    run(make(broker, env={'SPARK_MAX_ORDERS_PER_DAY': '1'}), at(DAY2, 9, 0, 5))
+    assert len(broker.sent) == 1
+
+
+def test_a_failing_last_check_inside_the_provider_counts_nothing_and_freezes_nothing():
+    from app.providers import yuanta_spark_orders as so
+    arm(legs=[{'board': 'odd', 'shares': 1}], shares=1, notional='940.00')
+    broker = Broker()
+    real = broker.place_stock_order
+
+    def place(request, **kw):  # Like the provider: an error in the caller's last check is "not sent".
+        def broken():
+            raise RuntimeError('database is locked')
+        try:
+            broken()
+        except Exception:
+            raise so.OrderNotSent('guard_failed') from None
+        return real(request, **kw)
+    broker.place_stock_order = place
+    ex = make(broker)
+    run(ex, at(DAY1, 9, 0, 5))
+    assert broker.sent == [] and ex.usage(DAY1).orders == 0 and ex.counters.sent == 0
+    assert [(o.state, o.code) for o in ledger.orders_for('i' * 20)] == [('rejected', 'pre_guard_failed')]
+    close(ex, DAY1)
+    assert ledger.get_intent('i' * 20).state == 'active'
+
+
+def test_a_ledger_error_after_the_reservation_marks_it_not_sent():
+    arm(legs=[{'board': 'odd', 'shares': 1}], shares=1, notional='940.00')
+    broker = Broker()
+    ex = make(broker)
+    real = ex.usage_before
+    failures = []
+
+    def flaky(order, today, orders=None):
+        if not failures:
+            failures.append(1)
+            raise RuntimeError('database is locked')
+        return real(order, today, orders)
+    ex.usage_before = flaky
+    run(ex, at(DAY1, 9, 0, 5))
+    assert broker.sent == [] and ex.usage(DAY1).orders == 0
+    assert [(o.state, o.code) for o in ledger.orders_for('i' * 20)] == [('rejected', 'pre_ledger_read')]
+    close(ex, DAY1)
+    assert ledger.get_intent('i' * 20).state == 'active'
+
+
+def test_when_even_the_unreserve_fails_the_reservation_stays_and_counts():
+    arm(legs=[{'board': 'odd', 'shares': 1}], shares=1, notional='940.00')
+    broker = Broker()
+    ex = make(broker)
+    real_move = ledger.move_order
+
+    def broken(order, today, orders=None):
+        raise RuntimeError('database is locked')
+    ex.usage_before = broken
+    ledger.move_order = lambda *a, **k: (_ for _ in ()).throw(RuntimeError('database is locked'))
+    try:
+        run(ex, at(DAY1, 9, 0, 5))
+    finally:
+        ledger.move_order = real_move
+    assert broker.sent == []
+    assert [o.state for o in ledger.orders_for('i' * 20)] == ['submitting']  # Fail-closed: counted, reconciled.
+    del ex.usage_before
+    assert ex.usage(DAY1).orders == 1
+
+
+@pytest.mark.parametrize('state,code,counts', [
+    ('accepted', '', True), ('rejected', 'no_funds', True), ('rejected', 'err_13033', True),
+    ('rejected', 'halted', False), ('rejected', 'orders_disabled', False), ('rejected', 'pre_band', False),
+    ('rejected', '', False)])
+def test_reached_broker(state, code, counts):
+    class Order:
+        pass
+    order = Order()
+    order.state, order.code = state, code
+    assert lx.reached_broker(order) is counts
 
 
 def test_refusal_after_a_partial_fill_stops_buying_but_keeps_selling():
@@ -1163,7 +1279,7 @@ def test_sell_never_includes_shares_bought_today():
     assert (broker.sent[-1].side, broker.sent[-1].shares) == ('sell', 5)
 
 
-def test_buy_too_big_for_any_day_freezes_even_when_others_used_the_day():
+def test_buy_too_big_for_the_limits_stays_active_even_when_others_used_the_day():
     broker = odd_unfilled_day()
     assert ledger.create_intent(KEY, 'j' * 20, OWNER, intent(legs=[{'board': 'odd', 'shares': 1}], shares=1,
                                                              notional='940.00', session=DAY2.isoformat()),
@@ -1172,7 +1288,7 @@ def test_buy_too_big_for_any_day_freezes_even_when_others_used_the_day():
     ex = make(broker, env={'SPARK_MAX_NOTIONAL_PER_DAY': '5000'})
     run(ex, at(DAY2, 9, 0, 5))
     run(ex, at(DAY2, 9, 1), mono=at(DAY2, 9, 1).timestamp() + 100)
-    assert ledger.get_intent('i' * 20).state == 'frozen'
+    assert ledger.get_intent('i' * 20).state == 'active'
 
 
 def test_sold_out_then_partial_rebuy_deleted_in_app_still_sells_the_new_shares():
@@ -1493,3 +1609,149 @@ def test_refused_cancel_then_deadline_warns_twice_to_the_owner_only():
     warned = [(o, t) for o, t, _ in notices if '撤單' in t]
     assert len(warned) == 2 and {o for o, _ in warned} == {OWNER}
     assert len([1 for _, t in warned if '撤單截止' in t]) == 1
+
+
+# -- limits (owner, 2026-12-18) and environment ---------------------------------
+FULL_SELL = {'SPARK_MAX_SELL_SHARES_PER_ORDER': '2000', 'SPARK_MAX_SELL_NOTIONAL_PER_ORDER': '3000000',
+             'SPARK_MAX_SELL_ORDERS_PER_DAY': '5', 'SPARK_MAX_SELL_NOTIONAL_PER_DAY': '5000000'}
+
+
+@pytest.mark.parametrize('missing', ['SPARK_MAX_SHARES_PER_ORDER', 'SPARK_MAX_NOTIONAL_PER_ORDER',
+                                     'SPARK_MAX_ORDERS_PER_DAY', 'SPARK_MAX_NOTIONAL_PER_DAY'])
+def test_no_buy_when_any_buy_limit_is_missing_and_nothing_freezes(missing):
+    arm(**ODD10)
+    broker, notices = Broker(), []
+    ex = make(broker, notices=notices, env={missing: ''})
+    run(ex, at(DAY1, 9, 0, 5))
+    run(ex, at(DAY1, 9, 1))
+    row = ledger.get_intent('i' * 20)
+    assert broker.sent == [] and row.state == 'active'
+    texts = [t for _, t, _ in notices if '下單額度' in t]
+    assert len(texts) == 1 and '今天不送新的買單' in texts[0]
+
+
+def test_bad_buy_limit_also_stops_buys_only():
+    arm(**ODD10)
+    broker, notices = Broker(), []
+    run(make(broker, notices=notices, env={'SPARK_MAX_ORDERS_PER_DAY': '0'}), at(DAY1, 9, 0, 5))
+    assert broker.sent == [] and any('格式錯誤' in t for _, t, _ in notices)
+    assert ledger.get_intent('i' * 20).state == 'active'
+
+
+def test_sells_and_cancels_go_on_without_buy_limits():
+    arm(**ODD10)
+    broker, notices = Broker(), []
+    ex = make(broker, notices=notices)
+    run(ex, at(DAY1, 9, 0, 5))
+    broker.fill(broker.sent[0], 4, 940.0)
+    close(ex, DAY1)
+    new_day(broker, DAY2)
+    broker.store['StkStoreList'][0].update(TradingQty=4, OddTradingQty=4)
+    ex = make(broker, notices=notices, env={'SPARK_MAX_NOTIONAL_PER_DAY': ''})
+    run(ex, at(DAY2, 9, 0, 5))
+    assert [(r.side, r.shares) for r in broker.sent[1:]] == [('sell', 4)]  # The re-buy of 6 waits for limits.
+    ledger.request_cancel('i' * 20, OWNER)
+    run(ex, at(DAY2, 9, 10), mono=at(DAY2, 9, 10).timestamp() + 100)
+    assert broker.sent[-1].action == 'cancel'
+
+
+def test_partly_set_sell_limits_stop_new_sells_only():
+    arm(**ODD10)
+    broker, notices = Broker(), []
+    ex = make(broker, notices=notices)
+    run(ex, at(DAY1, 9, 0, 5))
+    broker.fill(broker.sent[0], 4, 940.0)
+    close(ex, DAY1)
+    new_day(broker, DAY2)
+    broker.store['StkStoreList'][0].update(TradingQty=4, OddTradingQty=4)
+    ex = make(broker, notices=notices, env={'SPARK_MAX_SELL_SHARES_PER_ORDER': '100'})
+    run(ex, at(DAY2, 9, 0, 5))
+    assert [(r.side, r.shares) for r in broker.sent[1:]] == [('buy', 6)]
+    assert any('只設定了一部分' in t and '賣單' in t for _, t, _ in notices)
+    assert ledger.get_intent('i' * 20).state == 'holding'
+
+
+def test_explicit_sell_day_limit_skips_the_day_before_any_part_is_sent():
+    arm(legs=[{'board': 'regular', 'shares': 1000}, {'board': 'odd', 'shares': 10}], shares=1010,
+        notional='949400.00')
+    broker, notices = Broker(), []
+    ex = make(broker, notices=notices)
+    run(ex, at(DAY1, 9, 0, 5))
+    broker.fill(broker.sent[0], 1000, 940.0)
+    broker.fill(broker.sent[1], 10, 940.0)
+    close(ex, DAY1)
+    new_day(broker, DAY2)
+    broker.store['StkStoreList'][0].update(TradingQty=1010, OddTradingQty=10)
+    # 1000 @ 990 fits, the 10-share part would take the day over 990,000.
+    ex = make(broker, notices=notices, env={**FULL_SELL, 'SPARK_MAX_SELL_NOTIONAL_PER_DAY': '995000'})
+    run(ex, at(DAY2, 9, 0, 5))
+    assert [r for r in broker.sent if r.side == 'sell'] == []
+    assert any('超過賣出額度' in t for _, t, _ in notices)
+    close(ex, DAY2)
+    assert ledger.get_intent('i' * 20).state == 'holding'  # Kept; placed again on a later session.
+
+
+def test_explicit_sell_limits_count_every_order_of_the_day():
+    arm(**ODD10)
+    broker = Broker()
+    ex = make(broker)
+    run(ex, at(DAY1, 9, 0, 5))
+    broker.fill(broker.sent[0], 10, 940.0)
+    close(ex, DAY1)
+    new_day(broker, DAY2)
+    broker.store['StkStoreList'][0].update(TradingQty=10, OddTradingQty=10)
+    ex = make(broker, env={**FULL_SELL, 'SPARK_MAX_SELL_ORDERS_PER_DAY': '1'})
+    run(ex, at(DAY2, 9, 0, 5))
+    assert [(r.side, r.shares) for r in broker.sent[1:]] == [('sell', 10)]
+    assert ex.usage(DAY2, side='sell') == so.DayUsage(orders=1, notional=Decimal('9900.00'))
+    assert ex.usage(DAY2, side='buy') == so.DayUsage()  # Sells never use up the buy quota.
+
+
+@pytest.mark.parametrize('bought,sold,problem', [(10, 0, ''), (10, 10, ''), (0, 0, ''), (11, 0, 'over_bought'),
+                                                 (4, 5, 'over_sold'), (-1, 0, 'negative'), (4, -1, 'negative')])
+def test_position_problem(bought, sold, problem):
+    assert lx.position_problem(intent(**ODD10), bought, sold) == problem
+
+
+def test_abnormal_position_freezes_instead_of_selling(monkeypatch):
+    arm(**ODD10)
+    broker, notices = Broker(), []
+    ex = make(broker, notices=notices)
+    run(ex, at(DAY1, 9, 0, 5))
+    broker.fill(broker.sent[0], 4, 940.0)
+    close(ex, DAY1)
+    new_day(broker, DAY2)
+    broker.store['StkStoreList'][0].update(TradingQty=40, OddTradingQty=40)
+    ex = make(broker, notices=notices)
+    real = lx.position
+    monkeypatch.setattr(lx, 'position', lambda orders: (lambda b, c, s: (b, c, 7))(*real(orders)))  # sold 7 > bought 4
+    monkeypatch.setattr(ex, 'trusted', lambda row: True)
+    run(ex, at(DAY2, 9, 0, 5))
+    row = ledger.get_intent('i' * 20)
+    assert (row.state, row.reason) == ('frozen', 'position_over_sold')
+    assert not [r for r in broker.sent if r.side == 'sell']
+
+
+def test_uat_login_never_touches_the_ledger():
+    arm(**ODD10)
+    broker = Broker()
+    broker.settings.environment = 'UAT'
+    ex = make(broker)
+    run(ex, at(DAY1, 9, 0, 5))
+    assert broker.sent == [] and ledger.get_intent('i' * 20).state == 'armed' and ex.counters.halted == 1
+    from app.db import Session, Lease
+    with Session() as s:
+        assert s.query(Lease).count() == 0  # Not even the executor lease.
+
+
+def test_display_copies_and_test_cards_are_never_executed():
+    from app.db import put
+    # A saved test card, and a forged display copy claiming to be live: neither is a signed ledger row.
+    put('trade:intent:' + 'a' * 20, {'id': 'a' * 20, 'owner': OWNER, 'status': 'pending_review',
+                                     'intent': {**intent(**ODD10), 'execution': 'save_only'}})
+    put('trade:intent:' + 'b' * 20, {'id': 'b' * 20, 'owner': OWNER, 'status': 'armed',
+                                     'intent': {**intent(**ODD10), 'execution': 'live_v1'}})
+    assert not lx.needs_run(DAY1)
+    broker = Broker()
+    run(make(broker), at(DAY1, 9, 0, 5))
+    assert broker.sent == []
