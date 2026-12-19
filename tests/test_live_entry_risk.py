@@ -62,10 +62,3 @@ def test_slow_read_times_out(monkeypatch):
     assert risk.shadow('Uowner', timeout=0.2) == {'status': 'unavailable', 'reason': 'timeout'}
     gate.set()
 
-
-def test_blocked_guard_is_bounded(monkeypatch):
-    import threading
-    gate = threading.Event()
-    assert risk.shadow('Uowner', timeout=0.2, guard=lambda: gate.wait(5)) == {
-        'status': 'unavailable', 'reason': 'timeout'}
-    gate.set()

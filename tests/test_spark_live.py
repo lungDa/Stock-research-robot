@@ -333,38 +333,29 @@ def test_executor_keeps_the_session_after_the_close_until_settled():
 def test_entry_risk_shadow_failure_keeps_the_run_result(monkeypatch):
     from app.trading import live_entry_risk
 
-    def boom(owner, guard=None):
-        guard()
+    def boom(owner):
         raise RuntimeError('db')
     monkeypatch.setattr(live_entry_risk, 'shadow', boom)
 
     class Leased(FakeExecutor):
         owner = 'Uowner'
         _owner_token = 'tok'
-        renewals = 0
 
         def hold_lease(self):
-            type(self).renewals += 1
+            raise AssertionError('the shadow must not renew or take the lease')
     result, _, _ = run_job(at(9, 0), wants={}, needs_orders=lambda day: True, executor_factory=Leased)
-    assert result['state'] == 'ok' and Leased.renewals == 1
+    assert result['state'] == 'ok'
     assert result['entry_risk_shadow'] == {'status': 'unavailable', 'reason': 'error'}
 
 
-def test_entry_risk_shadow_skips_when_the_lease_is_lost(monkeypatch):
+def test_entry_risk_shadow_skips_without_a_lease(monkeypatch):
     from app.trading import live_entry_risk
-    from app.trading.live_executor import Halt
     called = []
-    real = live_entry_risk.shadow
-    monkeypatch.setattr(live_entry_risk, 'shadow', lambda owner, guard=None: real(owner, guard=guard))
-    from app.trading import live_performance
-    monkeypatch.setattr(live_performance, 'read_live_performance', lambda owner: called.append(owner))
+    monkeypatch.setattr(live_entry_risk, 'shadow', lambda owner: called.append(owner))
 
-    class Lost(FakeExecutor):
+    class NoLease(FakeExecutor):
         owner = 'Uowner'
-        _owner_token = 'tok'
-
-        def hold_lease(self):
-            raise Halt('lease_lost')
-    result, _, _ = run_job(at(9, 0), wants={}, needs_orders=lambda day: True, executor_factory=Lost)
+        _owner_token = None
+    result, _, _ = run_job(at(9, 0), wants={}, needs_orders=lambda day: True, executor_factory=NoLease)
     assert result['state'] == 'ok' and called == []
     assert result['entry_risk_shadow'] == {'status': 'unavailable', 'reason': 'no_lease'}
