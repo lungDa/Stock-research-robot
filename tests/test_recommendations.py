@@ -207,8 +207,10 @@ def test_four_report_recovers_independently_of_existing_main_outbox(monkeypatch,
     four_text='saved four' if four_pending else 'new four'
     assert sum(call[1]==four_text for call in calls)==1
     assert sum(call[1]=='saved main' for call in calls)==(0 if main_sent else 1)
+    if not main_sent:
+        assert calls[0]==('Ualice','saved main','main-retry')  # Top 10 goes first.
     if four_pending:
-        assert calls[0]==('Ualice','saved four','four-retry')
+        assert ('Ualice','saved four','four-retry') in calls
         assert refreshed==[]
     else:
         assert refreshed==[('Ualice','2026-11-09')]

@@ -6,10 +6,14 @@ import re
 import pandas as pd
 
 from app.db import get_many
-from app.services.defensive_model import BENCHMARK_WEIGHTS, HOLDING_SESSIONS, LOOKBACK_YEARS, backtest
+from app.services.defensive_model import (
+    BENCHMARK_WEIGHTS, HOLDING_SESSIONS, LOOKBACK_YEARS, backtest, compare_risk_policies,
+)
+from app.services.defensive_regime import regime_at
 from app.services.defensive_notifications import RISK_SNAPSHOT
 from app.services.defensive_research import market_context
 from app.services.freshness import TAIPEI
+from app.trading.return_costs import asset_type_for
 
 LABELS = {'buy': '建議買進', 'hold': '持續持有', 'watch': '觀望',
           'reduce': '建議減碼', 'exit': '建議退場'}
@@ -50,6 +54,8 @@ def report(symbol, now, *, holding=False, benchmark='combined'):
     ma20 = prices.rolling(20).mean()
     ma60 = prices.rolling(60).mean()
     keys = [f'{RISK_SNAPSHOT}:session:{day}' for day in days]
+    index_rows = docs.get('defensive:tw_indices', {}).get('rows', {})
+    sessions = list(days)
     signals = {}
     management = {}
     levels = {}
@@ -75,16 +81,20 @@ def report(symbol, now, *, holding=False, benchmark='combined'):
             action = swing_action(prices[day], ma20[day], ma60[day], level, holding=False)
             management[stamp] = swing_action(prices[day], ma20[day], ma60[day], level, holding=True)
             if action == 'buy':
-                signals[stamp] = {'action': action, 'level': level, 'benchmark': benchmark}
+                signals[stamp] = {'action': action, 'level': level, 'benchmark': benchmark,
+                                  'regime': regime_at(index_rows, sessions, stamp),
+                                  'regime_descriptive': regime_at(index_rows, sessions, stamp, strict=False)}
 
     opens = pd.DatetimeIndex([datetime.combine(date.fromisoformat(day), time(9), TAIPEI)
                               for day in days])
     opening_prices = pd.Series([bars.get(day, {}).get('open') for day in days], index=opens, dtype=float)
     # Keep the full exchange index. Missing bars suppress affected trades, not sessions.
-    def simulate(position_signals):
-        return {str(years): {str(duration): backtest(
+    asset_type = asset_type_for(symbol)
+
+    def simulate(position_signals, run=backtest):
+        return {str(years): {str(duration): run(
             opening_prices, signals, closes[-1], years, duration,
-            allow_missing_opens=True, management=position_signals,
+            allow_missing_opens=True, management=position_signals, asset_type=asset_type,
         ) for duration in HOLDING_SESSIONS} for years in LOOKBACK_YEARS}
 
     today = str(end)
@@ -95,10 +105,15 @@ def report(symbol, now, *, holding=False, benchmark='combined'):
         'action': action, 'label': LABELS[action], 'risk_level': levels.get(today),
         'verified_risk_sessions': len(levels), 'entry_signals': len(signals),
         'backtests': simulate(None), 'managed_backtests': simulate(management),
+        'risk_policy_comparison': {'fixed': simulate(None, compare_risk_policies),
+                                   'managed': simulate(management, compare_risk_policies)},
         'limitations': [
             '僅採本系統曾保存的已驗證收盤風險，早期日期缺檔時不產生歷史訊號。',
             '持倉管理模式首次減碼賣出原持倉 50%，剩餘部位依退場訊號或持有期出場。進場規則使用所選基準的風險紀錄。',
             '單一基準只採當時的單指標跌幅門檻。早期未保存單基準等級的觀測不納入獨立回測。',
             '使用資料源目前提供的還原日線，未核對歷史版本修訂或逐日財報公布時點。',
+            '多空分類為電子類指數趨勢（收盤相對 60 日均線與均線 20 日斜率），不是整體大盤；'
+            '嚴格模式只用訊號當時已觀測到的指數收盤，補抓的歷史資料歸為未知。',
+            '風控對照（連虧 3 筆或回撤 10% 後暫停 20 個交易日）為研究參數，不是實單設定。',
         ],
     }

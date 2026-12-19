@@ -8,9 +8,14 @@ Logs counts and exception class names only, never subscriber ids or message text
 
 GitHub's cron fires this workflow only a few times a day, so ``--loop`` keeps
 one run polling every 15 minutes for about 5 h 10 min and then dispatches the
-workflow again (self-relay). A DB lease keeps a single loop alive; late
-scheduled runs see it and exit at once, and they restart the chain if it broke.
+workflow again (self-relay). The workflow's concurrency group keeps a single
+loop; late scheduled runs wait as the next run and restart the chain if it
+broke. Between passes, and on passes where no feed changed, the database is
+left alone so Neon can suspend it (2026-12-19: the always-awake loop helped
+use up the free compute quota).
 """
+import hashlib
+import json
 import os
 import time
 
@@ -101,14 +106,10 @@ def _run_owned(owner, *, dry_run, loader, push, quota):
     return result
 
 
-LOOP_KEY = "disclosures:loop"
-TEST_LOOP_KEY = "disclosures:loop:branch"  # Branch test runs never block the main chain.
-LOOP_LEASE = 30 * 60               # Renewed at every pass and while waiting.
-SAFE_UNCONFIRMED = LOOP_LEASE - 5 * 60  # Without a confirmed renewal this long, stop polling.
 INTERVAL = 15 * 60
 OFFSET = 7 * 60                    # Passes at :07, :22, :37, :52.
 LOOP_SECONDS = 5 * 3600 + 10 * 60  # The step allows 350 min: 40 min left for the last pass and hand-over.
-HANDOFF_WAIT = LOOP_LEASE + 5 * 60  # A hand-over run waits this long for a lease the old run failed to release.
+REFRESH = 2 * 3600                 # Write to the database at least this often (STALE is 3 h).
 STALE = 3 * 3600                   # A feed without success this long fails the run.
 BAD_STREAK = 4                     # Consecutive passes with a crash or failed LINE sends (1 h) fail the run.
 SELF = "disclosures.yml"
@@ -149,104 +150,133 @@ def dispatch(workflow, env):  # pragma: no cover - calls GitHub
     if not token or not repo:
         raise RuntimeError("not_configured")
     reply = requests.post(f"https://api.github.com/repos/{repo}/actions/workflows/{workflow}/dispatches",
-                          json={"ref": "main", "inputs": {"handoff": "true"}}, timeout=(5, 15),
+                          json={"ref": "main"}, timeout=(5, 15),
                           headers={"Authorization": "Bearer " + token, "Accept": "application/vnd.github+json",
                                    "X-GitHub-Api-Version": "2022-11-28"})
     if reply.status_code != 204:
         raise DispatchError(reply.status_code)
 
 
+def _fingerprint(payload):
+    """Content hash that ignores row order (a reordered answer is not news)."""
+    def digest(value):
+        return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
+    rows = payload.get("records") if isinstance(payload, dict) else payload
+    if isinstance(rows, list):
+        # A cut-off answer turning complete matters (the first complete one sets the baseline).
+        complete = payload.get("complete") if isinstance(payload, dict) else True
+        return digest([complete, sorted(digest(row) for row in rows)])
+    return digest(payload)
+
+
+def quiet_passes(*, fetch=None, full=None, maintenance=None, clock=time.time, refresh=REFRESH):
+    """A pass function that leaves the database alone while nothing changed.
+
+    Neon suspends the database after 5 idle minutes and bills the time it is awake, so the
+    feeds are fetched first (no database) and compared with what the last database pass saw.
+    The database is used only when a feed's content changed, a feed that failed then answers
+    again, the last database pass did not finish cleanly, or ``refresh`` has passed.
+    """
+    fetch = fetch or disclosures._load
+    full = full or run
+    maintenance = maintenance or maintenance_on
+    memo = {"prints": {}, "errors": set(), "at": None, "clean": False, "started": None, "ok_at": {}, "before": {}}
+    names = {url: f"{kind}:{market}" for (kind, market), url in disclosures.FEEDS.items()}
+
+    def one():
+        now = clock()
+        memo["started"] = now if memo["started"] is None else memo["started"]
+        payloads, prints, errors = {}, {}, set()
+        for (kind, market), url in disclosures.FEEDS.items():
+            try:
+                payloads[url] = fetch(url)
+                prints[url] = _fingerprint(payloads[url])
+                disclosures.fetch(kind, market, lambda _url, _p=payloads[url]: _p)  # parses = usable answer
+                memo["ok_at"][url] = now
+            except Exception as exc:
+                payloads[url] = payloads.get(url, exc)  # an unparsable answer is left for run() to record
+                errors.add(url)
+                # Tracked here too: a long outage that ends before the run does must still count.
+                # Before the first success of this run, count from the last success the database saw.
+                since = memo["ok_at"].get(url, memo["before"].get(url, memo["started"]))
+                if now - since > STALE:
+                    one.stale_seen.add(names[url])
+        changed = any(memo["prints"].get(url) != fp for url, fp in prints.items())
+        recovered = bool(memo["errors"] - errors)
+        due = memo["at"] is None or now - memo["at"] >= refresh
+        if not (changed or recovered or due or not memo["clean"]):
+            memo["errors"] |= errors  # so a feed that fails now and answers later is recorded then
+            return {"status": "finished", "database": "skipped", "feed_errors": len(errors)}
+        if maintenance():
+            return {"status": "maintenance"}
+
+        def loader(url):
+            value = payloads[url]
+            if isinstance(value, Exception):
+                raise value
+            return value
+        memo["clean"] = False  # if the pass crashes, the next one writes again
+        if memo["at"] is None:  # first database pass: an outage may have started in an earlier run
+            for (kind, market), url in disclosures.FEEDS.items():
+                last = disclosures.feed_state(kind, market).get("last_success_at")
+                if isinstance(last, (int, float)):
+                    memo["before"][url] = last
+                    if url in errors and url not in memo["ok_at"] and now - last > STALE:
+                        one.stale_seen.add(names[url])  # already out for 3 h when this run began
+        outcome = full(loader=loader)
+        # A LINE quota stop waits for the refresh instead of waking the database every 15 min.
+        memo.update(prints={**memo["prints"], **prints}, errors=errors, at=clock(),
+                    clean=outcome.get("status") in ("finished", "partial") and not outcome.get("failed"))
+        return outcome
+    one.stale_seen = set()
+    return one
+
+
 def _bad(outcome):
     return outcome.get("status") == "error" or bool(outcome.get("failed"))
 
 
-def loop(*, seconds=LOOP_SECONDS, relay=False, handoff=False, key=LOOP_KEY, env=None, clock=time.time,
-         sleep=time.sleep, once=None, send=dispatch, maintenance=maintenance_on, lease=None, state=None):
+def loop(*, seconds=LOOP_SECONDS, relay=False, env=None, clock=time.time, sleep=time.sleep, once=None,
+         send=dispatch, state=None):
     """Poll every INTERVAL until ``seconds`` pass, then hand over to a fresh run when ``relay``.
 
-    ``handoff`` marks a run dispatched by the previous loop: if that loop could not release its
-    lease, wait for it to lapse instead of exiting, so the chain does not break.
+    One loop at a time is GitHub's job (workflow concurrency group), not a database lease, so
+    waiting between passes never touches the database.
     """
-    from app import db
     env = os.environ if env is None else env
-    once = once or run
-    acquire, renew, release = lease or (db.acquire_lease, db.renew_lease, db.release_lease)
-    started = clock()                  # Counted from job start, so a hand-over wait is inside the budget.
+    once = once or quiet_passes(clock=clock)
+    started = clock()
     deadline = started + seconds
-    init_db()
-    owner = acquire(key, LOOP_LEASE)
-    while not owner and handoff and clock() - started < HANDOFF_WAIT:
-        sleep(60)
-        owner = acquire(key, LOOP_LEASE)
-    if not owner:
-        result = {"status": "loop_running"}
-        print(result)
-        return result
-    passes = partial = streak = worst_streak = 0
-    stop, stale_seen = "", set()
-    confirmed = clock()
-
-    def still_ours():
-        nonlocal confirmed
+    passes = partial = streak = worst_streak = skipped = 0
+    stop = ""
+    while True:
         try:
-            ok = renew(key, owner, LOOP_LEASE)
+            outcome = once()
+        except Exception as exc:
+            outcome = {"status": "error", "error": type(exc).__name__}
+            print(outcome)
+        if outcome.get("status") == "maintenance":
+            stop = "maintenance"
+            break
+        passes += 1
+        skipped += outcome.get("database") == "skipped"
+        partial += outcome.get("status") != "finished"
+        streak = streak + 1 if _bad(outcome) else 0
+        worst_streak = max(worst_streak, streak)
+        slot = next_slot(clock())
+        if slot >= deadline:
+            break
+        while clock() < slot:
+            sleep(min(300, max(1, slot - clock())))
+    stale = []
+    if stop != "maintenance":
+        try:
+            stale = stale_feeds(clock(), state)
         except Exception:
-            # A DB blip: keep going while the lease cannot have lapsed yet.
-            return clock() - confirmed < SAFE_UNCONFIRMED
-        if ok:
-            confirmed = clock()
-        return ok
-
-    try:
-        while True:
-            try:
-                if maintenance():
-                    stop = "maintenance"
-                    break
-                outcome = once()
-            except Exception as exc:
-                outcome = {"status": "error", "error": type(exc).__name__}
-                print(outcome)
-            passes += 1
-            partial += outcome.get("status") != "finished"
-            streak = streak + 1 if _bad(outcome) else 0
-            worst_streak = max(worst_streak, streak)
-            try:
-                stale_seen.update(stale_feeds(clock(), state))
-            except Exception:
-                stale_seen.add("unknown")
-            slot = next_slot(clock())
-            if slot >= deadline:
-                break
-            while clock() < slot:  # Wait in steps so the lease never lapses.
-                if not still_ours():
-                    stop = "lease_lost"
-                    break
-                sleep(min(300, max(1, slot - clock())))
-            if stop:
-                break
-            if not still_ours():
-                stop = "lease_lost"
-                break
-        # Health snapshot before letting a new run in: it could change the feed state.
-        if stop != "maintenance":
-            try:
-                stale_seen.update(stale_feeds(clock(), state))
-            except Exception:
-                stale_seen.add("unknown")
-    finally:
-        released = False
-        for attempt in range(3):
-            try:
-                release(key, owner)
-                released = True
-                break
-            except Exception:
-                if attempt < 2:
-                    sleep(5 * 3 ** attempt)
+            stale = ["unknown"]
+        stale = sorted(set(stale) | getattr(once, "stale_seen", set()))
     relayed, relay_error = False, ""
     if relay and stop != "maintenance":
-        # Hand over even after a lost lease or bad health: the next run sorts out who owns the loop.
         for attempt in range(3):
             try:
                 send(SELF, env)
@@ -256,13 +286,13 @@ def loop(*, seconds=LOOP_SECONDS, relay=False, handoff=False, key=LOOP_KEY, env=
                 relay_error = f"http_{exc.status}" if isinstance(exc, DispatchError) else type(exc).__name__
                 if attempt < 2:
                     sleep(5 * 4 ** attempt)
-    result = {"status": stop or "done", "passes": passes, "partial_passes": partial,
+    result = {"status": stop or "done", "passes": passes, "database_skipped": skipped, "partial_passes": partial,
               "worst_bad_streak": worst_streak, "minutes": int((clock() - started) // 60),
-              "released": released, "relayed": relayed, "stale": sorted(stale_seen)}
+              "relayed": relayed, "stale": stale}
     if relay_error and not relayed:
         result["relay_error"] = relay_error
     print(result)
-    if (relay and stop != "maintenance" and not relayed) or stale_seen or worst_streak >= BAD_STREAK:
+    if (relay and stop != "maintenance" and not relayed) or stale or worst_streak >= BAD_STREAK:
         result["failed"] = True
     return result
 
@@ -274,9 +304,7 @@ def main(argv):
             if minutes < 0:
                 raise ValueError("negative minutes")
             minutes = min(minutes, LOOP_SECONDS // 60)
-            on_main = os.getenv("GITHUB_REF") == "refs/heads/main"
-            outcome = loop(seconds=minutes * 60, relay=on_main, key=LOOP_KEY if on_main else TEST_LOOP_KEY,
-                           handoff=on_main and os.getenv("HANDOFF") == "true")
+            outcome = loop(seconds=minutes * 60, relay=os.getenv("GITHUB_REF") == "refs/heads/main")
         except Exception as exc:
             print({"status": "error", "error": type(exc).__name__})
             raise SystemExit(1) from None

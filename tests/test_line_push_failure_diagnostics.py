@@ -28,6 +28,7 @@ def _setup(monkeypatch, *responses):
     monkeypatch.setattr(line, "settings", SimpleNamespace(line_token="private-test-token"))
     monkeypatch.setattr(recommend, "get", store.get)
     monkeypatch.setattr(recommend, "put", store.__setitem__)
+    monkeypatch.setattr(recommend, "claim", lambda k, v: k not in store and store.setdefault(k, v) is v)
 
     def post(url, *, json, headers, timeout):
         requests.append((url, json, headers["X-Line-Retry-Key"]))

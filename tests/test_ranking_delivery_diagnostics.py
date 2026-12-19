@@ -4,6 +4,8 @@ import json
 import threading
 
 import pytest
+
+from tests import ranking_store
 from requests import HTTPError
 
 from app.api import scheduled_reports
@@ -78,10 +80,8 @@ def test_quota_diagnostics_use_worker_result_without_external_calls(monkeypatch,
     monkeypatch.setattr(recommend, "get", lambda *a, **k: None)
     monkeypatch.setattr(recommend, "target_day", lambda day, slot: day)
 
-    @contextmanager
-    def lease(*args, **kwargs):
-        yield True
-    monkeypatch.setattr(recommend, "leased", lease)
+    ranking_store.install(monkeypatch, recommend, {})
+    monkeypatch.setattr(recommend, "get", lambda *a, **k: None)
     def reject():
         raise HTTPError("private token in error body")
 
@@ -111,8 +111,7 @@ def test_real_worker_four_only_not_counted_as_top10(monkeypatch, capsys):
     monkeypatch.setattr(recommend, "member_users", lambda: ["private-user"])
     monkeypatch.setattr(recommend, "can_use_personal", lambda user: True)
     monkeypatch.setattr(recommend, "preferences", lambda user: {"enabled": False})
-    monkeypatch.setattr(recommend, "get", store.get)
-    monkeypatch.setattr(recommend, "put", store.__setitem__)
+    ranking_store.install(monkeypatch, recommend, store)
     monkeypatch.setattr(recommend, "quota", lambda: 100)
     monkeypatch.setattr(recommend, "target_day", lambda day, slot: day)
     monkeypatch.setattr(reporting, "preferences", lambda user: {"enabled": True})
@@ -122,10 +121,6 @@ def test_real_worker_four_only_not_counted_as_top10(monkeypatch, capsys):
     # refresh_cached is faked above; never download the TWSE/TPEx snapshots.
     monkeypatch.setattr(recommend, "ranking_snapshots", lambda target: {})
 
-    @contextmanager
-    def lease(*args, **kwargs):
-        yield True
-    monkeypatch.setattr(recommend, "leased", lease)
     report = recommend.run_with_diagnostics("evening", source="http_scheduler", dry_run=False, now=NOW)
     event, = _events(capsys)
     assert report["messages_sent"] == 1
