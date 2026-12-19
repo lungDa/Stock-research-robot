@@ -1,6 +1,6 @@
 """少量盤後主動關懷。沿用單檔通知槽位，不自行擴大額度。"""
 import time,uuid,requests
-from app.db import get,put
+from app.db import get,get_many,put
 from app.services import assistant
 from app.services.watchlist import watches
 
@@ -18,8 +18,13 @@ def nudge(user,day,now,remaining,cap,reserve,push,deadline,local):
     if not pending:
         if tracked:
             # 同日任何單檔訊號已送達，就不另外補摘要。
-            if any(get('signal:state:'+user+':'+s,{}).get('pending') for s in tracked):return remaining
-            if any(get('signal:state:'+user+':'+s,{}).get('sent_at',0)>=local.replace(hour=0,minute=0,second=0,microsecond=0).timestamp() for s in tracked):return remaining
+            # Batched reads at decision time (get_many takes at most 80 keys).
+            keys=['signal:state:'+user+':'+s for s in tracked];states={}
+            for start in range(0,len(keys),80):states.update(get_many(keys[start:start+80]))
+            signals=[states.get('signal:state:'+user+':'+s,{}) for s in tracked]
+            if any(state.get('pending') for state in signals):return remaining
+            midnight=local.replace(hour=0,minute=0,second=0,microsecond=0).timestamp()
+            if any(state.get('sent_at',0)>=midnight for state in signals):return remaining
             report=get('scan:latest',{})
             if not report.get('updated_at'):return remaining
             from datetime import datetime

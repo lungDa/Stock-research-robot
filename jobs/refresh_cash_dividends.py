@@ -9,7 +9,7 @@ from app.providers.source_errors import describe
 from app.services.freshness import local_now
 from app.services.data_queue import requested,source_slot
 from app.services.accounts import member_users
-from app.services.watchlist import watches
+from app.services.watchlist import watched_symbols
 
 
 def universe():
@@ -32,10 +32,11 @@ def _priority_and_market(symbols,years):
     """Return (priority, market, complete, years) for an explicit or scheduled run."""
     if symbols is not None:
         return sorted({normalize(s) for s in symbols if s.strip()}),[],False,years
-    priority=list(dict.fromkeys(list(requested())+[s for u in member_users() for s in watches(u)]+
+    users=member_users()
+    priority=list(dict.fromkeys(list(requested())+watched_symbols(users)+
         [normalize(s) for s in os.getenv('ANNUAL_SYMBOLS','').split(',') if s.strip()]))
     market,complete=universe()
-    for user in member_users():
+    for user in users:
         from app.services.multifactor import settings_for
         rules=settings_for(user).get('stock_rules',[])
         years=max([years]+[r['years'] for r in rules if r.get('enabled') and r.get('metric') in ('fcf_coverage','dividend_streak')])

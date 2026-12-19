@@ -207,7 +207,9 @@ def test_quote_and_rating_are_unchanged_and_need_far_fewer_reads(taiwan_market, 
         stop()
     assert comparable(sharing) == comparable(plain)
     assert all(item['adjustment_status'] == 'verified' for item in sharing)
-    assert shared_reads_count * 2 < plain_reads
+    # Plain reads already share the calendar within each call, so the job-wide
+    # sharing saves about a third more (85 -> 45 on this fixture).
+    assert shared_reads_count * 3 < plain_reads * 2
 
 
 def test_catalog_reader_sees_a_catalog_written_during_the_run():
@@ -238,3 +240,22 @@ def test_snapshot_needing_evening_refresh_re_checks_the_database_first(monkeypat
         db.forget_shared(['official:snapshot:TW'])
         assert taiwan_official.cached('snapshot:TW', 3600, loader)['2330']['close'] == 9
     assert calls == [1]
+
+
+def test_cached_quote_reads_calendar_once_and_batches_quote_documents(taiwan_market):
+    """One LINE quote lookup: the calendar is read once, the quote and its
+    Taiwan backups in one statement (23 document SELECTs before, 7 now)."""
+    import time
+    from app.services.research import cached_quote
+    from app.services.freshness import local_now
+    day = local_now().date().isoformat()
+    put('quote:2330.TW', {'symbol': '2330.TW', 'name': '台積電', 'kind': 'STOCK', 'currency': 'TWD',
+                          'price': 100.0, 'date': day, 'history': [], 'price_basis': '未還原收盤價',
+                          'cached_at': time.time(), 'source': 'fixture'})
+    seen, stop = _count_selects()
+    try:
+        quote = cached_quote('2330.TW')
+    finally:
+        stop()
+    assert quote['symbol'] == '2330.TW' and quote['price'] == 100.0
+    assert len(seen) <= 7, len(seen)

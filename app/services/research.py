@@ -1,3 +1,4 @@
+import copy
 import time
 import logging
 from datetime import datetime,timezone
@@ -5,6 +6,7 @@ from app.db import get,put,get_many
 from app.providers.market import fetch
 from app.services.analysis import enrich
 from app.services.stock_identity import canonical_symbol, canonical_symbols
+from app.services.trading_calendar import calendar_snapshot
 
 
 from app.services.freshness import needs_evening_refresh,local_now,mark_cached,quote_due
@@ -42,6 +44,7 @@ def annual_only(symbol):
         'cached_at':time.time(),'updated_at':financial.get('updated_at') or shared.get('updated_at'),
         'warnings':['行情暫不可用：僅顯示已下載的年度財報；價格、均線與動能缺資料。']})
 
+@calendar_snapshot
 def research(symbol,refresh=False):
     symbol=canonical_symbol(symbol)
     preferred=shared_us_quote(symbol)
@@ -88,6 +91,7 @@ def research(symbol,refresh=False):
     return mark_cached(data)
 
 
+@calendar_snapshot
 def quotes_for(symbols):
     symbols = canonical_symbols(symbols)
     keys=['quote:'+s for s in symbols]+['usdaily:quote:'+s for s in symbols if not s.endswith(('.TW','.TWO'))]
@@ -106,12 +110,25 @@ def quotes_for(symbols):
         if quote:results.append(mark_cached(quote))
     return results
 
+@calendar_snapshot
 def cached_quote(symbol):
+    """Read-only quote for one symbol, as used by LINE commands and the notify job.
+
+    The quote and its Taiwan backups come from one batched read, and the
+    trading calendar is read once per call instead of once per freshness check."""
     symbol=canonical_symbol(symbol)
     preferred=shared_us_quote(symbol)
     if preferred:return mark_cached(preferred)
-    data=get('quote:'+symbol)
-    data=prefer_tw_backup(symbol,data)
+    keys=['quote:'+symbol]
+    if symbol.endswith(('.TW','.TWO')):
+        keys+=['twdaily:quote:'+symbol,'annual:feed:'+symbol+':TaiwanStockPrice']
+    documents=get_many(keys)
+    def read(key,default=None):
+        # Each reader gets its own copy, as separate get() calls would give.
+        if key in keys:return copy.deepcopy(documents.get(key,default))
+        return get(key,default)
+    data=read('quote:'+symbol)
+    data=prefer_tw_backup(symbol,data,read)
     if data and symbol.endswith(('.TW','.TWO')):
         from app.providers.fundamentals import attach
         from app.providers.taiwan_official import refresh_cached_history

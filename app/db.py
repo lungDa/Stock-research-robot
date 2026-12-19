@@ -260,6 +260,14 @@ def documents_with_prefix(prefix, limit=100):
             select(Document).where(Document.key.startswith(prefix, autoescape=True)).order_by(Document.key).limit(limit))}
 
 
+def document_keys_with_prefix(prefix, limit=100):
+    """Keys only, in the same order and limit as documents_with_prefix()."""
+    from sqlalchemy import select
+    with Session() as s:
+        return list(s.scalars(
+            select(Document.key).where(Document.key.startswith(prefix, autoescape=True)).order_by(Document.key).limit(limit)))
+
+
 def acquire_lease(key, seconds=180):
     """Atomic across processes and hosts, with bounded crash recovery."""
     import time,secrets
