@@ -62,6 +62,11 @@ jobs:
           SPARK_MAX_NOTIONAL_PER_ORDER: ${{ vars.SPARK_MAX_NOTIONAL_PER_ORDER }}
           SPARK_MAX_ORDERS_PER_DAY: ${{ vars.SPARK_MAX_ORDERS_PER_DAY }}
           SPARK_MAX_NOTIONAL_PER_DAY: ${{ vars.SPARK_MAX_NOTIONAL_PER_DAY }}
+          # Sell limits: all four or none (none = each sell capped by the shares its order bought).
+          SPARK_MAX_SELL_SHARES_PER_ORDER: ${{ vars.SPARK_MAX_SELL_SHARES_PER_ORDER }}
+          SPARK_MAX_SELL_NOTIONAL_PER_ORDER: ${{ vars.SPARK_MAX_SELL_NOTIONAL_PER_ORDER }}
+          SPARK_MAX_SELL_ORDERS_PER_DAY: ${{ vars.SPARK_MAX_SELL_ORDERS_PER_DAY }}
+          SPARK_MAX_SELL_NOTIONAL_PER_DAY: ${{ vars.SPARK_MAX_SELL_NOTIONAL_PER_DAY }}
         run: python -m jobs.spark_live
   next-wake:
     # Separate job without Yuanta credentials: hand over to trade-wake.yml, which
