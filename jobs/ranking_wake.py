@@ -265,6 +265,8 @@ def run(env=None, *, clock=time.time, sleep=time.sleep, session=None, read=None,
             counts[slot] = RETRY_CAP
             return None
         counts[slot] = spent(slot) + 1
+        if clock() >= min(retry_until, day_end):
+            return None  # The reservation itself took us past the last dispatch time.
         mark, run_id = clock(), None
         try:
             run_id = send(WORKER, {'slot': slot, 'catch_up': 'true', 'send': 'true'}, env)

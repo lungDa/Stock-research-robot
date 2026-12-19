@@ -428,3 +428,12 @@ def test_a_finished_run_is_checked_right_away():
     assert out['state'] == 'done_for_today'
     assert fake.now() <= at(19, 34)  # Not a REFRESH later.
     assert len(fake.workers()) == 1
+
+
+def test_no_dispatch_when_the_reservation_ran_past_the_deadline():
+    fake = Fake(at(23, 29, 58))
+    morning_done(fake)
+    slow_reserve = fake.reserve
+    fake.reserve = lambda key, cap: fake.sleep(3) or slow_reserve(key, cap)
+    out = fake.run()
+    assert fake.workers() == [] and out['state'] == 'unfinished'
