@@ -228,3 +228,156 @@ def test_rolling_missing_by_year_counts_only_rows_with_year_detail():
     assert out['TWO']['missing_by_year_audited'] == {} and out['TWO']['year_split_symbols'] == 0
     # Year detail never changes the coverage ratio itself.
     assert out['TW']['coverage_ratio_audited'] == round(56 / 62, 4)
+
+
+def test_pre_listing_items_are_counted_but_never_change_the_gate_ratio():
+    from jobs.v26_market_coverage import pre_listing
+    six = {'missing_years': {'cash_dividend_years': [2016, 2017, 2018, 2024], 'eps': [2021],
+                             'revenue_cagr': [2025]}}
+    # Listed 2019: dividend years 2016-2018 and nothing else are pre-listing.
+    assert pre_listing(six, 2019, 2026) == {'expected': 3, 'missing': 3}
+    assert pre_listing(six, 2022, 2026) == {'expected': 6 + 1 * 4, 'missing': 3 + 1}
+    assert pre_listing(six, None, 2026) is None
+    now = 1_800_000_000
+    rows = {'2330.TW': {'six_known': 27, 'six_expected': 31, 'missing_by_factor': {'cash_dividend_years': 4},
+                        'pre_listing': {'expected': 3, 'missing': 3}},
+            '2317.TW': {'six_known': 31, 'six_expected': 31, 'missing_by_factor': {},
+                        'pre_listing': {'expected': 2, 'missing': 0}},
+            '1101.TW': {'six_known': 30, 'six_expected': 31, 'missing_by_factor': {'eps': 1},
+                        'pre_listing': {'expected': 1, 'missing': 5}}}   # invalid: ignored
+    tw = accumulate({}, list(rows), rows, 2026, now, True)['summary']['markets']['TW']
+    assert tw['coverage_ratio_audited'] == round(88 / 93, 4)
+    assert tw['listing_known_symbols'] == 2
+    assert (tw['pre_listing_expected_items'], tw['pre_listing_missing_items']) == (5, 3)
+    # Only the two stocks with a valid listing split (58/62); 1101 is not mixed in.
+    assert (tw['listing_subset_known_items'], tw['listing_subset_expected_items']) == (58, 62)
+    assert tw['coverage_ratio_listing_subset'] == round(58 / 62, 4)
+    assert tw['pre_listing_known_items'] == 2
+    assert tw['coverage_ratio_listed_years'] == round((58 - 2) / (62 - 5), 4)
+
+
+def test_registry_keeps_listing_date_outside_identity():
+    from jobs import v26_official_catalog as catalog
+    rows = [{'公司代號': '2330', '公司名稱': '台積電', '上市日期': '19940905'},
+            {'SecuritiesCompanyCode': '6488', 'CompanyName': '環球晶', 'DateOfListing': '20150925'},
+            {'公司代號': '1101', '公司名稱': '台泥', '上市日期': '1962020'}]
+    found = catalog.parse_companies(rows)
+    assert found['2330'] == {'kind': 'STOCK', 'name': '台積電', 'listed': '1994-09-05'}
+    assert found['6488']['listed'] == '2015-09-25'
+    assert found['1101'] == {'kind': 'STOCK', 'name': '台泥'}
+
+
+def test_missing_price_reasons_keep_no_close_and_other_dates_through_backup(monkeypatch):
+    """The TW dated backup must not drop the primary's no-close list, and a
+    code listed only under another date is reported as such."""
+    from jobs import recommend
+    from app.providers import taiwan_official as provider
+    from app.services.market_recommendations import missing_price_reason
+    tw={'2330':quote('2330'),'1101':quote('1101',day=date(2026,11,26)),
+        '_meta':{'complete':False,'no_close':{'2412':str(DAY)}}}
+    monkeypatch.setattr(provider,'snapshot',lambda m,**k:tw if m=='TW' else {'_meta':{}})
+    monkeypatch.setattr(provider,'dated_tw_snapshot',lambda day:{'2303':quote('2303'),'_meta':{'complete':False}})
+    snaps=recommend.ranking_snapshots(DAY)
+    assert get('recommendations:prices:TW:'+str(DAY))['_meta']['no_close']=={'2412':str(DAY)}
+    catalog={'2412':{},'1101':{},'9999':{}}
+    assert missing_price_reason(snaps['TW'],'2412',DAY,catalog)==('no_close_on_target','in_registry')
+    assert missing_price_reason(snaps['TW'],'1101',DAY,catalog)==('snapshot_other_date','in_registry')
+    assert missing_price_reason(snaps['TW'],'9999',DAY,catalog)==('absent_from_snapshot','in_registry')
+    assert missing_price_reason(snaps['TW'],'8888',DAY,catalog)==('absent_from_snapshot','not_in_registry')
+    assert missing_price_reason(snaps['TWO'],'6488',DAY,{})==('snapshot_unavailable','registry_unavailable')
+
+
+def test_cut_short_tpex_file_is_supplemented_by_dated_report_and_counted(monkeypatch):
+    """ranking_snapshots -> collect: a partial TPEx file is filled from the
+    dated report, and the remaining gaps are counted with their reasons."""
+    from jobs import recommend
+    from app.providers import taiwan_official as provider
+    from app.services.market_recommendations import collect
+    seed_registry(('2330',),('6488','7402','8069','5555'))
+    two={'6488':quote('6488'),'_meta':{'complete':False,'no_close':{'5555':str(DAY)}}}
+    monkeypatch.setattr(provider,'snapshot',lambda m,**k:{'2330':quote('2330'),'_meta':{'complete':True}} if m=='TW' else two)
+    monkeypatch.setattr(provider,'dated_tpex_snapshot',lambda day:{'7402':quote('7402'),'_meta':{'complete':False}})
+    snaps=recommend.ranking_snapshots(DAY)
+    assert set(snaps['TWO'])-{'_meta'}=={'6488','7402'}
+    items,stats=collect(['2330.TW','6488.TWO','7402.TWO','8069.TWO','5555.TWO','9999.TWO'],snaps,DAY,'public',time.monotonic()+10)
+    assert stats['snapshot_quotes']==3
+    # 8069 is absent, 5555 was listed without a close; 9999 (not a known
+    # stock) never reaches the price check.
+    assert stats['missing_price_reasons']=={'TWO:absent_from_snapshot':1,'TWO:no_close_on_target':1}
+    assert stats['missing_price_registry']=={'TWO:in_registry':2}
+
+
+def test_partial_merge_keeps_same_day_no_close_across_rounds():
+    first={'2330':quote('2330'),'_meta':{'complete':False,'no_close':{'2412':str(DAY),'1101':'2026-11-26'}}}
+    saved=merge_date_snapshot({},first,DAY)
+    assert saved['_meta']['no_close']=={'2412':str(DAY)}
+    # Second, cut-short response without 2412: the evidence stays.
+    again=merge_date_snapshot(saved,{'1301':quote('1301'),'_meta':{'complete':False}},DAY)
+    assert again['_meta']['no_close']=={'2412':str(DAY)}
+    # A later valid close removes it; a complete response is authoritative.
+    traded=merge_date_snapshot(again,{'2412':quote('2412'),'_meta':{'complete':False}},DAY)
+    assert 'no_close' not in traded['_meta']
+    full=merge_date_snapshot(again,{'2330':quote('2330'),'_meta':{'complete':True}},DAY)
+    assert 'no_close' not in full['_meta']
+
+
+def tpex_report(day, rows, managed_date=None):
+    roc = f'{day.year - 1911}/{day.month:02d}/{day.day:02d}'
+    fields = ['代號', '名稱', '收盤', '漲跌']
+    return {'date': day.strftime('%Y%m%d'), 'stat': 'ok', 'tables': [
+        {'title': '上櫃股票行情', 'date': roc, 'totalCount': len(rows), 'fields': fields,
+         'data': [[c, 'N' + c, p, '+0.1'] for c, p in rows]},
+        {'title': '管理股票', 'date': managed_date or roc, 'totalCount': 1, 'fields': fields,
+         'data': [['5556', 'M', '12.00', '0']]}]}
+
+
+def test_real_dated_tpex_path_into_collect(monkeypatch, no_live_tpex_dated_report):
+    """HTTP payload -> parse_tpex_rows -> dated_tpex_snapshot -> ranking_snapshots
+    -> collect. Primary close wins on overlap; no-close rows are kept as
+    evidence; the managed-stock table is used only with the same date."""
+    from jobs import recommend
+    from app.providers import taiwan_official as provider, year_end_close as yc
+    from app.services.market_recommendations import collect
+    monkeypatch.setattr(provider, 'dated_tpex_snapshot', no_live_tpex_dated_report)
+    seed_registry(('2330',), ('6488', '7402', '5555', '5556', '8069'))
+    payloads = [tpex_report(DAY, [('6488', '999.00'), ('7402', '68.30'), ('5555', '---')])]
+    monkeypatch.setattr(yc, '_get_json', lambda url, params, session=None: payloads[0])
+    two = {'6488': quote('6488', close=500), '_meta': {'complete': False}}
+    monkeypatch.setattr(provider, 'snapshot', lambda m, **k: {'2330': quote('2330'), '_meta': {'complete': True}} if m == 'TW' else two)
+    snaps = recommend.ranking_snapshots(DAY)
+    assert snaps['TWO']['6488']['close'] == 500 and snaps['TWO']['7402']['close'] == 68.3
+    assert snaps['TWO']['5556']['close'] == 12.0
+    items, stats = collect(['6488.TWO', '7402.TWO', '5555.TWO', '5556.TWO', '8069.TWO'], snaps, DAY, 'public', time.monotonic() + 10)
+    assert stats['snapshot_quotes'] == 3
+    assert stats['missing_price_reasons'] == {'TWO:no_close_on_target': 1, 'TWO:absent_from_snapshot': 1}
+
+
+def test_dated_tpex_rejects_other_dates_and_does_not_cache_an_empty_day(monkeypatch, no_live_tpex_dated_report):
+    import pytest
+    from app.providers import year_end_close as yc
+    other = date(2026, 11, 26)
+    roc_other = f'{other.year - 1911}/{other.month:02d}/{other.day:02d}'
+    monkeypatch.setattr(yc, '_get_json', lambda url, params, session=None: tpex_report(DAY, [('7402', '68.30')], managed_date=roc_other))
+    with pytest.raises(ValueError):
+        no_live_tpex_dated_report(DAY)
+    put('official:dated_tpex_snapshot:' + str(DAY) + ':failure', {'until': 0})
+    empty = tpex_report(DAY, [])
+    empty['tables'][0]['totalCount'] = 0
+    empty['tables'][1]['data'] = []
+    monkeypatch.setattr(yc, '_get_json', lambda url, params, session=None: empty)
+    with pytest.raises(ValueError):
+        no_live_tpex_dated_report(DAY)    # not published yet: nothing cached
+    assert get('official:dated_tpex_snapshot:' + str(DAY)) is None
+    put('official:dated_tpex_snapshot:' + str(DAY) + ':failure', {'until': 0})
+    monkeypatch.setattr(yc, '_get_json', lambda url, params, session=None: tpex_report(DAY, [('7402', '68.30')]))
+    assert no_live_tpex_dated_report(DAY)['7402']['close'] == 68.3
+
+
+def test_complete_primary_replaces_stale_no_close_in_diagnostics(monkeypatch):
+    from jobs import recommend
+    from app.providers import taiwan_official as provider
+    from app.services.market_recommendations import missing_price_reason
+    put('recommendations:prices:TW:' + str(DAY), {'2330': quote('2330'), '_meta': {'complete': True, 'no_close': {'2412': str(DAY)}}})
+    monkeypatch.setattr(provider, 'snapshot', lambda m, **k: {'2330': quote('2330'), '_meta': {'complete': True}} if m == 'TW' else {'_meta': {}})
+    snaps = recommend.ranking_snapshots(DAY)
+    assert missing_price_reason(snaps['TW'], '2412', DAY, {'2412': {}}) == ('absent_from_snapshot', 'in_registry')

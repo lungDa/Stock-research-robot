@@ -106,6 +106,10 @@ def _test_coverage(result):
             "abstained_folds": sum(fold["status"] == "insufficient_peer_training_trades" for fold in held),
             "folds_without_matched_trades": sum(fold["status"] == "no_matched_test_trades" for fold in held),
             "matched_test_trades": trades,
+            # Descriptive ceiling only (never used by the gate): matched
+            # signals on every test day, including folds that abstained
+            # because a peer had too few training trades.
+            "matched_test_trades_upper_bound": sum(fold["test_matched_trades"] for fold in held),
         }
     return summaries
 

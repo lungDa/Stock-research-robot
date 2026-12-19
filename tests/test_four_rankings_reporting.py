@@ -678,3 +678,14 @@ def test_checked_daily_records_why_repair_failed(monkeypatch):
              'adjustment_reason': '歷史日線有缺口，等待月份回補', 'history': rows}
     out = reporting._checked_daily([quote])
     assert out[0]['month_repair'] == 'snapshot_missing' and out[0]['ma60'] is None
+
+
+def test_month_repair_tells_empty_caches_from_future_only_rows(monkeypatch):
+    from app import db
+    from app.day_trader import reporting
+    data = {'symbol': '2330.TW', 'date': '2026-12-14', 'price': 105.0}
+    monkeypatch.setattr(db, 'get_many', lambda keys: {k: {'at': 0, 'data': []} for k in keys})
+    assert reporting._repair_month_history(data, '2026-12-14') == (data, 'all_cached_months_empty')
+    future = [{'date': '2026-12-15', 'close': 1.0}]
+    monkeypatch.setattr(db, 'get_many', lambda keys: {k: {'at': 0, 'data': future if k.endswith('202612') else []} for k in keys})
+    assert reporting._repair_month_history(data, '2026-12-14') == (data, 'only_future_rows')

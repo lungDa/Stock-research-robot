@@ -21,14 +21,17 @@ def test_dated_report_requires_matching_dates_and_columns():
 
 def test_ranking_reads_verified_fallback(monkeypatch):
     from app.providers import taiwan_official as p
-    def fail(market):
+    def fail(market,**options):
         raise TimeoutError()
     monkeypatch.setattr(p,'snapshot',fail)
     monkeypatch.setattr(p,'dated_tw_snapshot',lambda day:parse_dated_tw_snapshot(report(),day))
     rows=recommend.ranking_snapshots(DAY)
     assert rows['TW']['2330']['date']==str(DAY)
-    assert not rows['TWO']
-    assert get('recommendations:prices:TW:'+str(DAY))==rows['TW']
+    # No TWO rows; only in-memory diagnostics remain.
+    assert set(rows['TWO'])=={'_meta'} and rows['TWO']['_meta']['diagnostics']['snapshot_error']=='TimeoutError'
+    stored=get('recommendations:prices:TW:'+str(DAY))
+    assert 'diagnostics' not in stored['_meta']
+    assert {k:v for k,v in rows['TW'].items() if k!='_meta'}=={k:v for k,v in stored.items() if k!='_meta'}
 
 def test_login_alert_uses_uuid(monkeypatch):
     from app.day_trader import admin_bootstrap,login_alerts
