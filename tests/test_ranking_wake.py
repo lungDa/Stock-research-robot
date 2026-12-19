@@ -20,7 +20,7 @@ class Fake:
         self.store = {}
         self.sent = []
         self.budget = {}
-        self.reads = []            # Times of every database read (the Neon compute cost).
+        self.reads = []            # Times of every database call (the Neon compute cost).
         self.session_value = session
         self.on_send = None
         self.run_done = False      # What GitHub says about a dispatched run.
@@ -35,6 +35,7 @@ class Fake:
         return datetime.fromtimestamp(self.t, TAIPEI)
 
     def session(self, day):
+        self.reads.append(self.t)  # The calendar lives in the database too.
         return self.session_value
 
     def read(self, key, default=None):
@@ -42,9 +43,11 @@ class Fake:
         return self.store.get(key, default)
 
     def write(self, key, value):
+        self.reads.append(self.t)
         self.store[key] = value
 
     def claim(self, key, value):
+        self.reads.append(self.t)
         if key in self.store:
             return False
         self.store[key] = value
@@ -60,12 +63,14 @@ class Fake:
         return self.run_done
 
     def reserve(self, key, cap):
+        self.reads.append(self.t)
         if self.budget.get(key, 0) >= cap:
             return False
         self.budget[key] = self.budget.get(key, 0) + 1
         return True
 
     def used(self, key):
+        self.reads.append(self.t)
         return self.budget.get(key, 0)
 
     def result(self, slot, outcome, delay=120, **extra):
@@ -279,6 +284,40 @@ def test_too_early_too_late_holiday():
         fake = Fake(at(*start))
         assert fake.run() == {'state': state} and fake.reads == []
     assert Fake(at(9, 0), session=False).run()['state'] == 'closed'
+
+
+def test_calendar_is_checked_again_right_before_a_dispatch():
+    fake = Fake(at(9, 0))
+    fake.session = lambda day: fake.now() < at(11, 0)  # Marked closed while we slept.
+    assert fake.chain()[-1]['state'] == 'closed'
+    assert fake.workers() == []
+
+
+def test_older_slot_still_gets_its_last_chance_when_the_run_id_is_unknown():
+    # Codex review 2026-12-19: a REFRESH-old cached result hid the finished evening run at
+    # 23:23 and the morning slot missed 23:30.
+    for status in (lambda run_id, env: None, lambda run_id, env: False):
+        fake = Fake(at(23, 23))
+        fake.finished_run = status
+
+        def answer(f, wf, inputs):
+            f.result(inputs['slot'], 'already_sent', delay=0)
+            return None
+        fake.on_send = answer
+        original = fake.send
+        fake.send = lambda wf, inputs, env, original=original: original(wf, inputs, env) and None
+        out = fake.run()
+        assert [w[1] for w in fake.workers()] == ['evening', 'morning']
+        assert fake.workers()[1][0] < '23:30:00'
+        assert out['state'] == 'done_for_today'
+
+
+def test_no_dispatch_once_the_checks_ran_past_the_deadline():
+    fake = Fake(at(23, 29, 58))
+    morning_done(fake)
+    fake.session = lambda day: fake.sleep(5) or True  # A slow (cold) database.
+    out = fake.run()
+    assert fake.workers() == [] and out['state'] == 'unfinished'
 
 
 def test_unknown_status_of_our_run_keeps_waiting_despite_other_failures():

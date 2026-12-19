@@ -14,7 +14,8 @@ RELAY_AHEAD before a slot it cannot reach. The last dispatch per slot is kept in
 the database, so a fresh run keeps the same pacing.
 
 The database is touched only when the run starts, around a dispatch and when a
-worker run ends (plus at most one result check per REFRESH while a slot is due),
+worker run ends (plus at most one result check per REFRESH while a slot is due,
+every TICK in the last REFRESH before RETRY_UNTIL),
 never while sleeping: a query every minute kept the free Neon database awake
 17.5 hours a day and used up its compute allowance (2026-12-19).
 
@@ -167,15 +168,20 @@ def run(env=None, *, clock=time.time, sleep=time.sleep, session=None, read=None,
                 return
             sleep(remaining)
 
+    def refresh_every():
+        # Near the last dispatch time a REFRESH-old answer could hide a finished newer slot and
+        # cost the older slot its last chance, so look every TICK then (only while a slot is due).
+        return TICK if clock() >= retry_until - REFRESH else REFRESH
+
     def complete(slot, fresh=False):
         done_key, latest_key = worker_keys(slot)
         if fresh:
             stale.update((done_key, latest_key))
-        done = stored(done_key, REFRESH)
+        done = stored(done_key, refresh_every())
         if done:
             cache[done_key] = (done, float('inf'))  # First write wins: never read again.
             return True
-        record = stored(latest_key, REFRESH)
+        record = stored(latest_key, refresh_every())
         if isinstance(record, dict) and slot_complete(record.get('diagnostic')):
             value = {'at': clock(), **record['diagnostic']}
             claim(done_key, value)
@@ -217,7 +223,7 @@ def run(env=None, *, clock=time.time, sleep=time.sleep, session=None, read=None,
                 finished_ids.add(last['run_id'])
                 stale.update(worker_keys(slot))  # Its result was just written: look once.
             return mark, not done
-        record = stored(github_latest_key(slot, iso), REFRESH)
+        record = stored(github_latest_key(slot, iso), refresh_every())
         if isinstance(record, dict) and isinstance(record.get('at'), (int, float)) and record['at'] >= mark:
             return mark, False
         return mark, True
@@ -250,6 +256,11 @@ def run(env=None, *, clock=time.time, sleep=time.sleep, session=None, read=None,
         held up here). Returns None to go on, or a result to stop with."""
         if complete(slot, fresh=True):
             return None  # A run started elsewhere (e.g. GitHub's own cron) already finished it.
+        state['session'] = session(today)  # The calendar may have changed since the run started.
+        if state['session'] is False:
+            return result('closed')
+        if clock() >= min(retry_until, day_end):
+            return None  # The checks above took us past the last dispatch time.
         if not reserve(cap_key(slot), RETRY_CAP):
             counts[slot] = RETRY_CAP
             return None
