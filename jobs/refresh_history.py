@@ -1,10 +1,9 @@
 """Continue official Taiwan monthly history separately from quote refreshes."""
 import time
-from datetime import datetime
-from zoneinfo import ZoneInfo
 import pandas as pd
 from app.db import get,put,init_db,leased,get_many
 from app.providers.taiwan_official import month
+from app.services.freshness import local_now
 
 
 def months(today):
@@ -18,11 +17,11 @@ def run():
         if not owned:return {'state':'busy'}
         from app.services.data_queue import requested
         from app.services.accounts import member_users
-        from app.services.watchlist import watches
-        symbols=list(dict.fromkeys(list(requested())+[s for u in member_users() for s in watches(u)]))
+        from app.services.watchlist import watched_symbols
+        symbols=list(dict.fromkeys(list(requested())+watched_symbols(member_users())))
         symbols=[s for s in symbols if s.endswith(('.TW','.TWO'))]
         if not symbols:return {'state':'idle','attempted':0}
-        today=datetime.now(ZoneInfo('Asia/Taipei')).date();now=time.time()
+        today=local_now().date();now=time.time()
         cursor=get('history:cursor',{}).get('cursor',0)%len(symbols)
         attempted=completed=0;started=time.monotonic()
         plan=months(today)

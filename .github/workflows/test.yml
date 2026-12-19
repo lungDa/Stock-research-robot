@@ -12,3 +12,42 @@ jobs:
           python-version: '3.11'
       - run: pip install -r requirements-dev.txt
       - run: python -m pytest -q
+  # Real PostgreSQL behaviour (read-only transactions, pool limits, timeouts)
+  # that SQLite cannot show. Disposable service with synthetic credentials;
+  # no repository secret or production DATABASE_URL is used.
+  postgres-isolation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: agent_test
+          POSTGRES_PASSWORD: agent_test
+          POSTGRES_DB: agent_isolated
+        ports:
+          - 55432:5432
+        options: >-
+          --health-cmd "pg_isready -U agent_test -d agent_isolated"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+      - run: pip install -r requirements-dev.txt
+      - name: PostgreSQL isolation tests (must run, not skip)
+        env:
+          AGENT_PG_ISOLATED_CI: '1'
+        run: |
+          python -m pytest -q -rs tests/test_agent_postgres_isolation.py --junitxml=pg.xml
+          python - <<'PY'
+          import xml.etree.ElementTree as ET
+          cases = list(ET.parse('pg.xml').getroot().iter('testcase'))
+          skipped = sum(case.find('skipped') is not None for case in cases)
+          if len(cases) < 15 or skipped:
+              raise SystemExit(f'expected tests did not all run: found={len(cases)} skipped={skipped}')
+          print(f'{len(cases)} tests ran, 0 skipped')
+          PY

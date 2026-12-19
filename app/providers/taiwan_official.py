@@ -6,16 +6,15 @@ import re
 import time
 import unicodedata
 from contextvars import ContextVar
-from datetime import date, datetime
+from datetime import date
 from io import StringIO
 from threading import Lock
 from urllib.parse import urlparse
-from zoneinfo import ZoneInfo
 
 import pandas as pd
 import requests
 from app.db import get, put, forget_shared
-from app.services.freshness import needs_evening_refresh
+from app.services.freshness import local_now, needs_evening_refresh
 
 log = logging.getLogger(__name__)
 _lock = Lock()
@@ -295,7 +294,7 @@ def refresh_cached_history(data):
     from jobs.refresh_history import months
     from app.db import get_many
     code,market=symbol.rsplit('.',1)
-    today=datetime.now(ZoneInfo('Asia/Taipei')).date()
+    today=local_now().date()
     keys=[f'official:month:{market}:{code}:{first:%Y%m}' for first in months(today)]
     records=get_many(keys)
     if any(not records.get(k) for k in keys):return data
@@ -316,7 +315,7 @@ def fetch(symbol):
     if not re.fullmatch(r'\d{4,6}[A-Z]?\.(TW|TWO)', symbol):
         raise ValueError('台股代號格式錯誤；上櫃請加.TWO')
     code, market = symbol.rsplit('.', 1)
-    today = datetime.now(ZoneInfo('Asia/Taipei')).date()
+    today = local_now().date()
     started = time.monotonic()
     warnings = ['官方盤後日線非即時報價；價格未還原除權息，均線與波動僅供參考。',
                 '此來源尚未整合EPS、ROE、ETF費用及近一年實際配息；存股缺項不會判定符合。']

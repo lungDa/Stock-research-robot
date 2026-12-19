@@ -255,21 +255,21 @@ def notifications(body:Notice,user=Depends(current_user)):
     return {'ok':True}
 @app.get('/quote/{symbol}')
 async def quote(symbol:str,user=Depends(current_user)):
+    from app.services.trading_calendar import calendar_snapshot_scope
     try:
         async with quote_lock:
-            data=await asyncio.to_thread(research,symbol)
-            from app.services.multifactor import rated
-            return await asyncio.to_thread(rated,data,user)
+            with calendar_snapshot_scope():
+                data=await asyncio.to_thread(research,symbol)
+                from app.services.multifactor import rated
+                return await asyncio.to_thread(rated,data,user)
     except ValueError as e: raise HTTPException(400,str(e))
     except Exception:
         log.exception('quote failed'); raise HTTPException(503,'行情暫不可用，請稍後再試')
 
 @app.post('/fundamentals/prepare/{symbol}')
 async def prepare_fundamentals(symbol:str,user=Depends(current_user)):
-    from app.services.query_fundamentals import prepare
-    try:
-        async with quote_lock:return await asyncio.to_thread(prepare,symbol)
-    except ValueError as exc:raise HTTPException(400,str(exc))
+    from app.api.public import prepare_fundamentals as prepare_shared
+    return await prepare_shared(symbol)
 
 @app.post('/fundamentals/request/{symbol}')
 def request_fundamentals(symbol:str,background_tasks:BackgroundTasks,user=Depends(current_user)):

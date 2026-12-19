@@ -4,7 +4,7 @@ from datetime import datetime,timezone
 from app.db import init_db,get,get_many,put,put_many,owned_lease,put_many_leased
 from app.services.data_queue import requested,source_slot
 from app.services.accounts import member_users
-from app.services.watchlist import watches
+from app.services.watchlist import watched_symbols
 from app.services.freshness import local_now
 from app.providers.market import normalize
 from app.providers.mopsfin import request,parse_catalog,parse_company,parse_annual,annual_fields
@@ -64,7 +64,7 @@ def run(symbols=None,max_requests=4,seconds=24):
     with owned_lease('annual:worker',180) as owned:
         if not owned:return finish('busy','worker_busy',persist=False)
         if symbols is None:
-            symbols=list(requested())+[s for u in member_users() for s in watches(u)]
+            symbols=list(requested())+watched_symbols(member_users())
             symbols+=[s.strip() for s in os.getenv('ANNUAL_SYMBOLS','').split(',') if s.strip()]
             # Only the existing financial background workflow enables market
             # backfill. Alternate with normal watch/request work; never spend
