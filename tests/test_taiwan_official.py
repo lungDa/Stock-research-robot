@@ -47,8 +47,13 @@ def test_tpex_background_snapshot_waits_longer(monkeypatch):
         return [{'Date':'1151105','SecuritiesCompanyCode':'6488','CompanyName':'環球晶','Close':'500'}]
     monkeypatch.setattr(official,'_request',request)
     official.snapshot('TWO',background=True)
-    # TPEx is slow to answer GitHub runners: scheduled jobs wait longer.
-    assert calls==[{'seconds':45,'socket_timeout':(5,15)}]
+    # TPEx is slow to answer GitHub runners: scheduled jobs wait longer;
+    # the ranking job has room for the whole ~5.3 MB file.
+    assert calls==[{'seconds':20,'socket_timeout':(5,15)}]
+    from app.db import put
+    put('official:snapshot:TWO',{'at':0,'data':{}})
+    official.snapshot('TWO',background=True,seconds=45)
+    assert calls[-1]=={'seconds':45,'socket_timeout':(5,15)}
 
 
 def test_twse_background_snapshot_keeps_default(monkeypatch):

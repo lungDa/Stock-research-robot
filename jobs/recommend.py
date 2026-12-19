@@ -194,7 +194,7 @@ def ranking_snapshots(target):
         # the official file listed only under another date.
         diagnostics={'no_close':[],'other_dates':{},'snapshot_error':None}
         try:
-            latest=snapshot(market,background=True)
+            latest=snapshot(market,background=True,seconds=45)
             diagnostics['other_dates']={code:row['date'] for code,row in latest.items()
                                         if code!='_meta' and isinstance(row,dict) and len(str(code))==4
                                         and row.get('date') and row.get('date')!=str(target)}

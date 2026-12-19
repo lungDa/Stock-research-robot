@@ -56,6 +56,9 @@ def trading_date(value):
     return date(y, m, d).isoformat()
 
 
+from app.providers.bounded_http import TPEX_BACKGROUND_SECONDS, TPEX_BACKGROUND_TIMEOUT  # noqa: E402
+
+
 def _request(url, params=None, *, seconds=6, socket_timeout=(2, 2)):
     from app.providers.bounded_http import fetch_json
     host = urlparse(url).hostname
@@ -72,6 +75,10 @@ def _request(url, params=None, *, seconds=6, socket_timeout=(2, 2)):
     limit = (8 * 1048576 if 'daily_close_quotes' in url else 1048576) if is_snapshot else 131072
     return fetch_json(url, params, max_bytes=limit,
                       seconds=seconds, array=is_snapshot, socket_timeout=socket_timeout)
+
+
+class SourceCooldown(RuntimeError):
+    """A recent download failed; this call did not contact the source."""
 
 
 def cached(key, ttl, loader, min_fetched_at=None, report=None, accept=None):
@@ -109,7 +116,7 @@ def cached(key, ttl, loader, min_fetched_at=None, report=None, accept=None):
             return record['data']
     failure = get(key + ':failure', {})
     if time.time() < failure.get('until', 0):
-        raise RuntimeError('官方來源冷卻中')
+        raise SourceCooldown('官方來源冷卻中')
     try:
         data = loader()
         put(key, {'at': time.time(), 'data': data})
@@ -129,17 +136,19 @@ def _pick(row, *names):
     return None
 
 
-def snapshot(market, *, background=False):
+def snapshot(market, *, background=False, seconds=None):
     """Whole-market official daily closes (cached one hour).
 
-    background=True is for scheduled jobs that can wait (45 s): TPEx often needs
+    background=True is for scheduled jobs that can wait: TPEx often needs
     more than two seconds to start answering a GitHub runner (ReadTimeout on
-    2026-12-17/18 left 930 OTC stocks unranked). Interactive callers keep
+    2026-12-17/18 left 930 OTC stocks unranked). The shared TPEx background
+    budget applies unless the caller has room for more (seconds): the file
+    is ~5.3 MB and the ranking job allows 45 s. Interactive callers keep
     the short default so a slow TPEx cannot hold a page or a history budget."""
     url = ('https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL' if market == 'TW'
            else 'https://www.tpex.org.tw/openapi/v1/tpex_mainboard_daily_close_quotes')
     def load():
-        payload = (_request(url, seconds=45, socket_timeout=(5, 15))
+        payload = (_request(url, seconds=seconds or TPEX_BACKGROUND_SECONDS, socket_timeout=TPEX_BACKGROUND_TIMEOUT)
                    if market == 'TWO' and background else _request(url))
         complete = payload.get('complete', True) if isinstance(payload, dict) else True
         rows = payload.get('records', []) if isinstance(payload, dict) else payload

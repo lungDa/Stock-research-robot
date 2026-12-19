@@ -101,7 +101,7 @@ def test_timeout_retries_with_backoff_then_succeeds(store):
         return ok()
     result = catalog.refresh('TWO', now=NOW, fetcher=flaky, sleep=sleeps.append, clock=lambda: NOW)
     assert result['status'] == 'updated'
-    assert calls[0]['socket_timeout'] == catalog.SOCKET_TIMEOUT
+    assert calls[0]['socket_timeout'] == catalog.SOCKET_TIMEOUTS['TWO']
     assert calls[0]['seconds'] == catalog.ATTEMPT_SECONDS
     assert sleeps == list(catalog.BACKOFF_SECONDS)
 
@@ -168,7 +168,7 @@ def test_attempt_budget_shrinks_to_remaining_time():
             pass
         return t['v']
     catalog._download('TWO', fetch, NO_SLEEP, clock=stepping, budget=75)
-    assert seen == [(5, (4, 5))]
+    assert seen == [(5, (5, 5))]
 
 
 def test_no_retry_when_backoff_would_pass_deadline():
@@ -469,3 +469,12 @@ def test_bare_value_error_from_parser_is_not_masked(store, monkeypatch):
 def test_parse_errors_are_registry_data_errors():
     with pytest.raises(catalog.RegistryDataError):
         catalog.parse_companies([{'stock_id': '2330'}])
+
+
+def test_stale_cache_is_recorded_as_a_degraded_source(store):
+    from app.db import get as db_get
+    store['official:catalog:TWO'] = cached(age=2 * 86400)
+    fetch, _ = counting(requests.ReadTimeout('slow'))
+    catalog.refresh('TWO', now=NOW, fetcher=fetch, sleep=NO_SLEEP, clock=lambda: NOW)
+    health = db_get('source_health:catalog:TWO')
+    assert health['last_error'] == 'ReadTimeout' and health['last_fallback_at'] == NOW
