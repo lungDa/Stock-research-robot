@@ -700,3 +700,30 @@ per stock, because the 20-bar breakout fires rarely and most folds abstain
 when a peer has fewer than five training trades. Lengthening the window
 alone will not reach the gate; a different, separately pre-registered design
 (for example more pinned stocks) would be needed. Do not lower the gate.
+
+### Second pre-registered window: whole archive 2024-02 to 2026-03 (2026-12-18)
+
+Fixed in the workflow (`window: maximal`, commit cfb0a59) before its run, as
+the last run of this design: same three stocks, signal, exits, costs and the
+3-fold / 20-trade gate. It contains the first window and the 2024 May-June
+months already evaluated, so it is a maximal-coverage check, not new
+independent evidence. Both windows' results are kept.
+
+Run 50252217429: 450 common sessions passed verification.
+
+| Held-out stock | Valid folds / matched trades | Matched signals incl. abstained folds (descriptive only) |
+| --- | ---: | ---: |
+| 2002 | 8 / 13 | 80 |
+| 2303 | 10 / 16 | 113 |
+| 2330 | 11 / 19 | 106 |
+
+Status `insufficient_oos_coverage` (INSUFFICIENT_EVIDENCE): no performance or
+selected exit is published. Most test signals fall in folds that abstain
+because a peer stock had fewer than five training trades, so the binding
+limit is peer training depth, not signal frequency. The ceiling column is a
+diagnostic and never counts toward the gate. The only legitimate ways
+forward are more independent real data (for example more pinned stocks
+chosen without looking at signal counts) or a separately pre-registered v2
+design reported on its own. Lowering any threshold, or choosing stocks by
+signal count, is not allowed.
+

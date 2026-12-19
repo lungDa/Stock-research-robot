@@ -64,6 +64,14 @@ def parse_twse(payload, day):
 
 def parse_tpex(payload, day):
     """{code: close} for ``day``, or None when TPEx reports no session that day."""
+    parsed = parse_tpex_rows(payload, day)
+    return None if parsed is None else parsed[0]
+
+
+def parse_tpex_rows(payload, day):
+    """({code: close}, {code: name}, [codes listed without a close]) for
+    ``day``, or None when TPEx reports no session that day. Every table used
+    must carry the requested date when it states one."""
     if not isinstance(payload, dict) or str(payload.get('stat', '')).lower() != 'ok':
         raise ValueError('Invalid TPEx closing report')
     if trading_date(payload.get('date')) != day.isoformat():
@@ -72,33 +80,41 @@ def parse_tpex(payload, day):
     main = [t for t in tables if t.get('title') == TPEX_TABLES[0]]
     if len(main) != 1:
         raise ValueError('Ambiguous TPEx closing table')
-    if main[0].get('date') and trading_date(main[0]['date']) != day.isoformat():
-        raise ValueError('TPEx closing table date mismatch')
     if not main[0].get('data'):
+        if main[0].get('date') and trading_date(main[0]['date']) != day.isoformat():
+            raise ValueError('TPEx closing table date mismatch')
         if main[0].get('totalCount') in (0, '0'):
             return None
         raise ValueError('TPEx closing table without rows')
-    out = {}
+    out, names, no_close = {}, {}, []
     for table in tables:
         if table.get('title') not in TPEX_TABLES or not table.get('data'):
             continue
+        if table.get('date') and trading_date(table['date']) != day.isoformat():
+            raise ValueError('TPEx closing table date mismatch')
         fields = table.get('fields') or []
         if '代號' not in fields or '收盤' not in fields:
             raise ValueError('TPEx closing table fields changed')
         at, close_at = fields.index('代號'), fields.index('收盤')
+        name_at = fields.index('名稱') if '名稱' in fields else None
         for raw in table['data']:
             if not isinstance(raw, list) or len(raw) != len(fields):
                 raise ValueError('Invalid TPEx closing row')
             code = str(raw[at]).strip()
+            if not CODE.fullmatch(code):
+                continue
             value = numeric(raw[close_at])
-            if not CODE.fullmatch(code) or value is None or value <= 0:
+            if value is None or value <= 0:
+                no_close.append(code)
                 continue
             if code in out and out[code] != value:
                 raise ValueError('Conflicting TPEx closing rows')
             out[code] = value
+            if name_at is not None and str(raw[name_at]).strip():
+                names[code] = str(raw[name_at]).strip()
     if not out:
         raise ValueError('No usable TPEx closing prices')
-    return out
+    return out, names, sorted(set(no_close) - set(out))
 
 
 def fetch_day(market, day, session=None):
