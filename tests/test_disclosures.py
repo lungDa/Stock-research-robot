@@ -253,83 +253,8 @@ class Clock:
         self.now += s
 
 
-def fake_lease(held=None, lose_after=None):
-    log = {"renews": 0, "released": False}
-
-    def acquire(key, seconds):
-        return None if held else "me"
-
-    def renew(key, owner, seconds):
-        log["renews"] += 1
-        return lose_after is None or log["renews"] <= lose_after
-
-    def release(key, owner):
-        log["released"] = True
-    return (acquire, renew, release), log
-
-
 def fresh_state(clock):
     return lambda kind, market: {"last_success_at": clock()}
-
-
-def test_loop_polls_every_slot_then_relays_once():
-    clock = Clock(7 * 60)
-    lease, log = fake_lease()
-    passes, sent = [], []
-    out = job.loop(seconds=3600, relay=True, env={}, clock=clock, sleep=clock.sleep,
-                   once=lambda: passes.append(clock()) or {"status": "finished"},
-                   send=lambda wf, env: sent.append(wf), maintenance=lambda: False, lease=lease,
-                   state=fresh_state(clock))
-    assert passes == [420, 1320, 2220, 3120]  # :07 :22 :37 :52, the next slot is past the deadline
-    assert sent == ["disclosures.yml"] and log["released"] and out["status"] == "done"
-    assert out["relayed"] and not out.get("failed") and out["stale"] == []
-
-
-def test_loop_exits_when_another_loop_holds_the_lease():
-    lease, log = fake_lease(held=True)
-    out = job.loop(seconds=3600, relay=True, env={}, once=lambda: pytest.fail("must not poll"),
-                   send=lambda *a: pytest.fail("must not relay"), maintenance=lambda: False, lease=lease)
-    assert out == {"status": "loop_running"} and not log["released"]
-
-
-def test_loop_stops_on_maintenance_or_lost_lease():
-    clock = Clock(0)
-    lease, _ = fake_lease()
-    out = job.loop(seconds=3600, relay=True, env={}, clock=clock, sleep=clock.sleep,
-                   once=lambda: pytest.fail("must not poll"), send=lambda *a: pytest.fail("no relay"),
-                   maintenance=lambda: True, lease=lease, state=fresh_state(clock))
-    assert out["status"] == "maintenance" and out["passes"] == 0 and not out.get("failed")
-    lease, log = fake_lease(lose_after=1)
-    sent = []
-    out = job.loop(seconds=3600, relay=True, env={}, clock=clock, sleep=clock.sleep,
-                   once=lambda: {"status": "finished"}, send=lambda *a: sent.append(a),
-                   maintenance=lambda: False, lease=lease, state=fresh_state(clock))
-    # Still hands over: if nobody holds the lease the chain goes on; if someone does, the new run exits.
-    assert out["status"] == "lease_lost" and out["passes"] == 1 and log["released"] and len(sent) == 1
-
-
-def test_loop_survives_failing_passes_but_flags_stale_feeds_and_failed_relay():
-    clock = Clock(4 * 3600 + 7 * 60)
-    lease, _ = fake_lease()
-
-    def boom():
-        raise RuntimeError("db down")
-    out = job.loop(seconds=1800, relay=True, env={}, clock=clock, sleep=clock.sleep, once=boom,
-                   send=lambda *a: (_ for _ in ()).throw(RuntimeError("http_500")),
-                   maintenance=lambda: False, lease=lease, state=lambda kind, market: {"last_success_at": 0})
-    assert out["passes"] == 2 and out["partial_passes"] == 2 and not out["relayed"]
-    assert out["failed"] and len(out["stale"]) == 4
-
-
-def test_loop_without_relay_on_branches_and_zero_minutes_is_one_pass():
-    clock = Clock(100)
-    lease, _ = fake_lease()
-    passes = []
-    out = job.loop(seconds=0, relay=False, env={}, clock=clock, sleep=clock.sleep,
-                   once=lambda: passes.append(1) or {"status": "partial"},
-                   send=lambda *a: pytest.fail("no relay"), maintenance=lambda: False, lease=lease,
-                   state=fresh_state(clock))
-    assert passes == [1] and out["partial_passes"] == 1 and not out["relayed"] and not out.get("failed")
 
 
 def test_gift_to_several_transferees_is_several_stable_events():
@@ -351,23 +276,6 @@ def test_gift_to_several_transferees_is_several_stable_events():
     assert d.ingest([a, twin]) == [] and len(first) <= 1
 
 
-def test_loop_rides_out_a_database_blip_while_waiting():
-    clock = Clock(7 * 60)
-    calls = {"n": 0}
-
-    def renew(key, owner, seconds):
-        calls["n"] += 1
-        if calls["n"] == 1:
-            raise RuntimeError("db blip")
-        return True
-    passes = []
-    out = job.loop(seconds=1800, relay=False, env={}, clock=clock, sleep=clock.sleep,
-                   once=lambda: passes.append(1) or {"status": "finished"}, maintenance=lambda: False,
-                   lease=(lambda k, s: "me", renew, lambda k, o: (_ for _ in ()).throw(RuntimeError("down"))),
-                   state=fresh_state(clock))
-    assert len(passes) == 2 and out["status"] == "done"
-
-
 def test_load_does_not_retry_bad_urls_or_client_errors():
     import requests
     waits = []
@@ -384,108 +292,6 @@ def test_load_does_not_retry_bad_urls_or_client_errors():
     with pytest.raises(requests.exceptions.ChunkedEncodingError):
         d._load("u", fetch=limited, sleep=waits.append)
     assert waits == [3, 10] and len(calls) == 3
-
-
-def test_handoff_run_waits_for_a_lease_the_old_run_could_not_release():
-    clock = Clock(7 * 60)
-    tries = {"n": 0}
-
-    def acquire(key, seconds):
-        tries["n"] += 1
-        return "me" if tries["n"] >= 4 else None
-    lease = (acquire, lambda k, o, s: True, lambda k, o: None)
-    out = job.loop(seconds=1800, relay=False, handoff=True, env={}, clock=clock, sleep=clock.sleep,
-                   once=lambda: {"status": "finished"}, maintenance=lambda: False, lease=lease,
-                   state=fresh_state(clock))
-    assert tries["n"] == 4 and out["status"] == "done"
-    # A plain scheduled run does not wait.
-    tries["n"] = -100
-    out = job.loop(seconds=1800, relay=False, handoff=False, env={}, clock=clock, sleep=clock.sleep,
-                   once=lambda: pytest.fail("no poll"), maintenance=lambda: False, lease=lease)
-    assert out == {"status": "loop_running"} and tries["n"] == -99
-    # A hand-over run gives up after HANDOFF_WAIT.
-    clock2 = Clock(0)
-    out = job.loop(seconds=1800, relay=False, handoff=True, env={}, clock=clock2, sleep=clock2.sleep,
-                   once=lambda: pytest.fail("no poll"), maintenance=lambda: False,
-                   lease=(lambda k, s: None, None, None))
-    assert out == {"status": "loop_running"} and job.HANDOFF_WAIT <= clock2() <= job.HANDOFF_WAIT + 60
-
-
-def test_release_is_retried_and_reported():
-    clock = Clock(7 * 60)
-    calls = {"n": 0}
-
-    def release(key, owner):
-        calls["n"] += 1
-        raise RuntimeError("db down")
-    out = job.loop(seconds=0, relay=False, env={}, clock=clock, sleep=clock.sleep,
-                   once=lambda: {"status": "finished"}, maintenance=lambda: False,
-                   lease=(lambda k, s: "me", lambda k, o, s: True, release), state=fresh_state(clock))
-    assert calls["n"] == 3 and out["released"] is False
-
-
-def test_an_hour_of_crashes_or_failed_line_sends_fails_the_run():
-    clock = Clock(7 * 60)
-    lease, _ = fake_lease()
-    out = job.loop(seconds=3600, relay=False, env={}, clock=clock, sleep=clock.sleep,
-                   once=lambda: {"status": "partial", "failed": 2}, maintenance=lambda: False, lease=lease,
-                   state=fresh_state(clock))
-    assert out["worst_bad_streak"] == 4 and out["failed"]
-    seq = iter([{"status": "error"}] * 3 + [{"status": "finished"}])
-    out = job.loop(seconds=3600, relay=False, env={}, clock=clock, sleep=clock.sleep, once=lambda: next(seq),
-                   maintenance=lambda: False, lease=fake_lease()[0], state=fresh_state(clock))
-    assert out["worst_bad_streak"] == 3 and not out.get("failed")
-
-
-def test_a_feed_stale_in_the_middle_still_fails_the_run():
-    clock = Clock(7 * 60)
-    states = iter([0, 0] + [None] * 10)
-
-    def state(kind, market):
-        v = next(states, None)
-        return {"last_success_at": v if v is not None else clock()}
-    clock.now = 4 * 3600 + 7 * 60
-    out = job.loop(seconds=1800, relay=False, env={}, clock=clock, sleep=clock.sleep,
-                   once=lambda: {"status": "finished"}, maintenance=lambda: False, lease=fake_lease()[0],
-                   state=state)
-    assert out["stale"] == ["material:TW", "material:TWO"] and out["failed"]
-
-
-def test_unconfirmed_lease_stops_before_it_could_have_lapsed():
-    clock = Clock(7 * 60)
-
-    def renew(key, owner, seconds):
-        raise RuntimeError("db down")
-    passes = []
-    out = job.loop(seconds=5 * 3600, relay=False, env={}, clock=clock, sleep=clock.sleep,
-                   once=lambda: passes.append(1) or {"status": "finished"}, maintenance=lambda: False,
-                   lease=(lambda k, s: "me", renew, lambda k, o: None), state=fresh_state(clock))
-    assert out["status"] == "lease_lost" and len(passes) <= 2
-
-
-def test_relay_failure_reports_only_the_http_status():
-    clock = Clock(7 * 60)
-    out = job.loop(seconds=0, relay=True, env={}, clock=clock, sleep=clock.sleep,
-                   once=lambda: {"status": "finished"}, maintenance=lambda: False, lease=fake_lease()[0],
-                   send=lambda *a: (_ for _ in ()).throw(job.DispatchError(403)), state=fresh_state(clock))
-    assert out["relay_error"] == "http_403" and out["failed"]
-
-
-def test_main_uses_a_separate_lease_and_no_relay_off_main(monkeypatch):
-    seen = {}
-    monkeypatch.setattr(job, "loop", lambda **kw: seen.update(kw) or {"status": "done"})
-    monkeypatch.setenv("GITHUB_REF", "refs/heads/claude/x")
-    monkeypatch.setenv("HANDOFF", "true")
-    monkeypatch.setenv("LOOP_MINUTES", "999")
-    job.main(["x", "--loop"])
-    assert seen == {"seconds": job.LOOP_SECONDS, "relay": False, "key": job.TEST_LOOP_KEY, "handoff": False}
-    monkeypatch.setenv("GITHUB_REF", "refs/heads/main")
-    monkeypatch.setenv("LOOP_MINUTES", "20")
-    job.main(["x", "--loop"])
-    assert seen == {"seconds": 1200, "relay": True, "key": job.LOOP_KEY, "handoff": True}
-    monkeypatch.setenv("LOOP_MINUTES", "-1")
-    with pytest.raises(SystemExit):
-        job.main(["x", "--loop"])
 
 
 def test_gift_events_already_sent_under_the_old_key_are_not_sent_again():
@@ -581,3 +387,149 @@ def test_job_records_health_per_feed(monkeypatch):
     from app.db import get
     assert get("source_health:disclosures:insider:TWO")["last_error"] == "ReadTimeout"
     assert get("source_health:disclosures:material:TW")["consecutive_failures"] == 0
+
+
+
+def test_loop_polls_every_slot_then_relays_once():
+    clock = Clock(7 * 60)
+    passes, sent = [], []
+    out = job.loop(seconds=3600, relay=True, env={}, clock=clock, sleep=clock.sleep,
+                   once=lambda: passes.append(clock()) or {"status": "finished"},
+                   send=lambda wf, env: sent.append(wf), state=fresh_state(clock))
+    assert passes == [420, 1320, 2220, 3120]  # :07 :22 :37 :52, the next slot is past the deadline
+    assert sent == ["disclosures.yml"] and out["status"] == "done" and out["relayed"] and not out.get("failed")
+
+
+def test_loop_stops_without_relay_on_maintenance():
+    clock = Clock(0)
+    out = job.loop(seconds=3600, relay=True, env={}, clock=clock, sleep=clock.sleep,
+                   once=lambda: {"status": "maintenance"}, send=lambda *a: pytest.fail("no relay"),
+                   state=fresh_state(clock))
+    assert out["status"] == "maintenance" and out["passes"] == 0 and not out.get("failed")
+
+
+def test_loop_survives_failing_passes_but_flags_stale_feeds_failed_relay_and_bad_streaks():
+    clock = Clock(4 * 3600 + 7 * 60)
+
+    def boom():
+        raise RuntimeError("db down")
+    out = job.loop(seconds=3600, relay=True, env={}, clock=clock, sleep=clock.sleep, once=boom,
+                   send=lambda *a: (_ for _ in ()).throw(job.DispatchError(403)),
+                   state=lambda kind, market: {"last_success_at": 0})
+    assert out["passes"] == 4 and out["worst_bad_streak"] == 4 and not out["relayed"]
+    assert out["relay_error"] == "http_403" and out["failed"] and len(out["stale"]) == 4
+
+
+def test_loop_without_relay_and_zero_minutes_is_one_pass():
+    clock = Clock(100)
+    passes = []
+    out = job.loop(seconds=0, relay=False, env={}, clock=clock, sleep=clock.sleep,
+                   once=lambda: passes.append(1) or {"status": "partial"}, send=lambda *a: pytest.fail("no relay"),
+                   state=fresh_state(clock))
+    assert passes == [1] and out["partial_passes"] == 1 and not out["relayed"] and not out.get("failed")
+
+
+def test_main_relays_only_on_main(monkeypatch):
+    seen = {}
+    monkeypatch.setattr(job, "loop", lambda **kw: seen.update(kw) or {"status": "done"})
+    monkeypatch.setenv("GITHUB_REF", "refs/heads/claude/x")
+    monkeypatch.setenv("LOOP_MINUTES", "999")
+    job.main(["x", "--loop"])
+    assert seen == {"seconds": job.LOOP_SECONDS, "relay": False}
+    monkeypatch.setenv("GITHUB_REF", "refs/heads/main")
+    monkeypatch.setenv("LOOP_MINUTES", "20")
+    job.main(["x", "--loop"])
+    assert seen == {"seconds": 1200, "relay": True}
+    monkeypatch.setenv("LOOP_MINUTES", "-1")
+    with pytest.raises(SystemExit):
+        job.main(["x", "--loop"])
+
+
+def _quiet(clock, answers, outcomes=None):
+    calls = {"full": 0, "maintenance": 0}
+    outcomes = outcomes or []
+
+    def fetch(url):
+        value = answers[url]
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    def full(loader):
+        calls["full"] += 1
+        for url in d.FEEDS.values():
+            try:
+                loader(url)
+            except Exception:
+                pass
+        return outcomes.pop(0) if outcomes else {"status": "finished", "sent": 0, "failed": 0}
+
+    def maintenance():
+        calls["maintenance"] += 1
+        return False
+    return job.quiet_passes(fetch=fetch, full=full, maintenance=maintenance, clock=clock), calls
+
+
+def test_quiet_passes_leave_the_database_alone_until_something_changes():
+    clock = Clock(0)
+    answers = {url: [] for url in d.FEEDS.values()}
+    one, calls = _quiet(clock, answers)
+    one()                                   # first pass always writes
+    assert calls == {"full": 1, "maintenance": 1}
+    clock.now += 900
+    assert one()["database"] == "skipped" and calls["full"] == 1
+    answers[d.FEEDS[("material", "TW")]] = [MATERIAL_TW]
+    clock.now += 900
+    one()                                   # new content: database pass
+    assert calls["full"] == 2
+    clock.now += 900
+    one()
+    assert calls["full"] == 2
+    clock.now += job.REFRESH                # refresh at least every 2 h
+    one()
+    assert calls["full"] == 3
+
+
+def test_quiet_passes_write_on_recovery_and_after_an_unclean_pass():
+    import requests
+    clock = Clock(0)
+    url = d.FEEDS[("insider", "TWO")]
+    answers = {u: [] for u in d.FEEDS.values()}
+    answers[url] = requests.ReadTimeout("slow")
+    one, calls = _quiet(clock, answers, outcomes=[{"status": "partial", "failed": 0},
+                                                  {"status": "finished", "failed": 1},
+                                                  {"status": "finished", "failed": 0}])
+    one()
+    clock.now += 900
+    assert one()["database"] == "skipped"   # still failing: no reason to write every 15 min
+    answers[url] = []
+    clock.now += 900
+    one()                                   # recovered: record it (LINE send fails this time)
+    assert calls["full"] == 2
+    clock.now += 900
+    one()                                   # last pass had failed sends: retry them
+    assert calls["full"] == 3
+    clock.now += 900
+    assert one()["database"] == "skipped"
+
+
+def test_quiet_passes_check_maintenance_only_when_writing():
+    clock = Clock(0)
+    answers = {u: [] for u in d.FEEDS.values()}
+    one, calls = _quiet(clock, answers)
+    one(); clock.now += 900; one(); clock.now += 900; one()
+    assert calls["maintenance"] == 1
+    stop = job.quiet_passes(fetch=lambda url: [], full=lambda loader: pytest.fail("no write"),
+                            maintenance=lambda: True, clock=clock)
+    assert stop() == {"status": "maintenance"}
+
+
+def test_waiting_between_passes_never_touches_the_database(monkeypatch):
+    import app.db as db
+    clock = Clock(7 * 60)
+    touched = []
+    for name in ("get", "put", "acquire_lease", "renew_lease", "release_lease", "get_many", "put_many"):
+        monkeypatch.setattr(db, name, lambda *a, _n=name, **k: touched.append(_n))
+    out = job.loop(seconds=3600, relay=False, env={}, clock=clock, sleep=clock.sleep,
+                   once=lambda: {"status": "finished", "database": "skipped"}, state=fresh_state(clock))
+    assert out["passes"] == 4 and out["database_skipped"] == 4 and touched == []

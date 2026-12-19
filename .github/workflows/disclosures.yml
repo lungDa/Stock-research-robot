@@ -4,9 +4,10 @@ name: Material news and insider filings
 # successful run of each feed only records a baseline; after that, new notices
 # for stocks on a subscriber's watchlist are pushed to LINE once.
 # GitHub fires this cron only a few times a day, so one run polls every 15 min
-# for ~5 h 10 min and then dispatches this workflow again (on main only). A DB
-# lease keeps one loop alive: scheduled runs that find it exit within a minute,
-# and restart the chain if a hand-over was lost.
+# for ~5 h 10 min and then dispatches this workflow again (on main only). The
+# concurrency group keeps one loop: a scheduled run that arrives meanwhile waits
+# as the next run (GitHub keeps one waiting run per group), so a lost hand-over
+# is restarted by the next scheduled run. Waiting never touches the database.
 on:
   workflow_dispatch:
     inputs:
@@ -18,15 +19,14 @@ on:
         description: 'Minutes to keep polling (max 310). On main the run still hands over when done; branches never do'
         type: string
         default: '310'
-      handoff:
-        description: 'Set by the previous loop when it hands over (leave off)'
-        type: boolean
-        default: false
   schedule:
     - cron: '7,37 * * * *'
 permissions:
   contents: read
   actions: write   # hand over to the next run of this workflow
+concurrency:
+  group: disclosures-${{ github.ref }}
+  cancel-in-progress: false
 jobs:
   disclosures:
     runs-on: ubuntu-latest
@@ -37,7 +37,6 @@ jobs:
       LINE_CHANNEL_ACCESS_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
       MODE: ${{ inputs.dry_run && '--dry-run' || '--loop' }}
       LOOP_MINUTES: ${{ inputs.loop_minutes || '310' }}
-      HANDOFF: ${{ inputs.handoff && 'true' || '' }}
       PYTHONUNBUFFERED: '1'   # show each pass in the log as it happens
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
