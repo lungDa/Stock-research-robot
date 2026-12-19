@@ -62,8 +62,8 @@ ODD_APCODES = (4, 99)          # 盤中零股 is reported as 4 or 99
 DAY_LIMIT_CODES = ("over_orders_per_day", "over_notional_per_day")  # Tomorrow is a new day.
 TERMINAL_STATUS = (10, 24, 25, 30)  # failed, expired, price-stabilisation expired, cancelled
 FINAL = frozenset(ledger.FINAL_STATES)
-SELL_LIMITS = so.OrderLimits(max_shares_per_order=999_000, max_notional_per_order=Decimal("1000000000"),
-                             max_orders_per_day=200, max_notional_per_day=Decimal("100000000000"))
+CANCEL_LIMITS = so.POSITION_ONLY   # Cancels add no shares or money; validate() still wants limits.
+LIMIT_SKIP_CODES = DAY_LIMIT_CODES + ("over_shares_per_order", "over_notional_per_order")
 
 
 @dataclass
@@ -154,6 +154,30 @@ def position(orders):
     return bought, cost, sold
 
 
+NOT_SENT_CODES = ("halted", "orders_disabled")  # Stopped before the SDK call (see Executor.send).
+
+
+def reached_broker(order):
+    """True unless the order was stopped before the SDK call. A refusal from Yuanta still counts
+    toward the day's limits: the order was sent (the owner's limit counts sends, 2026-12-18)."""
+    if order.state != "rejected":
+        return True
+    code = order.code or ""
+    return bool(code) and not code.startswith("pre_") and code not in NOT_SENT_CODES
+
+
+def position_problem(intent, bought, sold):
+    """'' when 0 <= sold <= bought <= the shares the order was confirmed for, else what is off."""
+    total = sum(int(leg["shares"]) for leg in intent["legs"])
+    if bought < 0 or sold < 0:
+        return "negative"
+    if bought > total:
+        return "over_bought"
+    if sold > bought:
+        return "over_sold"
+    return ""
+
+
 def buy_stop(orders):
     """Why buying must not go on, from the order rows: refused or failed at Yuanta, or deleted in the App."""
     for o in orders:
@@ -203,7 +227,17 @@ class Executor:
         self.key = env.get("TRADE_SIGNING_KEY", "")
         ledger.use_key(self.key)
         self.owner = env.get("TRADE_OWNER_LINE_ID", "").strip()
-        self.limits = so.OrderLimits.from_env(env)
+        # Limits are read once; a missing or bad one stops only new orders of that side (each pass
+        # says so on LINE once a day), never cancels, reports, settlement or the other side.
+        try:
+            self.buy_limits, self.buy_limit_error = so.OrderLimits.required_from_env(env), ""
+        except so.OrderRejected as exc:
+            self.buy_limits, self.buy_limit_error = None, exc.code
+        try:
+            self.sell_mode, self.sell_limits = so.sell_limits_from_env(env)
+            self.sell_limit_error = ""
+        except so.OrderRejected as exc:
+            self.sell_mode, self.sell_limits, self.sell_limit_error = "", None, exc.code
         self.is_session = is_session            # day -> True/False/None
         self.notify_send = notify_send          # (owner, text, key) -> None, raises on failure
         self.lease = lease                      # (acquire, renew) or None for the database lease
@@ -234,6 +268,22 @@ class Executor:
         if self._owner_token:
             release_lease(LEASE_KEY, self._owner_token)
             self._owner_token = None
+
+    def production(self):
+        """True only for a broker session logged in to Yuanta's production environment."""
+        settings = getattr(self.broker, "settings", None)
+        return str(getattr(settings, "environment", "") or "").strip().upper() == "PROD"
+
+    def limits_notice(self, side, code, today):
+        """Once a day for the account: new orders of this side are off because of the limits."""
+        if not self.owner:
+            return
+        text = {"limits_not_set": "下單額度（SPARK_MAX_*）沒有全部設定",
+                "invalid_limit": "下單額度設定格式錯誤",
+                "sell_limits_incomplete": "賣出額度（SPARK_MAX_SELL_*）只設定了一部分"}.get(code, "下單額度設定有問題")
+        word = "買單" if side == "buy" else "賣單"
+        ledger.notify(f"limits:{side}:{today.isoformat()}", self.owner,
+                      f"{text}，今天不送新的{word}。撤單、對帳與其他委託照常運作。請補齊設定。")
 
     def kill_switch_on(self):
         """True when new orders must not be sent (switch set, or unreadable)."""
@@ -299,18 +349,19 @@ class Executor:
         rows = [r for r in self.verified()[0].values() if r.state in ledger.LIVE_STATES]
         return sorted(rows, key=lambda r: r.created_at)
 
-    def usage(self, today, orders=None):
-        """Today's buy usage, from one authenticated snapshot (a hidden or changed row stops sending)."""
+    def usage(self, today, orders=None, side="buy"):
+        """Today's usage of one side, all orders of the account, from one authenticated snapshot
+        (a hidden or changed row stops sending). Buys and sells never offset each other."""
         rows = self.verified()[1] if orders is None else orders
         day = today.isoformat()
-        buys = [o for o in rows if o.trade_date == day and o.side == "buy" and o.state != "rejected"]
-        return so.DayUsage(orders=len(buys),
-                           notional=sum((Decimal(o.price) * o.shares for o in buys), Decimal("0")))
+        mine = [o for o in rows if o.trade_date == day and o.side == side and reached_broker(o)]
+        return so.DayUsage(orders=len(mine),
+                           notional=sum((Decimal(o.price) * o.shares for o in mine), Decimal("0")))
 
     def usage_before(self, order, today, orders=None):
-        """Today's buy usage not counting this (just reserved) order, both from one authenticated read."""
+        """Today's usage of the order's side not counting this (just reserved) order, one authenticated read."""
         orders = self.verified()[1] if orders is None else orders
-        usage = self.usage(today, orders)
+        usage = self.usage(today, orders, order.side)
         order = next((o for o in orders if o.request_id == order.request_id), None)
         if order is None:
             raise Halt("reservation_missing")
@@ -354,6 +405,11 @@ class Executor:
         local = now.astimezone(TAIPEI)
         today = local.date()
         if self.is_session(today) is not True:
+            return
+        if not self.production():
+            # Every ledger intent is signed for PROD: a test (UAT) login never reads, moves or
+            # sends anything of it. jobs/spark_live.py does not even build an executor then.
+            self.counters.halted += 1
             return
         problem = ledger.manifest_problem()
         if not problem and not ledger.live_intents():
@@ -442,6 +498,11 @@ class Executor:
                 if shares > 0 and board not in existing]
         if not todo or self.kill_switch_on():
             return
+        if self.buy_limits is None:  # No limit, no buying (owner, 2026-12-18); nothing frozen.
+            self.limits_notice("buy", self.buy_limit_error, today)
+            if row.state == "armed":
+                ledger.move_intent(row, state="active")  # Started: the buy rule decides what follows.
+            return
         band = self.band(intent["symbol"], self.market_of(intent), today)
         if band is None:
             self.freeze(row, "no_band", "讀不到今日漲跌停")
@@ -474,7 +535,7 @@ class Executor:
             for leg in todo:
                 request = so.OrderRequest(action="new", symbol=intent["symbol"], side="buy", board=leg["board"],
                                           shares=int(leg["shares"]), price=price, request_id=so.new_request_id())
-                so.validate(request, limits=self.limits, band=band, usage=usage, now=local, account="S" + "0" * 11,
+                so.validate(request, limits=self.buy_limits, band=band, usage=usage, now=local, account="S" + "0" * 11,
                             instrument=instrument, trading_day=True, production=True, confirmed=CONFIRMED)
                 usage = so.DayUsage(orders=usage.orders + 1, notional=usage.notional + price * request.shares)
                 requests.append(request)
@@ -483,32 +544,42 @@ class Executor:
         try:
             requests = checked(self.usage(today))
         except so.OrderRejected as exc:
-            if exc.code not in DAY_LIMIT_CODES:
+            if exc.code not in LIMIT_SKIP_CODES:
                 raise
-            checked(so.DayUsage())  # Too big even for an empty day: raises, so it freezes instead of looping.
+            # Over a buy limit (today's quota used, or this order bigger than a per-order limit):
+            # skip the buy today and say so. Never freeze for it: the intent may hold shares that
+            # still have to be sold, and frozen is final.
             if row.state == "armed":
                 ledger.move_intent(row, state="active")
-            self.notice(row, f"{row.id}:daylimit:{today.isoformat()}",
-                        f"{intent['symbol']} 今天的買進額度已用完，這筆今天不掛買單，"
+            word = "今天的買進額度已用完" if exc.code in DAY_LIMIT_CODES else f"買單超過單筆額度（{exc.code}）"
+            self.notice(row, f"{row.id}:buylimit:{today.isoformat()}",
+                        f"{intent['symbol']} {word}，這筆今天不掛買單，"
                         + ("下個交易日再掛。" if rule == BUY_RULE_UNTIL_FILLED else "這筆只在今天買進，收盤後結束。"))
             return
         if row.state == "armed" and not ledger.move_intent(row, state="active"):
             return  # Someone else moved it; the next pass rereads.
         for request in requests:
-            if not self.send(row, request, instrument, self.limits, today, allowed=("active", "holding")):
+            if not self.send(row, request, instrument, self.buy_limits, today, allowed=("active", "holding")):
                 break
 
     def sell(self, row, intent, local):
         today = local.date()
         today_iso = today.isoformat()
         orders = [o for o in self.verified()[1] if o.intent_id == row.id]  # Authenticated, one read.
+        bought, cost, sold = position(orders)
+        problem = position_problem(intent, bought, sold)
+        if problem:
+            self.freeze(row, "position_" + problem, f"持股數字異常（買進 {bought}、賣出 {sold}）")
+            return
         if any(o.side == "sell" and o.trade_date == today_iso for o in orders):
             return  # At most one sell per leg per day; already placed today.
-        bought, cost, sold = position(orders)
         remaining = bought - sold
-        if remaining <= 0:
+        if remaining == 0:
             return  # Nothing to sell; whether the intent is finished is decided at the close (settle).
         if self.kill_switch_on():
+            return
+        if self.sell_limits is None:  # Partly set or bad sell limits: no new sells, nothing frozen.
+            self.limits_notice("sell", self.sell_limit_error, today)
             return
         store = self.holding(intent["symbol"])
         if store is None:
@@ -556,15 +627,26 @@ class Executor:
                         "賣單先不掛，等那筆買單成交或撤銷後再掛（最晚 13:20）。")
             return
         requests = []
-        for board, shares in parts:
-            request = so.OrderRequest(action="new", symbol=intent["symbol"], side="sell", board=board,
-                                      shares=shares, price=price, request_id=so.new_request_id())
-            so.validate(request, limits=SELL_LIMITS, band=band, usage=so.DayUsage(), now=local,
-                        account="S" + "0" * 11, instrument=instrument, trading_day=True,
-                        production=True, confirmed=CONFIRMED)
-            requests.append(request)
+        usage = self.usage(today, side="sell")
+        try:
+            for board, shares in parts:  # Every part checked against the sell limits before any is sent.
+                request = so.OrderRequest(action="new", symbol=intent["symbol"], side="sell", board=board,
+                                          shares=shares, price=price, request_id=so.new_request_id())
+                so.validate(request, limits=self.sell_limits, band=band, usage=usage, now=local,
+                            account="S" + "0" * 11, instrument=instrument, trading_day=True,
+                            production=True, confirmed=CONFIRMED)
+                usage = so.DayUsage(orders=usage.orders + 1, notional=usage.notional + price * shares)
+                requests.append(request)
+        except so.OrderRejected as exc:
+            if exc.code not in LIMIT_SKIP_CODES:
+                raise
+            # Over a sell limit the owner set: skip the day and say so; the holding stays and is
+            # placed again on a later session (freezing would stop the selling for good).
+            self.notice(row, f"{row.id}:selllimit:{today_iso}",
+                        f"{intent['symbol']} 賣單 {remaining} 股 @ {money(price)} 超過賣出額度（{exc.code}），今天不掛賣單。")
+            return
         for request in requests:
-            if not self.send(row, request, instrument, SELL_LIMITS, today, allowed=("holding",)):
+            if not self.send(row, request, instrument, self.sell_limits, today, allowed=("holding",)):
                 break
 
     def crossing(self, symbol, board, side, price, today):
@@ -636,8 +718,14 @@ class Executor:
             self.counters.halted += 1
             return False  # The intent or the lease changed under us: send nothing.
         row.version, row.orders, row.mac = fresh.version, fresh.orders, fresh.mac
-        order = next(o for o in self.orders_for(row.id) if o.request_id == request.request_id)
-        self.counters.sent += 1
+        try:
+            order = next(o for o in self.orders_for(row.id) if o.request_id == request.request_id)
+            sent_usage = self.usage_before(order, today)
+        except Halt:
+            raise
+        except Exception:  # E.g. a database error after the reservation: nothing was sent.
+            self.unreserve(row.id, request.request_id)
+            return False
 
         def still_allowed():
             """Last check, called by the provider right before the SDK call (after any waiting)."""
@@ -659,17 +747,19 @@ class Executor:
                                                               mine.shares, mine.price) != (
                     row.id, request.side, request.board, request.symbol, request.shares, f"{request.price:.2f}"):
                 return False  # The exact reservation must be there.
+            if self.usage_before(order, today, orders) != sent_usage:
+                return False  # Today's usage of this side changed since it was checked.
             if request.side == "buy":
-                return self.usage_before(order, today, orders) == sent_usage
+                return True
             # Sell: re-derive what may be sold, and the lowest price, from the same snapshot.
             own = [o for o in orders if o.intent_id == row.id]
             bought, cost, sold = position(own)
+            if position_problem(json.loads(latest.payload), bought, sold):
+                return False
             placed = sum(o.shares for o in own if o.side == "sell" and o.trade_date == today.isoformat()
                          and o.state != "rejected")
             target = self.sell_target(json.loads(latest.payload), bought, cost, today)
             return target is not None and placed <= bought - sold and request.price >= target
-
-        sent_usage = self.usage_before(order, today) if request.side == "buy" else so.DayUsage()
 
         try:
             market = self.market_of(json.loads(row.payload))
@@ -692,6 +782,7 @@ class Executor:
             return False
         except Exception:  # The SDK may have sent it: unknown, reconcile from the report.
             outcome = type("O", (), {"state": "unknown", "code": "send_error", "order_no": ""})()
+        self.counters.sent += 1  # Reached (or may have reached) the SDK call.
         if outcome.state == "accepted":
             ledger.move_order(order, state="accepted", order_no=outcome.order_no)
             self.counters.accepted += 1
@@ -709,6 +800,20 @@ class Executor:
         self.notice(row, f"{order.request_id}:unknown",
                     f"{request.symbol} {self.word(request)} 送出結果不明，系統會用委託回報對帳，不會重送。")
         return False
+
+    def unreserve(self, intent_id, request_id):
+        """Best effort: mark a reservation that never reached the provider as not sent, so it uses
+        no limit and needs no report. If even that fails it stays 'submitting' and the close
+        freezes the intent (fail-closed)."""
+        try:
+            mine = next((o for o in self.orders_for(intent_id) if o.request_id == request_id), None)
+            if mine is not None and mine.state == "submitting":
+                ledger.move_order(mine, state="rejected", code="pre_ledger_read")
+                self.counters.rejected += 1
+        except Halt:
+            raise
+        except Exception:
+            pass
 
     @staticmethod
     def word(request):
@@ -764,7 +869,7 @@ class Executor:
                                                 current.symbol, current.side, current.board) == (
                     order.order_no, "accepted", "requested", order.symbol, order.side, order.board)
             try:
-                outcome = self.broker.place_stock_order(request, limits=SELL_LIMITS, usage=so.DayUsage(),
+                outcome = self.broker.place_stock_order(request, limits=CANCEL_LIMITS, usage=so.DayUsage(),
                                                         instrument=so.Instrument(order.symbol, kind),
                                                         trading_day=True, original=original, confirmed=CONFIRMED,
                                                         guard=same_order)
@@ -958,6 +1063,10 @@ class Executor:
             self.freeze(row, "unknown_buy_rule", "買進規則無法辨識")
             return
         bought, cost, sold = position(self.orders_for(row.id))
+        problem = position_problem(intent, bought, sold)
+        if problem:  # More bought than confirmed, or more sold than bought: nothing adds up any more.
+            self.freeze(row, "position_" + problem, f"持股數字異常（買進 {bought}、賣出 {sold}）")
+            return
         values = {"reconciled_through": today_iso, "bought": bought, "cost": f"{cost:.4f}", "sold": sold}
         buys = [o for o in orders if o.side == "buy"]
         if row.state == "cancel_requested":

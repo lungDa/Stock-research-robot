@@ -51,8 +51,12 @@ def config():
     return {'liff_id': os.getenv('LIFF_ID', '').strip(),
             'owner': os.getenv('TRADE_OWNER_LINE_ID', '').strip(),
             'pin_hash': os.getenv('TRADE_PIN_HASH', '').strip(),
-            'max_notional': os.getenv('SPARK_MAX_NOTIONAL_PER_ORDER', '50000').strip(),
-            'max_shares': os.getenv('SPARK_MAX_SHARES_PER_ORDER', '1000').strip()}
+            'max_notional': os.getenv('SPARK_MAX_NOTIONAL_PER_ORDER', '').strip(),
+            'max_shares': os.getenv('SPARK_MAX_SHARES_PER_ORDER', '').strip()}
+
+
+SAVE_ONLY_MAX_NOTIONAL = '50000'   # Cap for test cards (they send nothing) when no limit is set.
+LIMITS_MISSING = '下單額度未設定，請先設定 SPARK_MAX_SHARES_PER_ORDER 與 SPARK_MAX_NOTIONAL_PER_ORDER'
 
 
 def live_orders_on():
@@ -539,8 +543,13 @@ def session_close(day):
 
 
 def _max_notional():
+    raw = config()['max_notional']
+    if not raw:
+        if live_orders_on():
+            raise HTTPException(503, LIMITS_MISSING)  # No limit, no real order (owner, 2026-12-18).
+        raw = SAVE_ONLY_MAX_NOTIONAL
     try:
-        value = Decimal(config()['max_notional'])
+        value = Decimal(raw)
     except ArithmeticError:
         value = Decimal('0')
     if not value.is_finite() or value <= 0:
@@ -609,6 +618,8 @@ def _form_fields(data):
 
 
 def _max_shares():
+    if not config()['max_shares']:
+        raise HTTPException(503, LIMITS_MISSING)
     try:
         value = int(config()['max_shares'])
     except ValueError:
@@ -625,7 +636,8 @@ def _build(data):
     except oi.IntentRejected as exc:
         raise HTTPException(422, exc.code)
     # The executor checks each leg against the per-order share cap; refuse here what it would refuse.
-    if live_orders_on() and any(leg['shares'] > _max_shares() for leg in intent['legs']):
+    cap = _max_shares() if live_orders_on() else None  # Checked even for a one-leg order.
+    if cap is not None and any(leg['shares'] > cap for leg in intent['legs']):
         raise HTTPException(422, 'over_shares_per_order')
     # Market for the broker's quote (watchlist); fingerprinted, so it is bound to the confirmation.
     intent['market'] = 'TWO' if str((quote or {}).get('symbol', '')).upper().endswith('.TWO') else 'TW'
@@ -705,7 +717,9 @@ async def create_intent(request: Request, authorization: str = Header(default=''
     # a changed close or a changed cap all invalidate the confirmation.
     try:
         current = _build(record.get('form') or {})
-    except HTTPException:
+    except HTTPException as exc:
+        if exc.status_code == 503:
+            raise  # A settings problem (e.g. limits not set) says so, and arms nothing.
         raise HTTPException(410, '行情或交易日已變動，請重新預覽')
     if oi.fingerprint(current) != record['fingerprint']:
         raise HTTPException(410, '行情或交易日已變動，請重新預覽')

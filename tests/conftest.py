@@ -1,5 +1,16 @@
 import os,tempfile
-os.environ['DATABASE_URL']='sqlite:///'+tempfile.mktemp(suffix='.db')
+# Tests never see production settings: order switches, keys, tokens, broker credentials, limits
+# and databases are removed before anything from app/ is imported, and a local .env file is not
+# loaded (app.config calls load_dotenv on import).
+PRODUCTION_PREFIXES=('YUANTA_SPARK_','SPARK_MAX_','TRADE_','LINE_CHANNEL_ACCESS_TOKEN','GITHUB_DISPATCH_TOKEN',
+                     'DATABASE_URL','FINMIND','GEMINI','OPENAI')
+for _name in list(os.environ):
+    if _name.startswith(PRODUCTION_PREFIXES):
+        del os.environ[_name]
+import dotenv
+dotenv.load_dotenv=lambda *args,**kwargs:False
+TEST_DATABASE='sqlite:///'+tempfile.mktemp(suffix='.db')
+os.environ['DATABASE_URL']=TEST_DATABASE
 os.environ['USER_TOKENS_JSON']='{"aaaaaaaaaaaaaaaaaaaaaaaa":"Ualice","bbbbbbbbbbbbbbbbbbbbbbbb":"Ubob"}'
 os.environ['LINE_CHANNEL_SECRET']='test-secret'
 # Tests authenticate with the legacy USER_TOKENS_JSON keys above.
@@ -29,6 +40,7 @@ def dispose_shared_engine():
 def clean_db(monkeypatch):
     # Simulated refresh failures must not pollute the real CI job summary.
     monkeypatch.delenv('GITHUB_STEP_SUMMARY',raising=False)
+    assert str(engine.url)==TEST_DATABASE,'tests must only ever drop their own temporary database'
     Base.metadata.drop_all(engine);init_db()
     yield
 
