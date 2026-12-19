@@ -118,6 +118,8 @@ def test_real_worker_four_only_not_counted_as_top10(monkeypatch, capsys):
     monkeypatch.setattr(reporting, "refresh_cached", lambda *args, **kwargs: {"rankings": {"one": ["fixture"]}})
     monkeypatch.setattr(reporting, "summary", lambda payload: "fixture message")
     monkeypatch.setattr(recommend, "push", lambda *args: {"delivery_status": "api_accepted_only"})
+    # refresh_cached is faked above; never download the TWSE/TPEx snapshots.
+    monkeypatch.setattr(recommend, "ranking_snapshots", lambda target: {})
 
     report = recommend.run_with_diagnostics("evening", source="http_scheduler", dry_run=False, now=NOW)
     event, = _events(capsys)

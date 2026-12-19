@@ -8,7 +8,7 @@ from app.providers.source_errors import describe
 from app.providers.annual_free import FINMIND
 from app.providers.us_daily import parse
 from app.services.accounts import member_users
-from app.services.watchlist import watches
+from app.services.watchlist import watched_symbols
 from app.services.freshness import local_now
 
 
@@ -26,7 +26,7 @@ def _run():
     if not token:
         print('US日線：FINMIND_TOKEN未設定，略過。')
         return {'state':'partial','reason':'missing_finmind_token','us_price_requests':0,'us_price_updated':0}
-    symbols=list(dict.fromkeys([s for u in member_users() for s in watches(u)]+
+    symbols=list(dict.fromkeys(watched_symbols(member_users())+
         [s.strip().upper() for s in os.getenv('ANNUAL_SYMBOLS','').split(',') if s.strip()]))
     from app.services.data_queue import requested,source_slot
     symbols=list(dict.fromkeys(symbols+list(requested())))
