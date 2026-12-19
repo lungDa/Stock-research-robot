@@ -831,7 +831,8 @@ def test_card_order_end_to_end_keeps_buying_under_the_confirmed_rule(client, mon
     assert r.status_code == 200, r.text
     session = date.fromisoformat(r.json()['session'])
     env = {'TRADE_SIGNING_KEY': 's' * 40, 'TRADE_OWNER_LINE_ID': OWNER, 'SPARK_MAX_SHARES_PER_ORDER': '2000',
-           'SPARK_MAX_NOTIONAL_PER_ORDER': '3000000', 'SPARK_MAX_NOTIONAL_PER_DAY': '5000000'}
+           'SPARK_MAX_NOTIONAL_PER_ORDER': '3000000', 'SPARK_MAX_ORDERS_PER_DAY': '5',
+           'SPARK_MAX_NOTIONAL_PER_DAY': '5000000'}
     broker, notices = Broker(), []
     broker.today = session
 
@@ -877,3 +878,27 @@ def test_card_order_end_to_end_keeps_buying_under_the_confirmed_rule(client, mon
         from app.db import Lease, Session
         with Session.begin() as s:
             s.query(Lease).delete()
+
+
+def test_live_card_needs_its_limits_set_at_preview_and_confirm(client, monkeypatch):
+    from app.services import spark_live
+    from app.trading import live_ledger
+    monkeypatch.setattr(spark_live, '_spawn', lambda *a: None)
+    headers = login(client, monkeypatch)
+    monkeypatch.delenv('SPARK_MAX_NOTIONAL_PER_ORDER')
+    assert client.post('/trade/preview', headers=headers, json={**FORM, 'quantity': '10'}).status_code == 200  # Test cards send nothing.
+    monkeypatch.setenv('TRADE_LIVE_ORDERS', 'true')
+    monkeypatch.setenv('TRADE_SIGNING_KEY', 's' * 40)
+    monkeypatch.setenv('GITHUB_DISPATCH_TOKEN', 'token')
+    monkeypatch.setenv('SPARK_MAX_SHARES_PER_ORDER', '2000')
+    r = client.post('/trade/preview', headers=headers, json=LIVE_FORM)
+    assert r.status_code == 503 and '額度未設定' in r.json()['detail']
+    monkeypatch.setenv('SPARK_MAX_NOTIONAL_PER_ORDER', '3000000')
+    monkeypatch.delenv('SPARK_MAX_SHARES_PER_ORDER')
+    r = client.post('/trade/preview', headers=headers, json=LIVE_FORM)
+    assert r.status_code == 503 and '額度未設定' in r.json()['detail']
+    monkeypatch.setenv('SPARK_MAX_SHARES_PER_ORDER', '2000')
+    body = client.post('/trade/preview', headers=headers, json=LIVE_FORM).json()
+    monkeypatch.delenv('SPARK_MAX_SHARES_PER_ORDER')  # Removed while the card is open.
+    r = client.post('/trade/intents', headers=headers, json={'confirm': body['confirm'], 'pin': PIN})
+    assert r.status_code == 503 and '額度未設定' in r.json()['detail'] and live_ledger.live_intents() == []
