@@ -609,3 +609,17 @@ def test_unparsable_answers_and_earlier_outages_count_toward_stale(monkeypatch):
 def test_fingerprint_sees_a_cut_answer_turning_complete():
     rows = [{"x": 1}]
     assert job._fingerprint({"records": rows, "complete": False}) != job._fingerprint({"records": rows, "complete": True})
+
+
+def test_an_outage_already_long_when_the_run_starts_counts_at_once(monkeypatch):
+    import requests
+    clock = Clock(10 * 3600)
+    url = d.FEEDS[("insider", "TW")]
+    answers = {u: [] for u in d.FEEDS.values()}
+    answers[url] = requests.ReadTimeout("slow")
+    monkeypatch.setattr(d, "feed_state", lambda kind, market: {"last_success_at": clock.now - 4 * 3600})
+    one = job.quiet_passes(fetch=lambda u: (_ for _ in ()).throw(answers[u]) if isinstance(answers[u], Exception)
+                           else answers[u], full=lambda loader: {"status": "finished", "failed": 0},
+                           maintenance=lambda: False, clock=clock)
+    one()
+    assert one.stale_seen == {"insider:TW"}

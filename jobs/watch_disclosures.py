@@ -221,6 +221,8 @@ def quiet_passes(*, fetch=None, full=None, maintenance=None, clock=time.time, re
                 last = disclosures.feed_state(kind, market).get("last_success_at")
                 if isinstance(last, (int, float)):
                     memo["before"][url] = last
+                    if url in errors and url not in memo["ok_at"] and now - last > STALE:
+                        one.stale_seen.add(names[url])  # already out for 3 h when this run began
         outcome = full(loader=loader)
         # A LINE quota stop waits for the refresh instead of waking the database every 15 min.
         memo.update(prints={**memo["prints"], **prints}, errors=errors, at=clock(),
