@@ -34,16 +34,31 @@ def evaluate(report, policy=EntryRiskPolicy()):
         reasons.append("drawdown")
     if losing >= policy.max_losing_sessions:
         reasons.append("losing_sessions")
-    return {"status": "ok", "mode": "shadow", "would_block_buys": bool(reasons), "reasons": reasons,
-            "anomalies": len(report["anomalies"])}
+    # Intents with ledger anomalies are left out of the figures: say the verdict is partial.
+    return {"status": "partial" if report["anomalies"] else "ok", "mode": "shadow",
+            "would_block_buys": bool(reasons), "reasons": reasons, "anomalies": len(report["anomalies"])}
 
 
-def shadow(owner):
-    """Never raises: a failure here must not touch the run's own result."""
+SHADOW_TIMEOUT_SECONDS = 20.0
+
+
+def shadow(owner, timeout=SHADOW_TIMEOUT_SECONDS):
+    """Never raises and never waits longer than timeout: a slow or failing read must not
+    touch the run's own result. The read runs in a daemon thread; the job ends the
+    process with os._exit, so a stuck read cannot hold the run open."""
     if not owner:
         return {"status": "unavailable", "reason": "no_owner"}
-    try:
-        from app.trading.live_performance import read_live_performance
-        return evaluate(read_live_performance(owner))
-    except Exception:
-        return {"status": "unavailable", "reason": "error"}
+    import threading
+    box = {}
+
+    def work():
+        try:
+            from app.trading.live_performance import read_live_performance
+            box["verdict"] = evaluate(read_live_performance(owner))
+        except Exception:
+            box["verdict"] = {"status": "unavailable", "reason": "error"}
+
+    thread = threading.Thread(target=work, name="entry-risk-shadow", daemon=True)
+    thread.start()
+    thread.join(timeout)
+    return box.get("verdict") or {"status": "unavailable", "reason": "timeout"}

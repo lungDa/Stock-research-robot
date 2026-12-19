@@ -328,3 +328,19 @@ def test_executor_keeps_the_session_after_the_close_until_settled():
     assert result['state'] == 'ok' and len(made[0].steps) == 4
     after = [w for w in writes[1:] if any(k.startswith(sl.QUOTE_PREFIX) for k in w)]
     assert after == []  # No quote polling after the close.
+
+
+def test_entry_risk_shadow_failure_keeps_the_run_result(monkeypatch):
+    from app.trading import live_entry_risk
+
+    def boom(owner):
+        raise RuntimeError('db')
+    monkeypatch.setattr(live_entry_risk, 'shadow', boom)
+
+    def factory(broker):
+        made = FakeExecutor(broker)
+        made.owner = 'Uowner'
+        return made
+    result, _, _ = run_job(at(9, 0), wants={}, needs_orders=lambda day: True, executor_factory=factory)
+    assert result['state'] == 'ok'
+    assert result['entry_risk_shadow'] == {'status': 'unavailable', 'reason': 'error'}

@@ -43,3 +43,21 @@ def test_verdict_has_no_amounts():
     verdict = risk.evaluate(report(['5000', '-16000']))
     text = json.dumps(verdict)
     assert '16000' not in text and '11000' not in text and '5000' not in text
+
+
+def test_partial_when_anomalies_and_same_day_netting():
+    t0 = datetime(2026, 12, 1, 13, 30, tzinfo=TAIPEI)
+    events = [RealizedEvent(t0, Decimal('-100')), RealizedEvent(t0, Decimal('300')),
+              RealizedEvent(t0 + timedelta(days=1), Decimal('-10')), RealizedEvent(t0 + timedelta(days=2), Decimal('-10'))]
+    rep = {'status': 'ok', 'realized_events': summarize_realized_pnl(events), 'anomalies': [{'intent': 'x', 'code': 'y'}]}
+    verdict = risk.evaluate(rep)
+    assert verdict['status'] == 'partial' and verdict['would_block_buys'] is False  # day 1 nets +200
+
+
+def test_slow_read_times_out(monkeypatch):
+    import threading
+    from app.trading import live_performance
+    gate = threading.Event()
+    monkeypatch.setattr(live_performance, 'read_live_performance', lambda owner: gate.wait(5))
+    assert risk.shadow('Uowner', timeout=0.2) == {'status': 'unavailable', 'reason': 'timeout'}
+    gate.set()
