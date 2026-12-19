@@ -230,7 +230,7 @@ def test_job_runs_executor_when_orders_are_due_even_without_quote_wants():
     assert len(made) == 1 and len(made[0].steps) == result['polls']
     assert result['orders']['sent'] == 0 and '2330' not in str(result)
     assert result['orders']['basket_shapes'] == ['equal', 'other5']  # Labels only, JSON-safe.
-    assert result['entry_risk_shadow'] == {'status': 'unavailable', 'reason': 'no_owner'}
+    assert result['entry_risk_shadow'] == {'status': 'unavailable', 'reason': 'no_lease'}
     assert result['safety']['prod_orders'] is False and result['safety']['kill_switch_at_start'] is False
     assert result['safety']['buy_ready'] is False and result['safety']['buy_limits_problem'] == 'limits_not_set'
     assert result['safety']['sell_limit_mode'] == 'position_only' and len(result['safety']['limits_set']) == 8
@@ -337,10 +337,30 @@ def test_entry_risk_shadow_failure_keeps_the_run_result(monkeypatch):
         raise RuntimeError('db')
     monkeypatch.setattr(live_entry_risk, 'shadow', boom)
 
-    def factory(broker):
-        made = FakeExecutor(broker)
-        made.owner = 'Uowner'
-        return made
-    result, _, _ = run_job(at(9, 0), wants={}, needs_orders=lambda day: True, executor_factory=factory)
-    assert result['state'] == 'ok'
+    class Leased(FakeExecutor):
+        owner = 'Uowner'
+        _owner_token = 'tok'
+        renewals = 0
+
+        def hold_lease(self):
+            type(self).renewals += 1
+    result, _, _ = run_job(at(9, 0), wants={}, needs_orders=lambda day: True, executor_factory=Leased)
+    assert result['state'] == 'ok' and Leased.renewals == 1
+    assert result['entry_risk_shadow'] == {'status': 'unavailable', 'reason': 'error'}
+
+
+def test_entry_risk_shadow_skips_when_the_lease_is_lost(monkeypatch):
+    from app.trading import live_entry_risk
+    from app.trading.live_executor import Halt
+    called = []
+    monkeypatch.setattr(live_entry_risk, 'shadow', lambda owner: called.append(owner))
+
+    class Lost(FakeExecutor):
+        owner = 'Uowner'
+        _owner_token = 'tok'
+
+        def hold_lease(self):
+            raise Halt('lease_lost')
+    result, _, _ = run_job(at(9, 0), wants={}, needs_orders=lambda day: True, executor_factory=Lost)
+    assert result['state'] == 'ok' and called == []
     assert result['entry_risk_shadow'] == {'status': 'unavailable', 'reason': 'error'}
