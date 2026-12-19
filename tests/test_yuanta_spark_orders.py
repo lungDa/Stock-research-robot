@@ -202,3 +202,32 @@ def test_etf_tick_grid():
     etf = so.Instrument("0050", "ETF")
     check(request(symbol="0050", price=Decimal("45.01")), band=band, instrument=etf)
     rejected("off_tick_grid", request(symbol="0050", price=Decimal("55.01")), band=band, instrument=etf)
+
+
+def test_required_limits_have_no_defaults():
+    full = {"SPARK_MAX_SHARES_PER_ORDER": "1000", "SPARK_MAX_NOTIONAL_PER_ORDER": "10000",
+            "SPARK_MAX_ORDERS_PER_DAY": "10", "SPARK_MAX_NOTIONAL_PER_DAY": "20000"}
+    limits = so.OrderLimits.required_from_env(full)
+    assert limits == so.OrderLimits(1000, Decimal("10000"), 10, Decimal("20000"))
+    for name in full:
+        for blank in ("", "  "):
+            with pytest.raises(so.OrderRejected) as exc:
+                so.OrderLimits.required_from_env({**full, name: blank})
+            assert exc.value.code == "limits_not_set"
+        for bad in ("0", "-1", "abc", "NaN", "Infinity", "1.5" if "SHARES" in name or "ORDERS" in name else "x"):
+            with pytest.raises(so.OrderRejected) as exc:
+                so.OrderLimits.required_from_env({**full, name: bad})
+            assert exc.value.code == "invalid_limit"
+
+
+def test_sell_limits_are_all_or_none():
+    assert so.sell_limits_from_env({}) == ("position_only", so.POSITION_ONLY)
+    full = {"SPARK_MAX_SELL_SHARES_PER_ORDER": "999", "SPARK_MAX_SELL_NOTIONAL_PER_ORDER": "50000",
+            "SPARK_MAX_SELL_ORDERS_PER_DAY": "4", "SPARK_MAX_SELL_NOTIONAL_PER_DAY": "100000"}
+    assert so.sell_limits_from_env(full) == ("explicit", so.OrderLimits(999, Decimal("50000"), 4, Decimal("100000")))
+    with pytest.raises(so.OrderRejected) as exc:
+        so.sell_limits_from_env({**full, "SPARK_MAX_SELL_ORDERS_PER_DAY": ""})
+    assert exc.value.code == "sell_limits_incomplete"
+    with pytest.raises(so.OrderRejected) as exc:
+        so.sell_limits_from_env({**full, "SPARK_MAX_SELL_NOTIONAL_PER_DAY": "0"})
+    assert exc.value.code == "invalid_limit"
