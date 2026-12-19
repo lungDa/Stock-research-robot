@@ -56,6 +56,9 @@ def trading_date(value):
     return date(y, m, d).isoformat()
 
 
+from app.providers.bounded_http import TPEX_BACKGROUND_SECONDS, TPEX_BACKGROUND_TIMEOUT  # noqa: E402
+
+
 def _request(url, params=None, *, seconds=6, socket_timeout=(2, 2)):
     from app.providers.bounded_http import fetch_json
     host = urlparse(url).hostname
@@ -68,6 +71,10 @@ def _request(url, params=None, *, seconds=6, socket_timeout=(2, 2)):
     is_snapshot = 'STOCK_DAY_ALL' in url or 'daily_close_quotes' in url
     return fetch_json(url, params, max_bytes=1048576 if is_snapshot else 131072,
                       seconds=seconds, array=is_snapshot, socket_timeout=socket_timeout)
+
+
+class SourceCooldown(RuntimeError):
+    """A recent download failed; this call did not contact the source."""
 
 
 def cached(key, ttl, loader):
@@ -91,7 +98,7 @@ def cached(key, ttl, loader):
             return record['data']
     failure = get(key + ':failure', {})
     if time.time() < failure.get('until', 0):
-        raise RuntimeError('官方來源冷卻中')
+        raise SourceCooldown('官方來源冷卻中')
     try:
         data = loader()
         put(key, {'at': time.time(), 'data': data})
@@ -119,7 +126,7 @@ def snapshot(market, *, background=False):
     url = ('https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL' if market == 'TW'
            else 'https://www.tpex.org.tw/openapi/v1/tpex_mainboard_daily_close_quotes')
     def load():
-        payload = (_request(url, seconds=20, socket_timeout=(5, 15))
+        payload = (_request(url, seconds=TPEX_BACKGROUND_SECONDS, socket_timeout=TPEX_BACKGROUND_TIMEOUT)
                    if market == 'TWO' and background else _request(url))
         complete = payload.get('complete', True) if isinstance(payload, dict) else True
         rows = payload.get('records', []) if isinstance(payload, dict) else payload

@@ -4,6 +4,28 @@ import json
 import time
 import requests
 
+# TPEx often needs more than 2 s to start answering a GitHub runner. Scheduled jobs that
+# can wait opt in to this budget explicitly; interactive callers keep fetch_json's defaults.
+TPEX_BACKGROUND_SECONDS = 20
+TPEX_BACKGROUND_TIMEOUT = (5, 15)
+# fetch_json stop reasons that a later attempt can plausibly fix.
+RETRY_REASONS = ('時間預算', '連線中斷')
+
+
+def is_transient(exc):
+    """True for failures that a later attempt may fix: timeouts, dropped connections, 5xx and 429.
+
+    Callers keep their own retry loop and budget; this only classifies."""
+    if isinstance(exc, (requests.Timeout, requests.ConnectionError, requests.exceptions.ChunkedEncodingError)):
+        return True
+    if isinstance(exc, requests.HTTPError):
+        status = getattr(getattr(exc, 'response', None), 'status_code', None)
+        return status == 429 or (isinstance(status, int) and 500 <= status < 600)
+    if isinstance(exc, NoRecordsError):
+        return exc.reason in RETRY_REASONS
+    return False
+
+
 class ResourceLimitError(RuntimeError):
     pass
 
