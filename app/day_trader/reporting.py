@@ -256,7 +256,7 @@ def _checked_daily(quotes, gaps=None):
 
 # Why a month-history repair left a quote unchanged: fixed codes only,
 # counted in the public missing_reasons (never symbols or raw text).
-MONTH_REPAIR_CODES=('older_month_missing','no_month_rows','duplicate_close_conflict','target_close_mismatch',
+MONTH_REPAIR_CODES=('older_month_missing','all_cached_months_empty','only_future_rows','duplicate_close_conflict','target_close_mismatch',
                     'snapshot_missing','not_continuous','error','adjustment_failed','repaired')
 
 
@@ -292,15 +292,18 @@ def _repair(data, target_date):
     # Older months must be cached. The current month may be missing or
     # behind: _snapshot_sessions fills it only if every session is found.
     if any(not records.get(k) for k in keys[1:]):return data,'older_month_missing'
-    rows={}
+    rows={};future=0
     for key in keys:
         for r in (records.get(key) or {}).get('data',[]):
             when=r.get('date','')
-            if when>target_date:continue
+            if when>target_date:
+                future+=1;continue
             # Same date twice: identical closes collapse, different ones stop the repair.
             if when in rows and rows[when].get('close')!=r.get('close'):return data,'duplicate_close_conflict'
             rows[when]=r
-    if not rows:return data,'no_month_rows'
+    # No usable row: tell an all-empty cache (e.g. suspended, or fetched
+    # empty) apart from one holding only rows after the target date.
+    if not rows:return data,'only_future_rows' if future else 'all_cached_months_empty'
     close=data.get('price')
     if target_date in rows and rows[target_date].get('close')!=close:return data,'target_close_mismatch'
     rows.setdefault(target_date,{'date':target_date,'close':close,'volume':None})

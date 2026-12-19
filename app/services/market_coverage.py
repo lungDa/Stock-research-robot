@@ -91,6 +91,16 @@ def merge_date_snapshot(previous, incoming, day):
         # A complete previous source is still evidence, but this new response
         # was partial: report that conservatively rather than certify it.
         meta['complete'] = False
+        # Same-day "listed without a close" evidence is kept across partial
+        # responses (a cut-short file must not erase it); a code that now
+        # has a valid close leaves the list.
+        kept = {code: d for source in (previous.get('_meta') or {}, incoming.get('_meta') or {})
+                for code, d in (source.get('no_close') or {}).items() if d == str(day)}
+        no_close = {code: d for code, d in kept.items() if code not in result}
+        if no_close:
+            meta['no_close'] = no_close
+        else:
+            meta.pop('no_close', None)
     return {**result, '_meta': meta}
 
 

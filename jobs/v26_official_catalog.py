@@ -73,6 +73,22 @@ RETRY_REASONS = ('時間預算', '連線中斷')
 _MISSING = object()
 
 
+LISTING_FIELDS = ('上市日期', '上櫃日期', 'DateOfListing')
+
+
+def _listing_date(row):
+    """ISO date from a YYYYMMDD listing field, or None when absent or invalid."""
+    from datetime import date
+    for key in LISTING_FIELDS:
+        raw = str(row.get(key) or '').strip()
+        if re.fullmatch(r'\d{8}', raw):
+            try:
+                return date(int(raw[:4]), int(raw[4:6]), int(raw[6:])).isoformat()
+            except ValueError:
+                return None
+    return None
+
+
 def parse_companies(payload):
     if not isinstance(payload, list) or not payload:
         raise RegistryDataError('官方公司名錄格式異常')
@@ -93,6 +109,11 @@ def parse_companies(payload):
         if code in found and found[code]['name'] != name:
             raise RegistryDataError('官方公司名錄代號衝突')
         found[code] = {'kind': 'STOCK', 'name': name}
+        listed = _listing_date(row)
+        if listed:
+            # Date first listed on this exchange (TWSE 上市日期 / TPEx 上櫃日期);
+            # diagnostic only, never part of the identity checks.
+            found[code]['listed'] = listed
     if not recognized or not found:
         raise RegistryDataError('官方公司名錄缺少可辨識的公司代號')
     return found

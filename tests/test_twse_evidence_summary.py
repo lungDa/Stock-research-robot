@@ -94,3 +94,17 @@ def test_claim_of_sample_readiness_requires_both_stocks_to_pass():
     }
     with pytest.raises(ValueError, match="status does not match"):
         ui.render_summary(report)
+
+
+def test_upper_bound_never_passes_the_gate():
+    """18 evaluated trades with a 35-trade ceiling stays below a 20-trade gate."""
+    report = _report("insufficient_oos_coverage")
+    report["test_coverage_by_symbol"] = {
+        "2002.TW": {"evaluated_folds": 3, "matched_test_trades": 18, "matched_test_trades_upper_bound": 35},
+        "2303.TW": {"evaluated_folds": 3, "matched_test_trades": 20, "matched_test_trades_upper_bound": 20},
+    }
+    r = ui.render_summary(report)
+    assert "18 筆交易（未達門檻；含棄權窗口的訊號上限 35 筆）" in r
+    report["status"] = "descriptive_report_ready"
+    with pytest.raises(ValueError):
+        ui.render_summary(report)

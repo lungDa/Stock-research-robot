@@ -69,7 +69,11 @@ def _request(url, params=None, *, seconds=6, socket_timeout=(2, 2)):
         if delay > 0: time.sleep(delay)
         _last_request[host] = time.monotonic()
     is_snapshot = 'STOCK_DAY_ALL' in url or 'daily_close_quotes' in url
-    return fetch_json(url, params, max_bytes=1048576 if is_snapshot else 131072,
+    # The TPEx whole-market file lists warrants too: ~5.4 MB on 2026-12-17
+    # (13,771 rows). A 1 MiB cap silently dropped the codes after ~6997,
+    # i.e. 164 registered OTC stocks. TWSE STOCK_DAY_ALL is ~0.3 MB.
+    limit = (8 * 1048576 if 'daily_close_quotes' in url else 1048576) if is_snapshot else 131072
+    return fetch_json(url, params, max_bytes=limit,
                       seconds=seconds, array=is_snapshot, socket_timeout=socket_timeout)
 
 
@@ -77,10 +81,20 @@ class SourceCooldown(RuntimeError):
     """A recent download failed; this call did not contact the source."""
 
 
-def cached(key, ttl, loader):
+def cached(key, ttl, loader, min_fetched_at=None, report=None, accept=None):
+    """min_fetched_at: a copy fetched before this epoch time is too old even
+    within its TTL (e.g. fetched before the session's close was published).
+    accept(data): a stored copy failing it is fetched again (e.g. a cut-short
+    market file for a background caller). report (dict): filled with
+    'source' ('cache' or 'network') and 'previous' (the stored data seen
+    before this call, or None)."""
     key = 'official:' + key
     def usable(record):
         if not record:
+            return False
+        if min_fetched_at is not None and record.get('at', 0) < min_fetched_at:
+            return False
+        if accept is not None and not accept(record.get('data')):
             return False
         if key.startswith('official:snapshot:'):
             dates = [v.get('date','') for v in record['data'].values() if isinstance(v,dict) and 'date' in v]
@@ -88,12 +102,16 @@ def cached(key, ttl, loader):
                 return False
         return time.time() - record['at'] < ttl
     record = get(key)
+    if report is not None:
+        report.update(source='cache', previous=(record or {}).get('data'))
     if usable(record):
         return record['data']
     # A run-wide shared copy may predate another job's fresh write: check the
     # database itself before downloading or applying the failure cooldown.
     if forget_shared([key]):
         record = get(key)
+        if report is not None:
+            report['previous'] = (record or {}).get('data')
         if usable(record):
             return record['data']
     failure = get(key + ':failure', {})
@@ -102,6 +120,8 @@ def cached(key, ttl, loader):
     try:
         data = loader()
         put(key, {'at': time.time(), 'data': data})
+        if report is not None:
+            report['source'] = 'network'
         return data
     except Exception:
         # 失敗也快取，避免掃描數百檔時重打整個市場端點。
@@ -116,39 +136,51 @@ def _pick(row, *names):
     return None
 
 
-def snapshot(market, *, background=False):
+def snapshot(market, *, background=False, seconds=None):
     """Whole-market official daily closes (cached one hour).
 
     background=True is for scheduled jobs that can wait: TPEx often needs
     more than two seconds to start answering a GitHub runner (ReadTimeout on
-    2026-12-17/18 left 930 OTC stocks unranked). Interactive callers keep
+    2026-12-17/18 left 930 OTC stocks unranked). The shared TPEx background
+    budget applies unless the caller has room for more (seconds): the file
+    is ~5.3 MB and the ranking job allows 45 s. Interactive callers keep
     the short default so a slow TPEx cannot hold a page or a history budget."""
     url = ('https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL' if market == 'TW'
            else 'https://www.tpex.org.tw/openapi/v1/tpex_mainboard_daily_close_quotes')
     def load():
-        payload = (_request(url, seconds=TPEX_BACKGROUND_SECONDS, socket_timeout=TPEX_BACKGROUND_TIMEOUT)
+        payload = (_request(url, seconds=seconds or TPEX_BACKGROUND_SECONDS, socket_timeout=TPEX_BACKGROUND_TIMEOUT)
                    if market == 'TWO' and background else _request(url))
         complete = payload.get('complete', True) if isinstance(payload, dict) else True
         rows = payload.get('records', []) if isinstance(payload, dict) else payload
         if not isinstance(rows, list) or not rows:
             raise ValueError('官方每日行情格式異常或為空')
         out = {}
+        # Listed on the official report for a date but without a closing price
+        # (no trade that day): recorded so a missing price can be told apart
+        # from a missing row. Never used as a price.
+        no_close = {}
         for row in rows:
             code = str(_pick(row, 'Code', 'SecuritiesCompanyCode', 'CompanyCode', '代號', '證券代號') or '')
             close = numeric(_pick(row, 'ClosingPrice', 'Close', '收盤', '收盤價'))
-            if not code or close is None or close <= 0:
-                continue
             try:
                 day = trading_date(_pick(row, 'Date', '日期', '資料日期'))
             except (ValueError, TypeError):
+                continue
+            if not code:
+                continue
+            if close is None or close <= 0:
+                no_close[code] = day
                 continue
             out[code] = {'date': day, 'close': close,
                          'name': _pick(row, 'Name', 'CompanyName', 'SecuritiesCompanyName', '名稱', '證券名稱') or code}
         if not out:
             raise ValueError('官方每日行情沒有可解析的日期與收盤價')
-        out['_meta'] = {'complete': complete}
+        out['_meta'] = {'complete': complete, 'no_close': no_close}
         return out
-    return cached('snapshot:' + market, 3600, load)
+    # A background caller has time for the whole file: a cut-short copy
+    # saved by a short interactive call is fetched again.
+    accept = (lambda data: (data or {}).get('_meta', {}).get('complete') is not False) if background else None
+    return cached('snapshot:' + market, 3600, load, accept=accept)
 
 
 
@@ -196,6 +228,26 @@ def dated_tw_snapshot(day):
     return cached('dated_tw_snapshot:'+day.isoformat(),86400,load)
 
 
+def dated_tpex_snapshot(day):
+    """Date-bound TPEx daily quotes (stocks and managed stocks only, ~5 s).
+
+    The whole-market openapi file also lists ~12,000 warrants (~5.3 MB) and
+    TPEx often stalls mid-stream, so it can arrive cut short; this report is
+    the supplement, never an override. A report with no session yet (not
+    published, or a closed day) raises instead of caching an empty day, so a
+    later run can still fill it (the failure cooldown is 5 minutes)."""
+    from app.providers.year_end_close import TPEX_URL, _get_json, parse_tpex_rows
+    def load():
+        parsed=parse_tpex_rows(_get_json(TPEX_URL,{'date':day.strftime('%Y/%m/%d'),'id':'','response':'json'}),day)
+        if parsed is None:
+            raise ValueError('TPEx dated report has no session rows yet')
+        closes,names,no_close=parsed
+        out={code:{'date':day.isoformat(),'close':close,'name':names.get(code,code)} for code,close in closes.items()}
+        out['_meta']={'complete':False,'source':'TPEX_DAILY_QUOTES','no_close':{code:day.isoformat() for code in no_close}}
+        return out
+    return cached('dated_tpex_snapshot:'+day.isoformat(),86400,load)
+
+
 def catalog(market):
     # 商品分類屬後續完善項目；掃描不再下載龐大的ISIN HTML。
     record = get('official:catalog:' + market)
@@ -241,7 +293,7 @@ def parse_month(payload, market):
     return out
 
 
-def month(code, market, first, today):
+def month(code, market, first, today, min_fetched_at=None, report=None):
     def load():
         if market == 'TW':
             payload = _request('https://www.twse.com.tw/exchangeReport/STOCK_DAY',
@@ -254,7 +306,7 @@ def month(code, market, first, today):
             raise ValueError('官方回傳月份不符')
         return rows
     ttl = 3600 if first.year == today.year and first.month == today.month else 7 * 86400
-    return cached(f'month:{market}:{code}:{first:%Y%m}', ttl, load)
+    return cached(f'month:{market}:{code}:{first:%Y%m}', ttl, load, min_fetched_at, report)
 
 
 def build_result(symbol, rows, meta, warnings):
