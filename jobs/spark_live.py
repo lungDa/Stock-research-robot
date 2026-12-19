@@ -207,10 +207,8 @@ def run(env=None, *, session_factory=ys.SparkSession, clock=time.time, sleep=tim
                 from app.trading.live_entry_risk import shadow
                 # Only with a lease this run already holds and can still renew; never acquire one here.
                 held = bool(getattr(executor, '_owner_token', None))
-                if held:
-                    executor.hold_lease()
-                result['entry_risk_shadow'] = (shadow(getattr(executor, 'owner', '')) if held
-                                               else {'status': 'unavailable', 'reason': 'no_lease'})
+                result['entry_risk_shadow'] = (shadow(getattr(executor, 'owner', ''), guard=executor.hold_lease)
+                                               if held else {'status': 'unavailable', 'reason': 'no_lease'})
             except Exception:
                 result['entry_risk_shadow'] = {'status': 'unavailable', 'reason': 'error'}
         if executor is not None and hasattr(executor, 'release'):

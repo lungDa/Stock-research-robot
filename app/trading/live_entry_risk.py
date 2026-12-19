@@ -42,7 +42,7 @@ def evaluate(report, policy=EntryRiskPolicy()):
 SHADOW_TIMEOUT_SECONDS = 20.0
 
 
-def shadow(owner, timeout=SHADOW_TIMEOUT_SECONDS):
+def shadow(owner, timeout=SHADOW_TIMEOUT_SECONDS, guard=None):
     """Never raises and never waits longer than timeout: a slow or failing read must not
     touch the run's own result. The read runs in a daemon thread; the job ends the
     process with os._exit, so a stuck read cannot hold the run open."""
@@ -52,6 +52,12 @@ def shadow(owner, timeout=SHADOW_TIMEOUT_SECONDS):
     box = {}
 
     def work():
+        if guard is not None:  # e.g. renew the executor lease; inside the bounded wait too
+            try:
+                guard()
+            except Exception:
+                box["verdict"] = {"status": "unavailable", "reason": "no_lease"}
+                return
         try:
             from app.trading.live_performance import read_live_performance
             box["verdict"] = evaluate(read_live_performance(owner))

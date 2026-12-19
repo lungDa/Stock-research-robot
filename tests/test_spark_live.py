@@ -333,7 +333,8 @@ def test_executor_keeps_the_session_after_the_close_until_settled():
 def test_entry_risk_shadow_failure_keeps_the_run_result(monkeypatch):
     from app.trading import live_entry_risk
 
-    def boom(owner):
+    def boom(owner, guard=None):
+        guard()
         raise RuntimeError('db')
     monkeypatch.setattr(live_entry_risk, 'shadow', boom)
 
@@ -353,7 +354,10 @@ def test_entry_risk_shadow_skips_when_the_lease_is_lost(monkeypatch):
     from app.trading import live_entry_risk
     from app.trading.live_executor import Halt
     called = []
-    monkeypatch.setattr(live_entry_risk, 'shadow', lambda owner: called.append(owner))
+    real = live_entry_risk.shadow
+    monkeypatch.setattr(live_entry_risk, 'shadow', lambda owner, guard=None: real(owner, guard=guard))
+    from app.trading import live_performance
+    monkeypatch.setattr(live_performance, 'read_live_performance', lambda owner: called.append(owner))
 
     class Lost(FakeExecutor):
         owner = 'Uowner'
@@ -363,4 +367,4 @@ def test_entry_risk_shadow_skips_when_the_lease_is_lost(monkeypatch):
             raise Halt('lease_lost')
     result, _, _ = run_job(at(9, 0), wants={}, needs_orders=lambda day: True, executor_factory=Lost)
     assert result['state'] == 'ok' and called == []
-    assert result['entry_risk_shadow'] == {'status': 'unavailable', 'reason': 'error'}
+    assert result['entry_risk_shadow'] == {'status': 'unavailable', 'reason': 'no_lease'}
