@@ -567,3 +567,17 @@ def test_corrected_numbers_on_an_old_gift_filing_are_sent():
     d.ingest([old], {"Ualice": {"3535.TW"}})
     fixed = d.parse_insider({**gift, "目前持有股數-自有持股": "10572000"}, "TW")
     assert len(d.ingest([fixed], {"Ualice": {"3535.TW"}})) == 1
+
+
+def test_job_records_health_per_feed(monkeypatch):
+    import requests
+    monkeypatch.setattr(job, "recipients", lambda: {})
+
+    def loader(url):
+        if url == d.FEEDS[("insider", "TWO")]:
+            raise requests.ReadTimeout("slow")
+        return [TPEX_EMPTY] if "TWO" in url or "_O" in url else []
+    job.run(loader=loader, push=lambda *a: True, quota=lambda: 200)
+    from app.db import get
+    assert get("source_health:disclosures:insider:TWO")["last_error"] == "ReadTimeout"
+    assert get("source_health:disclosures:material:TW")["consecutive_failures"] == 0
