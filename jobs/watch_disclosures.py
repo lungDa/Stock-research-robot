@@ -15,7 +15,7 @@ import os
 import time
 
 from app.db import acquire_lease, init_db, release_lease, renew_lease
-from app.services import disclosures
+from app.services import disclosures, source_health
 from app.services.accounts import can_use_personal
 from app.services.watchlist import subscribed, watches
 
@@ -65,6 +65,7 @@ def _run_owned(owner, *, dry_run, loader, push, quota):
             if not dry_run:
                 keep()
                 disclosures.save_state(kind, market, last_error_at=time.time(), last_error=type(exc).__name__)
+                source_health.record(f"disclosures:{kind}:{market}", "fail", type(exc).__name__)
             feeds[f"{kind}:{market}"] = {"status": "error", "error": type(exc).__name__}
             continue
         if dry_run:  # preview: read only, nothing stored or queued
@@ -73,6 +74,7 @@ def _run_owned(owner, *, dry_run, loader, push, quota):
         baseline = not state.get("baselined")
         if baseline and not complete:
             # A partial first answer would make the rest look new next time.
+            source_health.record(f"disclosures:{kind}:{market}", "partial")
             feeds[f"{kind}:{market}"] = {"status": "waiting_complete_baseline", "events": len(events)}
             continue
         keep()  # The fetch may have taken minutes.
@@ -80,6 +82,7 @@ def _run_owned(owner, *, dry_run, loader, push, quota):
         fresh += len(new_ids)
         disclosures.save_state(kind, market, baselined=True, last_success_at=time.time(),
                                last_count=len(events), complete=complete)
+        source_health.record(f"disclosures:{kind}:{market}", "ok" if complete else "partial")
         feeds[f"{kind}:{market}"] = {"status": "baseline" if baseline else "ok", "events": len(events),
                                      "new": len(new_ids), "complete": complete}
     delivery = {"sent": 0, "failed": 0}

@@ -203,11 +203,8 @@ RETRY_DELAYS = (3, 10)
 
 
 def _retryable(exc):
-    import requests
-    if isinstance(exc, (requests.Timeout, requests.ConnectionError, requests.exceptions.ChunkedEncodingError)):
-        return True
-    status = getattr(getattr(exc, "response", None), "status_code", None)
-    return isinstance(exc, requests.HTTPError) and status is not None and (status >= 500 or status == 429)
+    from app.providers.bounded_http import is_transient
+    return is_transient(exc)
 
 
 def _load(url, *, fetch=None, sleep=time.sleep):
