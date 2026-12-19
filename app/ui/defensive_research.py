@@ -257,6 +257,8 @@ def render_swing(api, personal):
     managed = ('managed_backtests' in result and st.toggle(
         '套用減碼與提早退場', key='defensive_swing_managed', help='首次減碼賣出原持倉 50%。'))
     comparisons = result['managed_backtests' if managed else 'backtests'][str(years)]
+    slippage = st.selectbox('滑價假設（每邊）', (0, 5, 10), index=1, key='defensive_swing_slippage',
+                            format_func=lambda value: f'{value} bps')
     rows = []
     for days, trial in comparisons.items():
         metrics = trial['summary']
@@ -267,8 +269,33 @@ def render_swing(api, personal):
                                 ('mean_holding_sessions', '平均持有日數', '.1f')):
             value = metrics[key]
             row[label] = format(value, fmt) if value is not None else '—'
+        net = trial.get('net_summary_by_slippage_bps', {}).get(str(slippage))
+        if net is not None:
+            for key, label, fmt in (('expectancy', '淨期望值', '.2%'), ('cumulative_return', '淨累積報酬', '.2%'),
+                                    ('max_drawdown', '逐筆最大回撤', '.1%'), ('profit_factor', '獲利因子', '.2f'),
+                                    ('max_consecutive_losses', '最長連虧', 'd')):
+                value = net[key]
+                row[label] = format(value, fmt) if value is not None else '—'
         rows.append(row)
     st.dataframe(rows, hide_index=True)
+    if any('net_summary_by_slippage_bps' in trial for trial in comparisons.values()):
+        st.caption(f'淨值欄位已扣手續費、證交稅與每邊 {slippage} bps 滑價（比例估算）；'
+                   '逐筆最大回撤以每筆出場後的累積淨值計算，不含持有期間的浮動虧損。')
+    policy_table = result.get('risk_policy_comparison', {}).get('managed' if managed else 'fixed', {}).get(str(years))
+    if policy_table:
+        with st.expander('風控規則對照（研究用，不影響實單；固定每邊 5 bps）'):
+            names = {'none': '不設風控', 'consecutive_losses': '連虧 3 筆暫停 20 日',
+                     'drawdown': '回撤 10% 暫停 20 日', 'both': '兩者皆用'}
+            st.dataframe([
+                {'持有期': int(days), '規則': names.get(name, name), '交易次數': item['net']['trades'],
+                 '淨累積報酬': format(item['net']['cumulative_return'], '.2%')
+                 if item['net']['cumulative_return'] is not None else '—',
+                 '逐筆最大回撤': format(item['net']['max_drawdown'], '.1%')
+                 if item['net']['max_drawdown'] is not None else '—',
+                 '觸發次數': item.get('policy', {}).get('triggers', 0),
+                 '略過訊號': item.get('policy', {}).get('blocked_signals', 0)}
+                for days, by_rule in policy_table.items() for name, item in by_rule.items()
+            ], hide_index=True)
     with st.expander('進出場紀錄與回測限制'):
         days = st.selectbox('查看持有期', tuple(comparisons), key='defensive_swing_duration',
                             format_func=lambda value: f'{value} 個交易日')
@@ -292,5 +319,19 @@ def render_swing(api, personal):
                  '平均報酬': format(metrics['mean_return'], '.2%') if metrics['mean_return'] is not None else '—'}
                 for level, metrics in by_level.items()
             ], hide_index=True)
+        regime_names = {'bull': '多頭', 'bear': '空頭', 'sideways': '盤整', 'unknown': '未知'}
+        for key, title in (('regimes', '電子類指數趨勢（嚴格：只用當時已觀測資料）'),
+                           ('regime_descriptives', '電子類指數趨勢（描述性：用現有完整歷史）')):
+            groups = trial.get(key)
+            if groups and any(group['count'] for group in groups.values()):
+                st.caption(title)
+                st.dataframe([
+                    {'趨勢': regime_names[name], '交易次數': group['count'],
+                     '勝率': format(group['net_5bps']['win_rate'], '.1%')
+                     if group['net_5bps']['win_rate'] is not None else '—',
+                     '淨期望值（5 bps）': format(group['net_5bps']['expectancy'], '.2%')
+                     if group['net_5bps']['expectancy'] is not None else '—'}
+                    for name, group in groups.items()
+                ], hide_index=True)
         for limitation in [*result['limitations'], *trial['limitations']]:
             st.caption(limitation)

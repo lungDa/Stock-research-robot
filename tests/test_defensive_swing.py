@@ -36,6 +36,14 @@ def test_archive_backtest_uses_following_open_and_retains_missing_session_slots(
     assert trade['entry'].startswith(days[63]) and trade['exit'].startswith(days[83])
     assert trade['holding_sessions'] == 20
     assert result['backtests']['1']['20']['benchmarks']['combined']['count'] == 1
+    trial = result['backtests']['1']['20']
+    assert trial['net_summary_by_slippage_bps']['5']['trades'] == 1
+    assert trial['regimes']['unknown']['count'] == 1  # no electronics index archive
+    assert trial['cost_assumptions']['asset_type'] == 'STOCK'
+    comparison = result['risk_policy_comparison']['managed']['1']['20']
+    assert set(comparison) == {'none', 'consecutive_losses', 'drawdown', 'both'}
+    import json
+    json.dumps(result, allow_nan=False)
 
 
 def test_managed_backtest_reduces_once_and_exits_at_next_open():
