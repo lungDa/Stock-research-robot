@@ -45,28 +45,41 @@ def line_send(owner, text, event_id):  # pragma: no cover - calls LINE
     line.push(owner, text, str(uuid.uuid5(uuid.NAMESPACE_URL, 'trade:' + event_id)))
 
 
-LIMIT_VARS = {'shares_per_order': 'SPARK_MAX_SHARES_PER_ORDER', 'notional_per_order': 'SPARK_MAX_NOTIONAL_PER_ORDER',
-              'orders_per_day': 'SPARK_MAX_ORDERS_PER_DAY', 'notional_per_day': 'SPARK_MAX_NOTIONAL_PER_DAY'}
+def _environment(env):
+    """The Yuanta environment this run logs in to, by the same rule as SparkSettings."""
+    return env.get('YUANTA_SPARK_ENV', 'PROD').strip().upper() or 'PROD'
 
 
 def safety(env, read):
-    """Order switches this run works with, as booleans only (the log is public): whether each
-    order limit comes from its variable (False = the code's default) and whether they parse."""
+    """Order switches and limits this run works with, as booleans and fixed words only (the log
+    is public): no amounts, no account data."""
     from app.providers import yuanta_spark_orders as so
+
+    def check(parse):
+        try:
+            parse()
+            return True, ''
+        except so.OrderRejected as exc:
+            return False, exc.code
+    buy_ok, buy_code = check(lambda: so.OrderLimits.required_from_env(env))
     try:
-        so.OrderLimits.from_env(env)
-        valid = True
-    except so.OrderRejected:
-        valid = False
+        sell_mode, _ = so.sell_limits_from_env(env)
+        sell_ok, sell_code = True, ''
+    except so.OrderRejected as exc:
+        sell_mode, sell_ok, sell_code = 'blocked', False, exc.code
     try:
         kill, readable = bool(read('trade:kill', False)), True
     except Exception:
         kill, readable = True, False  # The executor treats an unreadable switch as on.
-    return {'prod_orders': env.get('YUANTA_SPARK_ALLOW_PROD_ORDERS', '').strip() == 'true',
+    return {'environment_prod': _environment(env) == 'PROD',
+            'prod_orders': env.get('YUANTA_SPARK_ALLOW_PROD_ORDERS', '').strip() == 'true',
             'signing_key': len(env.get('TRADE_SIGNING_KEY', '')) >= 32,
             'owner_set': bool(env.get('TRADE_OWNER_LINE_ID', '').strip()),
-            'kill_switch_at_start': kill, 'kill_switch_readable': readable, 'limits_valid': valid,
-            'limits_set': {name: bool(env.get(var, '').strip()) for name, var in LIMIT_VARS.items()}}
+            'kill_switch_at_start': kill, 'kill_switch_readable': readable,
+            'buy_ready': buy_ok, 'buy_limits_problem': buy_code,
+            'sell_limit_mode': sell_mode, 'sell_ready': sell_ok, 'sell_limits_problem': sell_code,
+            'limits_set': {name: bool(env.get(name, '').strip())
+                           for name in so.BUY_LIMIT_VARS + so.SELL_LIMIT_VARS}}
 
 
 def run(env=None, *, session_factory=ys.SparkSession, clock=time.time, sleep=time.sleep,
@@ -90,8 +103,13 @@ def run(env=None, *, session_factory=ys.SparkSession, clock=time.time, sleep=tim
     if needs_orders is None:
         from app.trading.live_executor import needs_run
         needs_orders = needs_run
-    orders_due = bool(needs_orders(now.date()))
+    # Live LINE-card orders belong to Yuanta's production environment only. A test (UAT) run
+    # watches quotes and never reads the order ledger, builds an executor or enables orders.
+    production = _environment(env) == 'PROD'
+    orders_due = production and bool(needs_orders(now.date()))
     result['orders_due'] = orders_due
+    if not production:
+        result['orders_env'] = 'not_prod'
     if not orders_due and not sl.active_wants(clock(), read(sl.WANT_KEY, {})):
         return {**result, 'state': 'idle'}  # Nobody asked recently (e.g. a stale queued run).
     # Every start is one SPARK login, and the account has a daily login cap: count before logging in.
@@ -106,7 +124,8 @@ def run(env=None, *, session_factory=ys.SparkSession, clock=time.time, sleep=tim
     try:
         with ys.pfx_from_env(env, failures) as pfx:
             settings = ys.SparkSettings.from_env(env, pfx_path=pfx)
-            allow = env.get('YUANTA_SPARK_ALLOW_PROD_ORDERS', '').strip() == 'true'
+            production = production and str(getattr(settings, 'environment', '')).upper() == 'PROD'
+            allow = production and env.get('YUANTA_SPARK_ALLOW_PROD_ORDERS', '').strip() == 'true'
             session = session_factory(settings, log_dir=log_dir, allow_orders=allow)
             result['orders_allowed'] = allow
             result['safety'] = safety(env, read)
@@ -118,7 +137,7 @@ def run(env=None, *, session_factory=ys.SparkSession, clock=time.time, sleep=tim
                     executor_factory = lambda broker: Executor(  # noqa: E731
                         broker, env=env, is_session=lambda day: calendar_session(day, read),
                         notify_send=line_send)
-                executor = executor_factory(session) if orders_due else None
+                executor = executor_factory(session) if orders_due and production else None
                 executor_errors = 0
                 next_order_check = monotonic() + ORDER_CHECK_SECONDS
                 write({sl.HEARTBEAT_KEY: {'state': 'running', 'at': clock(), 'symbols': 0}})
@@ -131,7 +150,7 @@ def run(env=None, *, session_factory=ys.SparkSession, clock=time.time, sleep=tim
                     after_close = (local.hour, local.minute) >= STOP
                     if after_close and (executor is None or executor.settling_done(local.date())):
                         break
-                    if executor is None and monotonic() >= next_order_check:
+                    if production and executor is None and monotonic() >= next_order_check:
                         # An order confirmed while this watcher was already running (quotes only).
                         next_order_check = monotonic() + ORDER_CHECK_SECONDS
                         if needs_orders(local.date()):

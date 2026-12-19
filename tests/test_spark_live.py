@@ -123,7 +123,7 @@ class FakeSession:
 
 
 def run_job(start, *, steps=3, wants=None, heartbeat=None, trading_day=True, write=None, reserve=None,
-            needs_orders=lambda day: False, **extra):
+            needs_orders=lambda day: False, env_extra=None, **extra):
     clock = {'t': start.timestamp()}
     store = {sl.WANT_KEY: wants if wants is not None else {'2330.TW': start.timestamp()},
              sl.HEARTBEAT_KEY: heartbeat or {}}
@@ -132,6 +132,7 @@ def run_job(start, *, steps=3, wants=None, heartbeat=None, trading_day=True, wri
 
     def factory(settings, log_dir=None, allow_orders=False):
         sessions.append(FakeSession(settings, log_dir))
+        sessions[-1].allow_orders = allow_orders
         return sessions[-1]
 
     def sleep(seconds):
@@ -146,7 +147,8 @@ def run_job(start, *, steps=3, wants=None, heartbeat=None, trading_day=True, wri
     pfx.write(b'x')
     pfx.close()
     env = {'YUANTA_SPARK_ACCOUNT': 'S981R1234567', 'YUANTA_SPARK_PASSWORD': 'p', 'YUANTA_SPARK_PFX_PATH': pfx.name,
-           'YUANTA_SPARK_PFX_PASSWORD': 'q', 'YUANTA_SPARK_SDK_DIR': '/tmp', 'YUANTA_SPARK_ENV': 'PROD'}
+           'YUANTA_SPARK_PFX_PASSWORD': 'q', 'YUANTA_SPARK_SDK_DIR': '/tmp', 'YUANTA_SPARK_ENV': 'PROD',
+           **(env_extra or {})}
     result = job.run(env, session_factory=factory, clock=lambda: clock['t'], sleep=sleep,
                      read=lambda key, default=None: store.get(key, default), write=write or default_write,
                      trading_day=trading_day, reserve=reserve or (lambda key, cap: True),
@@ -229,29 +231,47 @@ def test_job_runs_executor_when_orders_are_due_even_without_quote_wants():
     assert result['orders']['sent'] == 0 and '2330' not in str(result)
     assert result['orders']['basket_shapes'] == ['equal', 'other5']  # Labels only, JSON-safe.
     assert result['safety']['prod_orders'] is False and result['safety']['kill_switch_at_start'] is False
-    assert set(result['safety']['limits_set']) == {'shares_per_order', 'notional_per_order', 'orders_per_day',
-                                                   'notional_per_day'}
+    assert result['safety']['buy_ready'] is False and result['safety']['buy_limits_problem'] == 'limits_not_set'
+    assert result['safety']['sell_limit_mode'] == 'position_only' and len(result['safety']['limits_set']) == 8
     json.dumps(result)
 
 
-def test_safety_summary_has_booleans_only():
+def test_safety_summary_has_switches_and_fixed_words_only():
     secret = 'k' * 40
     env = {'YUANTA_SPARK_ALLOW_PROD_ORDERS': 'true', 'TRADE_SIGNING_KEY': secret, 'TRADE_OWNER_LINE_ID': 'U' + 'c' * 32,
-           'SPARK_MAX_NOTIONAL_PER_ORDER': '10000', 'SPARK_MAX_NOTIONAL_PER_DAY': '20000'}
+           'SPARK_MAX_SHARES_PER_ORDER': '1000', 'SPARK_MAX_NOTIONAL_PER_ORDER': '10000',
+           'SPARK_MAX_ORDERS_PER_DAY': '10', 'SPARK_MAX_NOTIONAL_PER_DAY': '20000',
+           'SPARK_MAX_SELL_SHARES_PER_ORDER': '999'}
     out = job.safety(env, lambda key, default=None: True)
-    assert out == {'prod_orders': True, 'signing_key': True, 'owner_set': True, 'kill_switch_at_start': True,
-                   'kill_switch_readable': True, 'limits_valid': True,
-                   'limits_set': {'shares_per_order': False, 'notional_per_order': True, 'orders_per_day': False,
-                                  'notional_per_day': True}}
+    assert out['environment_prod'] is True and out['prod_orders'] is True and out['signing_key'] is True
+    assert out['buy_ready'] is True and out['buy_limits_problem'] == ''
+    assert (out['sell_limit_mode'], out['sell_ready'], out['sell_limits_problem']) == (
+        'blocked', False, 'sell_limits_incomplete')
+    assert out['limits_set']['SPARK_MAX_SELL_SHARES_PER_ORDER'] is True
+    assert out['limits_set']['SPARK_MAX_SELL_NOTIONAL_PER_DAY'] is False
     text = json.dumps(out)
-    assert secret not in text and 'ccc' not in text and '10000' not in text and '20000' not in text
+    for value in (secret, 'ccc', '10000', '20000', '999'):
+        assert value not in text
 
     def broken(key, default=None):
         raise RuntimeError('db down')
-    bad = job.safety({'SPARK_MAX_SHARES_PER_ORDER': 'x'}, broken)
-    assert bad['limits_valid'] is False and bad['prod_orders'] is False
-    assert bad['kill_switch_at_start'] is True and bad['kill_switch_readable'] is False
-    assert all(isinstance(v, bool) for v in bad.values() if not isinstance(v, dict))
+    bad = job.safety({'SPARK_MAX_SHARES_PER_ORDER': 'x', 'YUANTA_SPARK_ENV': 'uat'}, broken)
+    assert bad['buy_ready'] is False and bad['buy_limits_problem'] == 'limits_not_set'
+    assert bad['environment_prod'] is False and bad['kill_switch_at_start'] is True
+    assert bad['kill_switch_readable'] is False
+    full = dict(env, SPARK_MAX_SELL_NOTIONAL_PER_ORDER='5000', SPARK_MAX_SELL_ORDERS_PER_DAY='4',
+                SPARK_MAX_SELL_NOTIONAL_PER_DAY='abc')
+    assert job.safety(full, lambda k, d=None: False)['sell_limits_problem'] == 'invalid_limit'
+
+
+def test_uat_run_never_reads_the_ledger_or_builds_an_executor():
+    asked, made = [], []
+    result, _, sessions = run_job(at(9, 0), env_extra={'YUANTA_SPARK_ENV': 'UAT',
+                                                                          'YUANTA_SPARK_ALLOW_PROD_ORDERS': 'true'},
+                                  needs_orders=lambda day: asked.append(day) or True,
+                                  executor_factory=lambda broker: made.append(broker))
+    assert asked == [] and made == [] and result['orders_due'] is False and result['orders_env'] == 'not_prod'
+    assert result.get('orders_allowed') is False and sessions[0].allow_orders is False
 
 def test_job_starts_executor_for_an_order_confirmed_mid_run():
     made, due = [], {'v': False}

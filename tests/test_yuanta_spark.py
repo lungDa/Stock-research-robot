@@ -962,6 +962,15 @@ def test_place_stock_order_needs_both_switches_and_validates(pfx, monkeypatch):
     session = ys.SparkSession(settings, sdk=sdk, list_type=Lists(), timeout=1, clock=lambda: NOW.replace(hour=10), allow_orders=True,
                               limiter=ys.RateLimiter({m: 0 for m in list(ys.QUERY_METHODS) + [ys.ORDER_METHOD]}))
     with session:
+        monkeypatch.setenv("YUANTA_SPARK_ALLOW_PROD_ORDERS", "true")
+        try:  # No buy limits set in this process: no buy, whatever the caller passes.
+            session.place_stock_order(request, **kwargs)
+            raise AssertionError("a buy went out without limits")
+        except so.OrderRejected as exc:
+            assert exc.code == "limits_not_set"
+        for name, value in (("SPARK_MAX_SHARES_PER_ORDER", "1000"), ("SPARK_MAX_NOTIONAL_PER_ORDER", "10000"),
+                            ("SPARK_MAX_ORDERS_PER_DAY", "10"), ("SPARK_MAX_NOTIONAL_PER_DAY", "20000")):
+            monkeypatch.setenv(name, value)
         monkeypatch.delenv("YUANTA_SPARK_ALLOW_PROD_ORDERS", raising=False)
         with pytest.raises(PermissionError):  # Environment switch off.
             session.place_stock_order(request, **kwargs)
@@ -989,7 +998,47 @@ def test_place_stock_order_needs_both_switches_and_validates(pfx, monkeypatch):
         with pytest.raises(PermissionError):  # A new order without the caller's last check.
             session.place_stock_order(request, **{k: v for k, v in kwargs.items() if k != "guard"})
         assert len([c for c in trader.calls if c[0] == ys.ORDER_METHOD]) == before
+        # Sell limits too: all four set here cap a sell whatever the caller passes; a partial set refuses it.
+        sell = so.OrderRequest(**{**request.__dict__, "side": "sell", "request_id": "0123456789abcdef0124"})
+        for name, value in (("SPARK_MAX_SELL_SHARES_PER_ORDER", "5"), ("SPARK_MAX_SELL_NOTIONAL_PER_ORDER", "100000"),
+                            ("SPARK_MAX_SELL_ORDERS_PER_DAY", "5")):
+            monkeypatch.setenv(name, value)
+        for expected in ("sell_limits_incomplete", "over_shares_per_order"):
+            try:
+                session.place_stock_order(sell, **{**kwargs, "limits": so.POSITION_ONLY})
+                raise AssertionError("sell went out over the limits")
+            except so.OrderRejected as exc:
+                assert exc.code == expected
+            monkeypatch.setenv("SPARK_MAX_SELL_NOTIONAL_PER_DAY", "1000000")
         # Buy limits come from this process's environment, not from the caller.
         monkeypatch.setenv("SPARK_MAX_SHARES_PER_ORDER", "5")
         with pytest.raises(so.OrderRejected):
             session.place_stock_order(request, **{**kwargs, "limits": so.OrderLimits(max_shares_per_order=999_000)})
+        monkeypatch.setenv("SPARK_MAX_SHARES_PER_ORDER", "1000")
+        # Failures before the SDK order call are "not sent" (never unknown): no limits used, no report to wait for.
+        sent = len([c for c in trader.calls if c[0] == ys.ORDER_METHOD])
+        class NoOrderMethod:  # The SDK object lost its order method: fails before any call.
+            def __getattr__(self, name):
+                if name == ys.ORDER_METHOD:
+                    raise AttributeError(name)
+                return getattr(trader, name)
+        session._trader = NoOrderMethod()
+        with pytest.raises(so.OrderNotSent, match="prepare_failed"):
+            session.place_stock_order(request, **kwargs)
+        session._trader = trader
+        assert len([c for c in trader.calls if c[0] == ys.ORDER_METHOD]) == sent
+        def broken_guard():
+            raise RuntimeError("database is locked")
+        with pytest.raises(so.OrderNotSent, match="guard_failed"):  # The ledger read failed: nothing sent.
+            session.place_stock_order(request, **{**kwargs, "guard": broken_guard})
+        assert len([c for c in trader.calls if c[0] == ys.ORDER_METHOD]) == sent
+        real_wait = session._limiter.wait
+        session._limiter.wait = lambda method: (trader.emit(0, 2, "", "Disconnect")  # Drops while waiting to send.
+                                                if method == ys.ORDER_METHOD else real_wait(method))
+        with pytest.raises(so.OrderNotSent) as caught:
+            session.place_stock_order(request, **kwargs)
+        assert caught.value.code == "disconnected" and session.state == "closed"
+        session._limiter.wait = real_wait
+        with pytest.raises(so.OrderNotSent, match="quote_unavailable"):  # The quote read fails first now.
+            session.place_stock_order(request, **kwargs)
+        assert len([c for c in trader.calls if c[0] == ys.ORDER_METHOD]) == sent

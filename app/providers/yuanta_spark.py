@@ -1144,8 +1144,9 @@ class SparkSession:
         clear, complete acceptance is ``unknown`` and must be reconciled from
         the broker's report.
 
-        Buy limits always come from this process's environment
-        (``SPARK_MAX_*``), whatever the caller passes. ``guard`` is called right
+        Limits for new orders always come from this process's environment
+        (``SPARK_MAX_*`` for buys, all required; ``SPARK_MAX_SELL_*`` for sells), whatever
+        the caller passes. ``guard`` is called right
         before the SDK call, after any rate-limit wait; when it returns False,
         ``OrderHalted`` is raised and nothing is sent.
         """
@@ -1163,7 +1164,10 @@ class SparkSession:
         band = None
         if request.action == "new":
             symbol = f"{request.symbol}.{'TWO' if market == 'TWO' else 'TW'}"
-            quotes, _ = self.watchlist([symbol])
+            try:
+                quotes, _ = self.watchlist([symbol])
+            except Exception:  # Before the order call: nothing was sent.
+                raise so.OrderNotSent("quote_unavailable") from None
             snap = quotes.get(symbol) or {}
             try:
                 band = so.PriceBand(request.symbol, self._now().date(), Decimal(str(snap.get("limit_down"))),
@@ -1174,30 +1178,55 @@ class SparkSession:
                 raise so.OrderRejected("stale_price_band")
         if guard is None:
             raise PermissionError("an order needs the caller's last check")
+        # Limits for new orders always come from this process's environment, never the caller:
+        # buys need every limit set; sells use the sell limits, or the caller's position caps
+        # when none is set (see so.sell_limits_from_env).
         if request.action == "new" and request.side == "buy":
-            limits = so.OrderLimits.from_env(os.environ)
+            limits = so.OrderLimits.required_from_env(os.environ)
+        elif request.action == "new":
+            _, limits = so.sell_limits_from_env(os.environ)
         fields, _ = so.validate(request, limits=limits, band=band, usage=usage, now=self._now(),
                                 account=self.settings.account, instrument=instrument, trading_day=trading_day,
                                 original=original, production=self.settings.environment == "PROD",
                                 confirmed=confirmed)
-        order = self._sdk.StockOrder()
-        order.Identify = 1
-        for name, value in fields.items():
-            setattr(order, name, value)
-        orders = self._list[self._sdk.StockOrder]()
-        orders.Add(order)
+        # Every failure up to the order call below is "not sent": it must not count toward the
+        # day's limits or wait for a report that can never come. Only the call itself is unknown.
+        try:
+            order = self._sdk.StockOrder()
+            order.Identify = 1
+            for name, value in fields.items():
+                setattr(order, name, value)
+            orders = self._list[self._sdk.StockOrder]()
+            orders.Add(order)
+        except Exception:
+            raise so.OrderNotSent("prepare_failed") from None
         with self._lock:
             if self._state != "logged_in" or self._trader is None:
-                raise SparkError("not_logged_in")
-            self._check_events()
-            self._limiter.wait(ORDER_METHOD)
-            self._check_events()  # A disconnect while waiting ends the session before anything is sent.
+                raise so.OrderNotSent("not_logged_in")
+            try:
+                self._check_events()
+                self._limiter.wait(ORDER_METHOD)
+                self._check_events()  # A disconnect while waiting ends the session before anything is sent.
+            except SparkError as exc:
+                raise so.OrderNotSent(exc.code or "session_lost") from None  # Fixed SDK phrases, safe to log.
+            except Exception:
+                raise so.OrderNotSent("session_lost") from None
             if not enabled():
                 raise PermissionError("orders are not enabled for this session")
-            if guard is not None and not guard():
+            try:
+                allowed = guard()
+            except (so.OrderRejected, so.OrderHalted, PermissionError):
+                raise
+            except Exception:  # E.g. the ledger read failed: nothing was sent.
+                raise so.OrderNotSent("guard_failed") from None
+            if not allowed:
                 raise so.OrderHalted()
             try:
-                reply = getattr(self._trader, ORDER_METHOD)(self.settings.account, orders, self._lang())
+                send, lang = getattr(self._trader, ORDER_METHOD), self._lang()
+            except Exception:
+                raise so.OrderNotSent("prepare_failed") from None
+            try:
+                reply = send(self.settings.account, orders, lang)
             except Exception as exc:  # The order may or may not have reached the broker.
                 return OrderOutcome("unknown", "sdk_error")
         return parse_order_reply(reply)
