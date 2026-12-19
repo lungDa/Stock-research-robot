@@ -22,7 +22,7 @@ from app.providers.source_errors import describe
 from app.services.freshness import local_now
 from app.services.data_queue import requested, source_slot
 from app.services.accounts import member_users
-from app.services.watchlist import watches
+from app.services.watchlist import watched_symbols
 from app.providers.date_windows import covers
 
 MAX_REQUESTS_CAP = 30
@@ -57,7 +57,7 @@ def _ordered_symbols(symbols):
     Return (ordered, priority, market_symbol, market_cursor, universe, normalize)."""
     market_symbol=market_cursor=universe=None
     if symbols is None:
-        priority=list(requested())+[s for u in member_users() for s in watches(u)]+os.getenv('ANNUAL_SYMBOLS','').split(',')
+        priority=list(requested())+watched_symbols(member_users())+os.getenv('ANNUAL_SYMBOLS','').split(',')
         from app.providers.universe import load
         universe=sorted(s for s in load() if s.endswith(('.TW','.TWO')))
         if universe:

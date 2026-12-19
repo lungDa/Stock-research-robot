@@ -129,8 +129,8 @@ def run():
         if not owned:return {'state':'busy'}
         from app.services.data_queue import requested
         from app.services.accounts import member_users
-        from app.services.watchlist import watches
-        watched={s for u in member_users() for s in watches(u)}
+        from app.services.watchlist import watched_symbols
+        watched=set(watched_symbols(member_users()))
         symbols=list(dict.fromkeys(list(requested())+sorted(watched)))
         symbols=[s for s in symbols if s.endswith(('.TW','.TWO'))]
         if not symbols:return {'state':'idle','attempted':0}

@@ -19,7 +19,7 @@ import logging
 import time
 import uuid
 
-from app.db import documents_with_prefix, get, put_many
+from app.db import document_keys_with_prefix, get, put_many
 from app.channels import webhook
 
 log = logging.getLogger(__name__)
@@ -150,7 +150,7 @@ def process(ids, sleep=time.sleep, clock=time.time):
 def pending_ids(limit=50):
     """Ids stored but not answered yet, e.g. by an instance that stopped."""
     try:
-        return [key[len(PREFIX):] for key in documents_with_prefix(PREFIX, limit)]
+        return [key[len(PREFIX):] for key in document_keys_with_prefix(PREFIX, limit)]
     except Exception as exc:
         webhook.report('queue_drain', exc)
         return []

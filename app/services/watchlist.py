@@ -11,6 +11,24 @@ def raw_watches(user):
 
 def watches(user):
     return canonical_symbols(raw_watches(user), load_catalogs(get_many))
+
+
+def watched_symbols(users):
+    """Same list as ``[s for u in users for s in watches(u)]``, for batch jobs.
+
+    One watchlist query per 500 users and one catalog read in total, instead of
+    one watchlist query and one catalog read per user."""
+    users=list(users)
+    if not users:return []
+    rows={}
+    with Session() as s:
+        for start in range(0,len(users),500):
+            for user,symbol in s.execute(select(Watch.user,Watch.symbol)
+                                         .where(Watch.user.in_(users[start:start+500]))
+                                         .order_by(Watch.user,Watch.symbol)):
+                rows.setdefault(user,[]).append(symbol)
+    catalogs=load_catalogs(get_many)
+    return [symbol for user in users for symbol in canonical_symbols(rows.get(user,[]),catalogs)]
 def add(user,symbol):
     catalogs=load_catalogs(get_many)
     symbol=resolve_stock(resolve_input(symbol), catalogs)

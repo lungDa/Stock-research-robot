@@ -1,5 +1,6 @@
 """Taiwan close-date expectations from persisted exchange calendars; no HTTP in readers."""
 from datetime import date, timedelta
+from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import wraps
 
@@ -14,13 +15,27 @@ def cached_read(key, default=None):
     return cache[key]
 
 
+@contextmanager
+def calendar_snapshot_scope():
+    """Read each calendar document at most once inside the block.
+
+    Nested scopes share the outer one. For async endpoints, enter it around the
+    whole request: asyncio.to_thread() copies the context, so worker threads
+    fill and reuse the same per-request dict. Never hold it across requests."""
+    if _snapshot.get() is not None:
+        yield
+        return
+    token = _snapshot.set({})
+    try:yield
+    finally:_snapshot.reset(token)
+
+
 def calendar_snapshot(function):
+    """Synchronous functions only; async endpoints use calendar_snapshot_scope()."""
     @wraps(function)
     def wrapped(*args, **kwargs):
-        if _snapshot.get() is not None:return function(*args,**kwargs)
-        token = _snapshot.set({})
-        try:return function(*args,**kwargs)
-        finally:_snapshot.reset(token)
+        with calendar_snapshot_scope():
+            return function(*args, **kwargs)
     return wrapped
 
 

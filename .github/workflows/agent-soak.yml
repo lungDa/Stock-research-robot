@@ -1,0 +1,35 @@
+name: Agent soak test
+# Ten-minute mixed worker load against the API health endpoint. Too slow for
+# every push, so it runs weekly and on demand. No secrets, SQLite only.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 19 * * 6'  # Sunday 03:17 Taipei
+permissions:
+  contents: read
+concurrency:
+  group: agent-soak
+  cancel-in-progress: false
+jobs:
+  soak:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+      - run: pip install -r requirements-dev.txt
+      - name: Soak (must run, not skip)
+        env:
+          AGENT_SOAK_CI: '1'
+        run: |
+          python -m pytest -q -rs -s "tests/test_agent_resource_stability.py::test_mixed_worker_load_and_parent_health[True]" --junitxml=soak.xml
+          python - <<'PY'
+          import xml.etree.ElementTree as ET
+          cases = list(ET.parse('soak.xml').getroot().iter('testcase'))
+          skipped = sum(case.find('skipped') is not None for case in cases)
+          if len(cases) != 1 or skipped:
+              raise SystemExit(f'expected tests did not all run: found={len(cases)} skipped={skipped}')
+          print(f'{len(cases)} tests ran, 0 skipped')
+          PY

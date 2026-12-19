@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from app.db import init_db, get, put, put_many, shared_reads, market_wide_keys
 from app.providers.universe import load
 from app.services.research import research
-from app.services.watchlist import watches
+from app.services.watchlist import watched_symbols
 from app.config import settings
 from app.services.accounts import member_users
 from app.services.freshness import local_now
@@ -36,7 +36,7 @@ def _run(limit, seconds, started, reads):
                                   'actual':len(universe),'updated_at':datetime.now(timezone.utc).isoformat()})
         raise RuntimeError('掃描清單與已保存母體筆數不符；先執行 refresh_universe')
     cursor=get('scan:cursor',{'cursor':0})['cursor']%len(universe)
-    tracked=list(dict.fromkeys(s for u in member_users() for s in watches(u) if s.endswith(('.TW','.TWO'))))
+    tracked=list(dict.fromkeys(s for s in watched_symbols(member_users()) if s.endswith(('.TW','.TWO'))))
     tcursor=get('scan:tracked_cursor',{'cursor':0})['cursor']%max(1,len(tracked))
     # 追蹤最多佔一半批次，避免親友清單太長造成市場輪掃停滯。
     selected=[tracked[(tcursor+i)%len(tracked)] for i in range(min(len(tracked),limit//2))]
