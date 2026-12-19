@@ -533,3 +533,59 @@ def test_waiting_between_passes_never_touches_the_database(monkeypatch):
     out = job.loop(seconds=3600, relay=False, env={}, clock=clock, sleep=clock.sleep,
                    once=lambda: {"status": "finished", "database": "skipped"}, state=fresh_state(clock))
     assert out["passes"] == 4 and out["database_skipped"] == 4 and touched == []
+
+
+def test_quiet_passes_record_a_feed_that_failed_while_skipping_then_answers():
+    import requests
+    clock = Clock(0)
+    url = d.FEEDS[("material", "TWO")]
+    answers = {u: [] for u in d.FEEDS.values()}
+    one, calls = _quiet(clock, answers)
+    one(); clock.now += 900
+    answers[url] = requests.ConnectionError("down")
+    assert one()["database"] == "skipped"
+    answers[url] = []
+    clock.now += 900
+    one()
+    assert calls["full"] == 2
+
+
+def test_quiet_passes_write_again_after_a_crash():
+    clock = Clock(0)
+    answers = {u: [] for u in d.FEEDS.values()}
+    state = {"crash": True}
+
+    def full(loader):
+        if state.pop("crash", False):
+            raise RuntimeError("db blip")
+        return {"status": "finished", "failed": 0}
+    one = job.quiet_passes(fetch=lambda url: answers[url], full=full, maintenance=lambda: False, clock=clock)
+    with pytest.raises(RuntimeError):
+        one()
+    clock.now += 900
+    assert one().get("database") != "skipped"
+
+
+def test_a_long_outage_that_ends_before_the_run_still_fails_it():
+    import requests
+    clock = Clock(7 * 60)
+    url = d.FEEDS[("insider", "TWO")]
+    answers = {u: [] for u in d.FEEDS.values()}
+    one = job.quiet_passes(fetch=lambda u: (_ for _ in ()).throw(answers[u]) if isinstance(answers[u], Exception)
+                           else answers[u], full=lambda loader: {"status": "finished", "failed": 0},
+                           maintenance=lambda: False, clock=clock)
+    one(); clock.now += 900
+    answers[url] = requests.ReadTimeout("slow")
+    for _ in range(13):  # > 3 h of failures
+        one(); clock.now += 900
+    answers[url] = []
+    one()
+    assert one.stale_seen == {"insider:TWO"}
+    out = job.loop(seconds=0, relay=False, env={}, clock=clock, sleep=clock.sleep, once=one,
+                   state=fresh_state(clock))
+    assert out["stale"] == ["insider:TWO"] and out["failed"]
+
+
+def test_fingerprint_ignores_row_order():
+    a, b = {"x": 1}, {"y": 2}
+    assert job._fingerprint([a, b]) == job._fingerprint([b, a]) != job._fingerprint([a])

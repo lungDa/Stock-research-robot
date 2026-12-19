@@ -158,7 +158,13 @@ def dispatch(workflow, env):  # pragma: no cover - calls GitHub
 
 
 def _fingerprint(payload):
-    return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
+    """Content hash that ignores row order (a reordered answer is not news)."""
+    def digest(value):
+        return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
+    rows = payload.get("records") if isinstance(payload, dict) else payload
+    if isinstance(rows, list):
+        return digest(sorted(digest(row) for row in rows))
+    return digest(payload)
 
 
 def quiet_passes(*, fetch=None, full=None, maintenance=None, clock=time.time, refresh=REFRESH):
@@ -172,21 +178,29 @@ def quiet_passes(*, fetch=None, full=None, maintenance=None, clock=time.time, re
     fetch = fetch or disclosures._load
     full = full or run
     maintenance = maintenance or maintenance_on
-    memo = {"prints": {}, "errors": set(), "at": None, "clean": False}
+    memo = {"prints": {}, "errors": set(), "at": None, "clean": False, "started": None, "ok_at": {}}
+    names = {url: f"{kind}:{market}" for (kind, market), url in disclosures.FEEDS.items()}
 
     def one():
+        now = clock()
+        memo["started"] = now if memo["started"] is None else memo["started"]
         payloads, prints, errors = {}, {}, set()
         for url in disclosures.FEEDS.values():
             try:
                 payloads[url] = fetch(url)
                 prints[url] = _fingerprint(payloads[url])
+                memo["ok_at"][url] = now
             except Exception as exc:
                 payloads[url] = exc
                 errors.add(url)
+                # Tracked here too: a long outage that ends before the run does must still count.
+                if now - memo["ok_at"].get(url, memo["started"]) > STALE:
+                    one.stale_seen.add(names[url])
         changed = any(memo["prints"].get(url) != fp for url, fp in prints.items())
         recovered = bool(memo["errors"] - errors)
-        due = memo["at"] is None or clock() - memo["at"] >= refresh
+        due = memo["at"] is None or now - memo["at"] >= refresh
         if not (changed or recovered or due or not memo["clean"]):
+            memo["errors"] |= errors  # so a feed that fails now and answers later is recorded then
             return {"status": "finished", "database": "skipped", "feed_errors": len(errors)}
         if maintenance():
             return {"status": "maintenance"}
@@ -196,11 +210,13 @@ def quiet_passes(*, fetch=None, full=None, maintenance=None, clock=time.time, re
             if isinstance(value, Exception):
                 raise value
             return value
+        memo["clean"] = False  # if the pass crashes, the next one writes again
         outcome = full(loader=loader)
+        # A LINE quota stop waits for the refresh instead of waking the database every 15 min.
         memo.update(prints={**memo["prints"], **prints}, errors=errors, at=clock(),
-                    clean=outcome.get("status") in ("finished", "partial") and not outcome.get("failed")
-                    and not outcome.get("stopped"))
+                    clean=outcome.get("status") in ("finished", "partial") and not outcome.get("failed"))
         return outcome
+    one.stale_seen = set()
     return one
 
 
@@ -219,7 +235,6 @@ def loop(*, seconds=LOOP_SECONDS, relay=False, env=None, clock=time.time, sleep=
     once = once or quiet_passes(clock=clock)
     started = clock()
     deadline = started + seconds
-    init_db()
     passes = partial = streak = worst_streak = skipped = 0
     stop = ""
     while True:
@@ -247,6 +262,7 @@ def loop(*, seconds=LOOP_SECONDS, relay=False, env=None, clock=time.time, sleep=
             stale = stale_feeds(clock(), state)
         except Exception:
             stale = ["unknown"]
+        stale = sorted(set(stale) | getattr(once, "stale_seen", set()))
     relayed, relay_error = False, ""
     if relay and stop != "maintenance":
         for attempt in range(3):

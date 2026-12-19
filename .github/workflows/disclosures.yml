@@ -25,7 +25,8 @@ permissions:
   contents: read
   actions: write   # hand over to the next run of this workflow
 concurrency:
-  group: disclosures-${{ github.ref }}
+  # A manual preview runs on its own so it never replaces the loop's waiting next run.
+  group: disclosures-${{ github.ref }}-${{ inputs.dry_run && 'preview' || 'loop' }}
   cancel-in-progress: false
 jobs:
   disclosures:
