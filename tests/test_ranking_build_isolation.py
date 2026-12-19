@@ -3,6 +3,8 @@ from datetime import datetime
 import json
 
 import pytest
+
+from tests import ranking_store
 from requests.exceptions import ReadTimeout
 
 from app.day_trader import reporting
@@ -21,8 +23,7 @@ def worker(monkeypatch):
     monkeypatch.setattr(recommend, "member_users", lambda: ["test-person"])
     monkeypatch.setattr(recommend, "can_use_personal", lambda user: True)
     monkeypatch.setattr(recommend, "preferences", lambda user: {"enabled": True})
-    monkeypatch.setattr(recommend, "get", storage.get)
-    monkeypatch.setattr(recommend, "put", storage.__setitem__)
+    ranking_store.install(monkeypatch, recommend, storage)
     monkeypatch.setattr(recommend, "quota", lambda: 100)
     monkeypatch.setattr(recommend, "target_day", lambda day, slot: day)
     monkeypatch.setattr(recommend, "local_now", lambda: NOW)
@@ -44,12 +45,7 @@ def worker(monkeypatch):
         pushes.append((message, key))
         return {"delivery_status": "api_accepted_only"}
 
-    @contextmanager
-    def lease(*a, **k):
-        yield True
-
     monkeypatch.setattr(recommend, "push", push)
-    monkeypatch.setattr(recommend, "leased", lease)
     return storage, pushes
 
 
@@ -102,7 +98,8 @@ def test_four_line_transport_failure_is_not_swallowed(worker, monkeypatch):
     with pytest.raises(recommend.RankingBlocked) as exc:
         recommend.run("evening", dry_run=False, now=NOW)
     assert exc.value.reason == "line_push_transport_uncertain"
-    assert sent == ["four-mode report"]
+    # Top 10 goes first; its send failure does not keep the four-mode report from trying.
+    assert sent == ["top10 report", "four-mode report"]
 
 
 def test_slow_top10_build_crossing_taipei_midnight_cannot_send(worker, monkeypatch, capsys):

@@ -12,6 +12,7 @@ RANKING_FAILURE_REASONS = frozenset({
     'line_push_auth_rejected', 'line_push_conflict_unconfirmed',
     'line_push_server_uncertain', 'line_push_request_rejected',
     'outbox_expired', 'send_window_expired', 'worker_busy', 'target_quotes_missing',
+    'worker_lease_lost', 'outbox_claim_unresolved',
 })
 RANKING_STATUSES = frozenset({
     'outside_send_window', 'closed', 'no_subscribers', 'already_sent', 'preview', 'sent', 'partial',
