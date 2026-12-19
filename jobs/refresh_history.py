@@ -1,9 +1,11 @@
 """Continue official Taiwan monthly history separately from quote refreshes."""
+import os
 import time
+from datetime import datetime
+from zoneinfo import ZoneInfo
 import pandas as pd
 from app.db import get,put,init_db,leased,get_many
 from app.providers.taiwan_official import month
-from app.services.freshness import local_now
 
 
 def months(today):
@@ -11,48 +13,242 @@ def months(today):
     return [(pd.Timestamp(first)-pd.offsets.MonthBegin(i)).date() for i in range(4)]
 
 
+MAX_REQUESTS=int(os.getenv('HISTORY_MAX_REQUESTS','6'))   # TWSE/TPEx: one request per host every 3 s
+SECONDS=float(os.getenv('HISTORY_SECONDS','24'))
+
+
+def last_closed_session(now, read):
+    """Most recent session whose official monthly row should exist (after
+    15:00 Taipei on a session day, else the previous session). None when the
+    stored calendar cannot tell."""
+    from datetime import timedelta
+    from app.services.trading_calendar import session
+    day=now.date() if now.hour>=15 else now.date()-timedelta(days=1)
+    return last_session_on_or_before(day,None,read)
+
+
+def last_session_on_or_before(day, floor, read):
+    """Latest session in [floor, day]; None if none or the calendar is unknown."""
+    from datetime import timedelta
+    from app.services.trading_calendar import session
+    for _ in range(40):
+        if floor is not None and day<floor:return None
+        state=session(day,read)
+        if state is None:return None
+        if state:return day
+        day-=timedelta(days=1)
+    return None
+
+
+def expected_last_rows(plan, latest, read):
+    """{month first day: ISO date of the last session its cache should hold}.
+
+    Bounded by the latest closed session; months with no session yet (or an
+    unknown calendar) are left out and fall back to plain expiry."""
+    from datetime import timedelta
+    out={}
+    if latest is None:return out
+    for i,first in enumerate(plan):
+        month_end=(plan[i-1] if i else (first+timedelta(days=32)).replace(day=1))-timedelta(days=1)
+        day=last_session_on_or_before(min(month_end,latest),first,read)
+        if day is not None:out[first]=day.isoformat()
+    return out
+
+
+def published_at(iso_day):
+    """Epoch seconds of 15:00 Taipei on that day (monthly rows appear after the close)."""
+    from datetime import date, datetime as dt, time as clock
+    return dt.combine(date.fromisoformat(iso_day),clock(15),ZoneInfo('Asia/Taipei')).timestamp()
+
+
+def month_priority(plan, records, expected, now_ts):
+    """(rank, month) work items, most useful first.
+
+    0 current month behind its expected last session; 1 an older month cached
+    part-way; 2 a missing month; 3 ordinary expiry (current 1 h, older 7 days).
+    A month already holding its expected last session is only refreshed by
+    expiry, so a month that ends early is never fetched in a loop."""
+    out=[]
+    for i,first in enumerate(plan):
+        record=records.get(first)
+        if not record:
+            out.append((2,first));continue
+        last=max((r.get('date','') for r in record.get('data',[]) if isinstance(r,dict)),default='')
+        want=expected.get(first)
+        # Behind only if fetched before that session's close was published:
+        # a month fetched later that still lacks it (suspension, no trade)
+        # waits for ordinary expiry instead of being fetched every run.
+        if want is not None and last<want and record.get('at',0)<published_at(want):
+            out.append((0 if i==0 else 1,first));continue
+        if now_ts-record.get('at',0)>=(3600 if i==0 else 7*86400):
+            out.append((3,first))
+    return sorted(out,key=lambda item:(item[0],plan.index(item[1])))
+
+
+def _rebuild(symbol):
+    """Rebuild the cached quote's technicals from the month caches.
+
+    Returns rebuilt, up_to_date, quote_behind (the quote's own refresh reads
+    the months later) or no_quote, which end the job for this symbol; or
+    months_incomplete, months_behind_quote, no_history_rows, close_conflict
+    or not_rebuilt, which keep it pending (the run stays partial)."""
+    from app.providers.taiwan_official import refresh_cached_history
+    from app.providers.fundamentals import attach
+    from app.services.analysis import enrich
+    cached_quote=get('quote:'+symbol)
+    if not cached_quote:return 'no_quote'
+    rebuilt=refresh_cached_history(cached_quote)
+    if rebuilt!=cached_quote:
+        put('quote:'+symbol,enrich(attach(rebuilt)));return 'rebuilt'
+    code,market=symbol.rsplit('.',1)
+    today=datetime.now(ZoneInfo('Asia/Taipei')).date()
+    records=get_many([f'official:month:{market}:{code}:{first:%Y%m}' for first in months(today)])
+    if len(records)<len(months(today)) or not all(records.values()):return 'months_incomplete'
+    if max(r.get('at',0) for r in records.values())<=cached_quote.get('history_cache_stamp',0):return 'up_to_date'
+    day=cached_quote.get('date','')
+    every=[r for record in records.values() for r in record.get('data',[]) if isinstance(r,dict)]
+    upto=[r for r in every if r.get('date','')<=day]
+    if not upto:return 'no_history_rows'
+    latest=max(upto,key=lambda r:r['date'])
+    if latest['date']==day and latest.get('close')!=cached_quote.get('price'):return 'close_conflict'
+    if latest['date']<day:return 'months_behind_quote'
+    # The month rows are newer than the quote: its own refresh reads them.
+    if any(r.get('date','')>day for r in every):return 'quote_behind'
+    return 'not_rebuilt'
+
+
+def _has(rows, day):
+    return any(isinstance(r,dict) and r.get('date')==day for r in (rows or []))
+
+
 def run():
     init_db()
+    started=time.monotonic()   # The whole run, reads included, shares one budget.
+    def late(extra=0):return time.monotonic()-started>SECONDS+extra
     with leased('history:worker',90) as owned:
         if not owned:return {'state':'busy'}
         from app.services.data_queue import requested
         from app.services.accounts import member_users
         from app.services.watchlist import watched_symbols
-        symbols=list(dict.fromkeys(list(requested())+watched_symbols(member_users())))
+        watched=set(watched_symbols(member_users()))
+        symbols=list(dict.fromkeys(list(requested())+sorted(watched)))
         symbols=[s for s in symbols if s.endswith(('.TW','.TWO'))]
         if not symbols:return {'state':'idle','attempted':0}
-        today=local_now().date();now=time.time()
-        cursor=get('history:cursor',{}).get('cursor',0)%len(symbols)
-        attempted=completed=0;started=time.monotonic()
+        local=datetime.now(ZoneInfo('Asia/Taipei'));today=local.date();now=time.time()
         plan=months(today)
-        for i in range(len(symbols)):
-            if attempted>=2 or time.monotonic()-started>15:break
-            symbol=symbols[(cursor+i)%len(symbols)];code,market=symbol.rsplit('.',1)
-            put('history:cursor',{'cursor':(cursor+i+1)%len(symbols)})
-            if now<get('history:state:'+symbol,{}).get('next_attempt',0):continue
-            month_keys = {day: f'official:month:{market}:{code}:{day:%Y%m}' for day in plan}
-            cached_months = get_many(month_keys.values())
-            records = {day: cached_months.get(key) for day, key in month_keys.items()}
-            # Missing older months come before repeatedly expiring current months.
-            missing=[d for d in plan if not records[d]]
-            expired=[d for d in plan if records[d] and now-records[d]['at']>=(3600 if d==plan[0] else 7*86400)]
-            pending=missing+expired
-            if not pending:continue
-            attempted+=1
+        calendar={}
+        def read(key,default=None):
+            if key not in calendar:calendar[key]=get(key,default)
+            return calendar[key]
+        try:
+            latest=last_closed_session(local,read)
+            expected=expected_last_rows(plan,latest,read)
+        except Exception:
+            latest,expected=None,{}   # Calendar unreadable: plain expiry order.
+        cursor=get('history:cursor',{}).get('cursor',0)%len(symbols)
+        ordered=symbols[cursor:]+symbols[:cursor]
+        keys={(s,d):f"official:month:{s.rsplit('.',1)[1]}:{s.rsplit('.',1)[0]}:{d:%Y%m}" for s in ordered for d in plan}
+        state_keys=['history:state:'+s for s in ordered]
+        cached={};states={}
+        values=list(keys.values())+state_keys
+        for offset in range(0,len(values),80):
+            if late():return _save({'state':'partial','stop_reason':'budget_during_reads','attempted':0,
+                                    'latest_session':latest.isoformat() if latest else None})
+            batch=get_many(values[offset:offset+80])
+            cached.update({k:v for k,v in batch.items() if k.startswith('official:')})
+            states.update({k:v for k,v in batch.items() if k.startswith('history:')})
+        def state(symbol):return states.get('history:state:'+symbol) or {}
+        work=[];cooling=set()
+        for position,symbol in enumerate(ordered):
+            if now<state(symbol).get('next_attempt',0):
+                cooling.add(symbol);continue
+            records={d:cached.get(keys[(symbol,d)]) for d in plan}
+            for rank,first in month_priority(plan,records,expected,now):
+                work.append([rank,0,position,symbol,first])
+        # Fair order within a rank: members' tracked stocks (the four-mode
+        # report) first, then one month per symbol per turn.
+        turns={}
+        for item in sorted(work,key=lambda item:(item[0],item[2],plan.index(item[4]))):
+            item[1]=turns[(item[0],item[3])]=turns.get((item[0],item[3]),-1)+1
+        work=[tuple(item) for item in work]
+        work.sort(key=lambda item:(item[0],item[3] not in watched,item[1],item[2]))
+        counts={'network':0,'cache_hits':0,'repaired':0,'still_missing':0,'verified_empty':0,'failed':0}
+        attempted=0;by_rank={};done=set();unresolved=set();failed=set()
+        rebuild={s for s in ordered if state(s).get('rebuild')}   # left over from earlier runs
+        queued={(item[3],item[4]) for item in work}
+        # Gaps that are not work this run: a month fetched after the close
+        # that still lacks its expected session waits for ordinary expiry
+        # (no refetch loop) but stays reported until the row appears.
+        waiting={(s,d) for s in ordered if s not in cooling for d in plan
+                 if expected.get(d) and cached.get(keys[(s,d)]) and (s,d) not in queued
+                 and not _has((cached.get(keys[(s,d)]) or {}).get('data'),expected[d])}
+        for item in work:
+            rank,turn,position,symbol,first=item
+            # Leave room for the quote rebuilds below within the step's 65 s.
+            if attempted>=MAX_REQUESTS or late():break
+            if symbol in failed:continue
+            code,market=symbol.rsplit('.',1)
+            want=expected.get(first)
+            # A lagging month must be fetched again even inside its TTL:
+            # a copy fetched before the close was published cannot hold it.
+            floor=published_at(want) if rank in (0,1) and want else None
+            attempted+=1;by_rank[rank]=by_rank.get(rank,0)+1
+            report={}
+            if symbol not in rebuild:
+                # Persisted before the call: month() may write the cache and
+                # the run may then stop; the next run still rebuilds.
+                rebuild.add(symbol)
+                states['history:state:'+symbol]={**state(symbol),'rebuild':True}
+                put('history:state:'+symbol,states['history:state:'+symbol])
             try:
-                month(code,market,pending[0],today);completed+=1
-                cached=get('quote:'+symbol)
-                if cached:
-                    from app.providers.taiwan_official import refresh_cached_history
-                    from app.providers.fundamentals import attach
-                    from app.services.analysis import enrich
-                    rebuilt=refresh_cached_history(cached)
-                    if rebuilt!=cached:put('quote:'+symbol,enrich(attach(rebuilt)))
-                put('history:state:'+symbol,{'next_attempt':0,'remaining_months':len(pending)-1,'state':'partial' if len(pending)>1 else 'finished'})
+                rows=month(code,market,first,today,min_fetched_at=floor,report=report)
             except Exception:
-                put('history:state:'+symbol,{'next_attempt':now+300,'remaining_months':len(pending),'state':'partial'})
-        result={'state':'partial' if completed<attempted else 'finished','attempted':attempted,'completed':completed}
-        put('jobs:history',result);return result
+                counts['failed']+=1;failed.add(symbol)
+                states['history:state:'+symbol]={**state(symbol),'next_attempt':now+300}
+                put('history:state:'+symbol,states['history:state:'+symbol])
+                put('history:cursor',{'cursor':(cursor+position+1)%len(symbols)})
+                continue
+            if report.get('source')=='network':
+                counts['network']+=1
+                if not rows:counts['verified_empty']+=1
+            else:
+                counts['cache_hits']+=1
+            if want and not _has(rows,want):
+                # Official month still lacks the expected session (suspension,
+                # no trade, late publish): it waits for ordinary expiry.
+                counts['still_missing']+=1;unresolved.add(item)
+            else:
+                if want and not _has(report.get('previous'),want):counts['repaired']+=1
+                done.add(item)
+            put('history:cursor',{'cursor':(cursor+position+1)%len(symbols)})
+        rebuilt=0;outcomes={}
+        for symbol in sorted(rebuild,key=lambda s:(s not in watched,s)):
+            if late(15):break   # the persisted flag lets the next run resume
+            outcome=_rebuild(symbol);outcomes[outcome]=outcomes.get(outcome,0)+1
+            if outcome=='rebuilt':rebuilt+=1
+            if outcome in ('rebuilt','up_to_date','quote_behind','no_quote',None):
+                states['history:state:'+symbol]={**state(symbol),'rebuild':False}
+                put('history:state:'+symbol,states['history:state:'+symbol])
+        rebuild_pending=sum(1 for s in rebuild if state(s).get('rebuild'))
+        remaining={item[3] for item in work if item not in done}|{s for s,d in waiting}
+        for symbol in ordered:
+            old=state(symbol)
+            label='partial' if symbol in remaining or symbol in failed or old.get('rebuild') or symbol in cooling else 'finished'
+            if old.get('state')!=label and symbol not in cooling:
+                put('history:state:'+symbol,{**old,'state':label,'next_attempt':old.get('next_attempt',0) if symbol in failed else 0})
+        pending=len(work)-len(done)-len(unresolved)
+        finished=not (pending or failed or cooling or rebuild_pending or unresolved or waiting)
+        result={'state':'finished' if finished else 'partial','attempted':attempted,
+                'completed':len(done),'pending':pending,'unresolved':len(unresolved)+len(waiting),
+                'rebuild_outcomes':outcomes,
+                'cooling_symbols':len(cooling),'rebuilt':rebuilt,'rebuild_pending':rebuild_pending,**counts,
+                'by_priority':{str(k):v for k,v in sorted(by_rank.items())},
+                'latest_session':latest.isoformat() if latest else None}
+        return _save(result)
+
+
+def _save(result):
+    put('jobs:history',result);return result
 
 
 if __name__=='__main__':print(run())

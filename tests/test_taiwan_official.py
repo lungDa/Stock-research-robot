@@ -47,8 +47,13 @@ def test_tpex_background_snapshot_waits_longer(monkeypatch):
         return [{'Date':'1151105','SecuritiesCompanyCode':'6488','CompanyName':'環球晶','Close':'500'}]
     monkeypatch.setattr(official,'_request',request)
     official.snapshot('TWO',background=True)
-    # TPEx is slow to answer GitHub runners: scheduled jobs wait longer.
+    # TPEx is slow to answer GitHub runners: scheduled jobs wait longer;
+    # the ranking job has room for the whole ~5.3 MB file.
     assert calls==[{'seconds':20,'socket_timeout':(5,15)}]
+    from app.db import put
+    put('official:snapshot:TWO',{'at':0,'data':{}})
+    official.snapshot('TWO',background=True,seconds=45)
+    assert calls[-1]=={'seconds':45,'socket_timeout':(5,15)}
 
 
 def test_twse_background_snapshot_keeps_default(monkeypatch):
@@ -115,3 +120,31 @@ def test_wrong_month_rejected(monkeypatch):
     monkeypatch.setattr(official,'_request',lambda *a,**k:{'fields':['日期','成交股數','收盤價'],'data':[['115/09/01','1','100']]})
     with pytest.raises(ValueError): official.month('2330','TW',date(2026,10,1),date(2026,11,6))
 
+
+
+def test_tpex_snapshot_size_cap_fits_the_whole_market_file(monkeypatch):
+    seen=[]
+    import app.providers.bounded_http as bounded
+    monkeypatch.setattr(bounded,'fetch_json',lambda url,params=None,**k:seen.append((url,k['max_bytes'])) or [])
+    official._last_request.clear()
+    official._request('https://www.tpex.org.tw/openapi/v1/tpex_mainboard_daily_close_quotes')
+    official._request('https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL')
+    # TPEx file was ~5.4 MB on 2026-12-17; 1 MiB dropped 164 OTC stocks.
+    assert seen[0][1] >= 6*1024*1024 and seen[1][1] == 1024*1024
+
+
+def test_background_snapshot_refetches_a_cut_short_cached_file(monkeypatch):
+    import time
+    from app.db import put
+    put('official:snapshot:TWO',{'at':time.time(),'data':{'6488':{'date':'2026-11-05','close':500.0},
+                                                          '_meta':{'complete':False}}})
+    calls=[]
+    def request(*a,**k):
+        calls.append(k)
+        return {'records':[{'Date':'1151105','SecuritiesCompanyCode':'7402','CompanyName':'x','Close':'68'}],'complete':True}
+    monkeypatch.setattr(official,'_request',request)
+    monkeypatch.setattr(official,'needs_evening_refresh',lambda *a:False)
+    assert '6488' in official.snapshot('TWO')            # interactive: cached copy is fine
+    assert calls==[]
+    assert '7402' in official.snapshot('TWO',background=True)   # background: fetch again
+    assert len(calls)==1

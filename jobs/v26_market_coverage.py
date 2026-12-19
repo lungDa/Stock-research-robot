@@ -116,6 +116,43 @@ def bounded_read(keys, deadline):
         raise
 
 
+def listing_years():
+    """{symbol: first listing year} from the official registries (diagnostic only)."""
+    out={}
+    try:
+        docs=get_many(['official:catalog:TW','official:catalog:TWO'])
+    except Exception:
+        return out
+    for market in ('TW','TWO'):
+        data=(docs.get('official:catalog:'+market) or {}).get('data') or {}
+        if not isinstance(data,dict):continue
+        for code,row in data.items():
+            listed=row.get('listed') if isinstance(row,dict) else None
+            if isinstance(listed,str) and re.fullmatch(r'\d{4}-\d{2}-\d{2}',listed):
+                out[f'{code}.{market}']=int(listed[:4])
+    return out
+
+
+def pre_listing(six, listed_year, current_year):
+    """Required items for years before the stock was first listed on its
+    current exchange, and how many of them are missing. None when the listing
+    year is unknown. Coverage itself is unchanged."""
+    if type(listed_year) is not int:
+        return None
+    from jobs.v26_six_factor_coverage import HISTORY_YEARS, DIVIDEND_YEARS
+    years={'eps':HISTORY_YEARS,'roe_pct':HISTORY_YEARS,'fcf':HISTORY_YEARS,'cash_yield_pct':HISTORY_YEARS,
+           'cash_dividend_years':DIVIDEND_YEARS}
+    expected=missing=0
+    for field,span in years.items():
+        early=[y for y in range(current_year-span,current_year) if y<listed_year]
+        expected+=len(early)
+        missing+=len(set(early)&set(six['missing_years'].get(field,[])))
+    if current_year-1<listed_year:   # revenue CAGR for the last fiscal year
+        expected+=1
+        missing+=int(bool(six['missing_years'].get('revenue_cagr')))
+    return {'expected':expected,'missing':missing}
+
+
 def run():
     started = time.monotonic()
     init_db()
@@ -138,6 +175,7 @@ def run():
         complete=True
     if not symbols:
         return {'state': 'no_universe', 'verified': False}
+    listing=listing_years()
     observations={}
     total_known = 0
     six_known = 0
@@ -181,6 +219,9 @@ def run():
                 # Which years are missing (non-empty factors only), for the
                 # per-year diagnostic; same gaps as missing_by_factor.
                 'missing_years':{f:sorted(gaps) for f,gaps in six['missing_years'].items() if gaps}}
+            pre=pre_listing(six, listing.get(symbol), year_now)
+            if pre is not None:
+                observations[symbol]['pre_listing']=pre
             for field, gaps in six['missing_years'].items():
                 six_missing[field] = six_missing.get(field, 0) + len(gaps)
             status = inspect(symbol, docs, years)
