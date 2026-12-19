@@ -26,6 +26,12 @@ jobs:
   wake:
     if: github.ref == 'refs/heads/main' && (github.event_name != 'workflow_run' || github.event.workflow_run.event == 'schedule')
     runs-on: ubuntu-24.04
+    # Job level, so a skipped trigger (if: false) never replaces a waiting copy.
+    # GitHub keeps one waiting copy; a newer one replaces it, which is harmless
+    # because every copy does the same thing.
+    concurrency:
+      group: ranking-wake
+      cancel-in-progress: false
     timeout-minutes: 355
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
