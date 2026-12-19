@@ -21,7 +21,44 @@ import pytest
 from app.db import Base,engine,init_db
 
 
+import threading
+_internet_attempts=[]
+_outside_attempts=[]
+_attempts_lock=threading.Lock()
+
+
+def _block_internet():
+    """Tests never reach the internet: only loopback and Unix sockets may connect.
+
+    A test that needs an outside service must fake it. The attempt is refused
+    and the test fails afterwards (see no_internet), even when the code under
+    test swallows the error. Connections through a local proxy still pass, so
+    CI (no proxy) is where this guard bites. Scope: socket connect() in this
+    process; subprocesses, DNS lookups and UDP sendto() are not covered."""
+    import ipaddress,socket
+    original_connect,original_connect_ex=socket.socket.connect,socket.socket.connect_ex
+    def allowed(address):
+        if not isinstance(address,tuple):return True  # Unix socket path
+        host=address[0]
+        if isinstance(host,(bytes,bytearray)):host=host.decode('ascii','replace')
+        host=str(host).rstrip('.').lower()
+        if host=='localhost':return True
+        try:return ipaddress.ip_address(host.split('%')[0]).is_loopback
+        except ValueError:return False
+    def refuse(address):
+        with _attempts_lock:_internet_attempts.append(address)
+        raise OSError(f'tests must not reach the internet: {address!r}')
+    def connect(self,address):
+        if not allowed(address):refuse(address)
+        return original_connect(self,address)
+    def connect_ex(self,address):
+        if not allowed(address):refuse(address)
+        return original_connect_ex(self,address)
+    socket.socket.connect,socket.socket.connect_ex=connect,connect_ex
+
+
 def pytest_configure(config):
+    _block_internet()
     # numpy 2.5 deprecates bare-integer timedelta units. These two come from
     # pd.Timedelta calls inside exchange_calendars and streamlit, not from this
     # repository; our own calls pass explicit units. Remove once upstream fixes them.
@@ -32,10 +69,30 @@ def pytest_configure(config):
         config.addinivalue_line('filterwarnings','ignore:'+message+':DeprecationWarning:'+module)
 
 
+def pytest_sessionfinish(session, exitstatus):
+    # Attempts made outside any test (collection, background threads that
+    # outlived their test) still fail the run.
+    with _attempts_lock:late=_outside_attempts+_internet_attempts
+    if late:
+        print(f'\nERROR: internet connection attempted outside a test: {late!r}')
+        session.exitstatus=1
+
+
 @pytest.fixture(scope='session',autouse=True)
 def dispose_shared_engine():
     yield
     engine.dispose()
+@pytest.fixture(autouse=True)
+def no_internet():
+    with _attempts_lock:
+        _outside_attempts.extend(_internet_attempts);_internet_attempts.clear()
+    yield
+    with _attempts_lock:
+        attempts=list(_internet_attempts);_internet_attempts.clear()
+    if attempts:
+        pytest.fail(f'test tried to reach the internet: {attempts!r}; fake the service instead')
+
+
 @pytest.fixture(autouse=True)
 def clean_db(monkeypatch):
     # Simulated refresh failures must not pollute the real CI job summary.

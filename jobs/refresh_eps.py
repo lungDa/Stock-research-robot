@@ -4,7 +4,7 @@ from datetime import datetime,timezone
 from app.db import init_db,get,get_many,put,leased
 from app.services.data_queue import requested,source_slot
 from app.services.accounts import member_users
-from app.services.watchlist import watches
+from app.services.watchlist import watched_symbols
 from app.services.freshness import local_now
 from app.providers.market import normalize
 from app.providers.twse_eps import fetch
@@ -22,11 +22,18 @@ def run(symbols=None):
     with leased('annual:worker',180) as owned:
         if not owned:return {'state':'busy','eps_requests':0}
         if symbols is None:
-            symbols=list(requested())+[s for u in member_users() for s in watches(u)]
+            symbols=list(requested())+watched_symbols(member_users())
             symbols+=[s.strip() for s in os.getenv('ANNUAL_SYMBOLS','').split(',') if s.strip()]
         catalogs=load_catalogs(get_many,now)
         symbols=sorted({resolve_stock(normalize(s),catalogs) for s in symbols if s.strip()})
-        symbols=[s for s in symbols if re.fullmatch(r'\d{4}\.TW',s) and get('quote:'+s,{}).get('kind')!='ETF']
+        symbols=[s for s in symbols if re.fullmatch(r'\d{4}\.TW',s)]
+        # Batched reads; keep only the symbols, not every full quote document.
+        eligible=[]
+        for offset in range(0,len(symbols),80):
+            batch=symbols[offset:offset+80]
+            quotes=get_many(['quote:'+s for s in batch])
+            eligible+=[s for s in batch if quotes.get('quote:'+s,{}).get('kind')!='ETF']
+        symbols=eligible
         if not symbols:return {'eps_requests':0}
         cursor=get('eps:cursor',{'value':0})['value']%len(symbols)
         for offset in range(len(symbols)):

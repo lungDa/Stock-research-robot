@@ -1,6 +1,6 @@
 """Administrator-only aggregate diagnostics; never return identities or secrets."""
 import os,time
-from app.db import get,documents_with_prefix,Session,ProviderBudget
+from app.db import get,documents_with_prefix,document_keys_with_prefix,Session,ProviderBudget
 from sqlalchemy import text
 from app.services.data_queue import requested
 
@@ -15,7 +15,7 @@ def overview():
     states=list(documents_with_prefix('annual:feed:',1000).values())
     from app.services.multifactor import rated_many
     from app.services.research import quotes_for
-    symbols=[key[len('quote:'):] for key in documents_with_prefix('quote:',30)]
+    symbols=[key[len('quote:'):] for key in document_keys_with_prefix('quote:',30)]
     items=rated_many(quotes_for(symbols),'public')
     metrics={}
     for item in items:
