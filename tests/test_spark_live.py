@@ -230,6 +230,7 @@ def test_job_runs_executor_when_orders_are_due_even_without_quote_wants():
     assert len(made) == 1 and len(made[0].steps) == result['polls']
     assert result['orders']['sent'] == 0 and '2330' not in str(result)
     assert result['orders']['basket_shapes'] == ['equal', 'other5']  # Labels only, JSON-safe.
+    assert result['entry_risk_shadow'] == {'status': 'unavailable', 'reason': 'no_owner'}
     assert result['safety']['prod_orders'] is False and result['safety']['kill_switch_at_start'] is False
     assert result['safety']['buy_ready'] is False and result['safety']['buy_limits_problem'] == 'limits_not_set'
     assert result['safety']['sell_limit_mode'] == 'position_only' and len(result['safety']['limits_set']) == 8

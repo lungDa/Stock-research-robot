@@ -211,6 +211,12 @@ def run(env=None, *, session_factory=ys.SparkSession, clock=time.time, sleep=tim
                                 'unknown': counts.unknown, 'frozen': counts.frozen,
                                 'closed_days': counts.closed_days, 'notices_sent': counts.notices_sent,
                                 'basket_shapes': sorted(getattr(counts, 'basket_shapes', ()) or ())}
+            # Shadow only: what the owner's entry-risk rules would say. Codes, no amounts.
+            try:
+                from app.trading.live_entry_risk import shadow
+                result['entry_risk_shadow'] = shadow(getattr(executor, 'owner', ''))
+            except Exception:
+                result['entry_risk_shadow'] = {'status': 'unavailable', 'reason': 'error'}
 
         if failures:
             result['cleanup_failed'] = sorted(set(failures))
