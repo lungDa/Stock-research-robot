@@ -205,10 +205,10 @@ def run(env=None, *, session_factory=ys.SparkSession, clock=time.time, sleep=tim
             # what the owner's entry-risk rules would say. Codes, no amounts; bounded wait.
             try:
                 from app.trading.live_entry_risk import shadow
-                # Only while this run still holds the lease (renewed on every executor pass a few
-                # seconds ago). No renew here: a renew takes the lease row lock, which the release
-                # below would then wait on. The read only takes the manifest's shared lock, as
-                # every executor pass does, and is bounded in time.
+                # Only when this run got the lease at some point (best effort: the token alone does not
+                # prove the lease is still valid). No renew here: a renew takes the lease row lock,
+                # which the release below would then wait on. The read is read-only, takes only the
+                # manifest's shared lock (as each executor pass does) and is bounded in time.
                 held = bool(getattr(executor, '_owner_token', None))
                 result['entry_risk_shadow'] = (shadow(getattr(executor, 'owner', ''))
                                                if held else {'status': 'unavailable', 'reason': 'no_lease'})
