@@ -194,8 +194,8 @@ def test_fills_are_paired_with_the_session_close():
     def read_many(keys):
         asked.extend(keys)
         return {k: stored.get(k) for k in keys}
-    closes = session_closes(intents, rows, OWNER, read_many=read_many)
-    assert sorted(asked) == sorted(stored)
+    closes, status = session_closes(intents, rows, OWNER, read_many=read_many)
+    assert sorted(asked) == sorted(stored) and status == 'ok'
     report = build_live_performance(intents, rows, owner=OWNER, closes=closes)
     buy, sell = report['execution']['buy'], report['execution']['sell']
     assert buy['close_paired_orders'] == 1 and buy['close_unpaired_orders'] == 1
@@ -219,3 +219,43 @@ def test_owner_report_text_shows_concentration_and_shadow_verdict():
     assert text.index('2330') < text.index('2317')  # Largest first.
     assert '風控（只記錄不擋單）：未觸發' in text
     assert format_report({'status': 'integrity_error'}).startswith('績效暫時無法計算')
+
+
+@pytest.mark.parametrize('days,reads', [(80, 1), (81, 2), (161, 3)])
+def test_close_reads_respect_the_key_limit(days, reads):
+    from datetime import date, timedelta
+    from app.trading.live_performance import session_closes
+    start = date(2026, 1, 1)
+    rows = [order('k1', 'buy', (start + timedelta(days=i)).isoformat(), 1, 100, 1, 100) for i in range(days)]
+    calls = []
+
+    def read_many(keys):
+        assert len(keys) <= 80  # Same limit as app.db.get_many.
+        calls.append(len(keys))
+        return {}
+    closes, status = session_closes([intent('k1', shares=10**6, state='active')], rows, OWNER, read_many=read_many)
+    assert len(calls) == reads and sum(calls) == days and status == 'ok'
+
+
+def test_failed_close_read_is_reported_not_hidden():
+    from app.trading.live_performance import session_closes
+    from app.trading.live_report_text import format_report
+    rows = [order('u1', 'buy', '2026-12-01', 1000, 100, 1000, 100000)]
+
+    def broken(keys):
+        raise RuntimeError('db down')
+    closes, status = session_closes([intent('u1', state='holding')], rows, OWNER, read_many=broken)
+    assert status == 'unavailable' and closes == {}
+    report = build_live_performance([intent('u1', state='holding')], rows, owner=OWNER, closes=closes)
+    report['execution']['close_prices'] = status
+    assert '收盤價暫時讀不到' in format_report(report)
+
+
+def test_partial_ledger_is_never_shown_as_certain():
+    from app.trading.live_entry_risk import evaluate
+    from app.trading.live_report_text import format_report
+    oversold = [order('p9', 'sell', '2026-12-01', 100, 50, 100, 5000)]
+    report = build_live_performance([intent('p9')], oversold, owner=OWNER)
+    text = format_report(report, evaluate(report))
+    assert '1 筆帳本異常未計入' in text and '可驗證紀錄中沒有已結算持倉' in text and '目前沒有持倉' not in text
+    assert '資料不完整，僅依有效帳本試算' in text

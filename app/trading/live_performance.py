@@ -260,12 +260,21 @@ def build_live_performance(intents, orders, *, owner, sectors=None, closes=None)
     }
 
 
+CLOSE_KEYS_PER_READ = 80      # app.db.get_many refuses more keys than this in one call.
+CLOSE_READ_SECONDS = 4.0      # Per read; the LINE reply must not wait on prices.
+
+
 def session_closes(intents, orders, owner, read_many=None):
-    """Official closes for every (market, session) with a settled fill of this owner's orders,
-    from the dated whole-market snapshots jobs.recommend keeps. Missing days are left out."""
+    """(closes, status) for every (market, session) with a settled fill of this owner's orders,
+    from the dated whole-market snapshots jobs.recommend keeps. Only the traded codes are
+    kept. status: "ok", "partial" (some reads failed) or "unavailable" (none could be read);
+    a session whose snapshot simply has no row is a missing price, not a failed read."""
     from app.services.market_coverage import date_rows
     if read_many is None:
-        from app.db import get_many as read_many
+        from app.db import get_many
+
+        def read_many(keys):
+            return get_many(keys, timeout_seconds=CLOSE_READ_SECONDS)
     markets = {}
     for row in intents:
         if row.owner == owner:
@@ -273,18 +282,28 @@ def session_closes(intents, orders, owner, read_many=None):
                 markets[row.id] = _market(json.loads(row.payload))
             except (TypeError, ValueError, AttributeError):
                 continue
-    wanted = {(markets[o.intent_id], o.trade_date) for o in orders
-              if o.intent_id in markets and o.state == "closed" and o.filled
-              and isinstance(o.trade_date, str) and ISO_DAY.fullmatch(o.trade_date)}
+    wanted = defaultdict(set)
+    for o in orders:
+        if (o.intent_id in markets and o.state == "closed" and o.filled
+                and isinstance(o.trade_date, str) and ISO_DAY.fullmatch(o.trade_date)):
+            wanted[(markets[o.intent_id], o.trade_date)].add(o.symbol)
     if not wanted:
-        return {}
-    keys = {pair: f"recommendations:prices:{pair[0]}:{pair[1]}" for pair in wanted}
-    docs = read_many(list(keys.values()))
-    out = {}
-    for (market, day), key in keys.items():
-        rows = date_rows(docs.get(key) or {}, day)
-        out[(market, day)] = {code: row.get("close") for code, row in rows.items() if isinstance(row, dict)}
-    return out
+        return {}, "ok"
+    pairs = sorted(wanted)
+    out, failed = {}, 0
+    for start in range(0, len(pairs), CLOSE_KEYS_PER_READ):
+        batch = pairs[start:start + CLOSE_KEYS_PER_READ]
+        keys = {pair: f"recommendations:prices:{pair[0]}:{pair[1]}" for pair in batch}
+        try:
+            docs = read_many(list(keys.values()))
+        except Exception:
+            failed += 1
+            continue
+        for (market, day), key in keys.items():
+            rows = date_rows(docs.get(key) or {}, day)
+            out[(market, day)] = {code: rows[code].get("close") for code in wanted[(market, day)] if code in rows}
+    batches = -(-len(pairs) // CLOSE_KEYS_PER_READ)
+    return out, ("ok" if not failed else "unavailable" if failed == batches else "partial")
 
 
 def read_live_performance(owner, sectors=None, *, with_closes=False):
@@ -295,10 +314,13 @@ def read_live_performance(owner, sectors=None, *, with_closes=False):
     if problem:
         return {"status": "integrity_error", "reason": problem, "scope": SCOPE}
     intents = list(intents.values())
-    closes = None
+    closes, status = None, None
     if with_closes:
         try:
-            closes = session_closes(intents, orders, owner)
+            closes, status = session_closes(intents, orders, owner)
         except Exception:
-            closes = None  # Prices are optional: the ledger figures still stand.
-    return build_live_performance(intents, orders, owner=owner, sectors=sectors, closes=closes)
+            closes, status = None, "unavailable"  # Prices are optional: the ledger figures still stand.
+    report = build_live_performance(intents, orders, owner=owner, sectors=sectors, closes=closes)
+    if status is not None:
+        report["execution"]["close_prices"] = status
+    return report
