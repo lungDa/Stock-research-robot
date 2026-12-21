@@ -103,6 +103,9 @@ def test_first_new_acceptance_survives_later_timeout_and_retry(source, worker, m
 def test_four_mode_only_acceptance_followed_by_failed_push_is_not_top10(worker, monkeypatch, capsys):
     seed(FOUR, [False, False])
     monkeypatch.setattr(reporting, "preferences", lambda *a: {"enabled": True})
+    # Four-mode only: Top 10 now runs first, so leave it unsubscribed rather than let it
+    # build a real report from live market data.
+    monkeypatch.setattr(recommend, "preferences", lambda *a: {"enabled": False})
 
     def send(user, text, key):
         if key.endswith("1"):
@@ -133,11 +136,11 @@ def test_api_acceptance_survives_failure_to_update_outbox(worker, monkeypatch, c
     seed(TOP, [False])
     monkeypatch.setattr(recommend, "push", lambda *a: accepted())
 
-    def storage_failure(key, value):
-        assert key == TOP
+    def storage_failure(documents, key, owner, seconds=180):
+        assert list(documents) == [TOP]
         raise RuntimeError("private storage failure")
 
-    monkeypatch.setattr(recommend, "put", storage_failure)
+    monkeypatch.setattr(recommend, "put_many_leased", storage_failure)
     http_run()
     audit = event(capsys)
     assert audit["outcome"] == "failed" and audit["reason"] == "unexpected_failure"

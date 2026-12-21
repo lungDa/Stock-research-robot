@@ -13,19 +13,17 @@ def at(h, m, s=0, day=17):
 
 
 class Fake:
-    """Clock, lease, budget, GitHub and stored results in memory."""
+    """Clock, budget, GitHub and stored results in memory."""
 
     def __init__(self, start, session=True):
         self.t = start.timestamp()
         self.store = {}
         self.sent = []
         self.budget = {}
-        self.lease = None
+        self.reads = []            # Times of every database call (the Neon compute cost).
         self.session_value = session
         self.on_send = None
         self.run_done = False      # What GitHub says about a dispatched run.
-        self.renew_ok = True
-        self.next_owner = 0
 
     def clock(self):
         return self.t
@@ -37,15 +35,19 @@ class Fake:
         return datetime.fromtimestamp(self.t, TAIPEI)
 
     def session(self, day):
+        self.reads.append(self.t)  # The calendar lives in the database too.
         return self.session_value
 
     def read(self, key, default=None):
+        self.reads.append(self.t)
         return self.store.get(key, default)
 
     def write(self, key, value):
+        self.reads.append(self.t)
         self.store[key] = value
 
     def claim(self, key, value):
+        self.reads.append(self.t)
         if key in self.store:
             return False
         self.store[key] = value
@@ -60,30 +62,15 @@ class Fake:
     def finished_run(self, run_id, env):
         return self.run_done
 
-    def acquire(self, key, seconds):
-        if self.lease and self.lease[1] > self.t:
-            return None
-        self.next_owner += 1
-        self.lease = (f'o{self.next_owner}', self.t + seconds)
-        return self.lease[0]
-
-    def renew(self, key, owner, seconds):
-        if not self.renew_ok or not self.lease or self.lease[0] != owner or self.lease[1] <= self.t:
-            return False
-        self.lease = (owner, self.t + seconds)
-        return True
-
-    def release(self, key, owner):
-        if self.lease and self.lease[0] == owner:
-            self.lease = None
-
     def reserve(self, key, cap):
+        self.reads.append(self.t)
         if self.budget.get(key, 0) >= cap:
             return False
         self.budget[key] = self.budget.get(key, 0) + 1
         return True
 
     def used(self, key):
+        self.reads.append(self.t)
         return self.budget.get(key, 0)
 
     def result(self, slot, outcome, delay=120, **extra):
@@ -92,9 +79,8 @@ class Fake:
 
     def run(self):
         return rw.run({}, clock=self.clock, sleep=self.sleep, session=self.session, read=self.read,
-                      write=self.write, send=self.send, finished_run=self.finished_run, acquire=self.acquire,
-                      renew=self.renew, release=self.release, reserve=self.reserve, used=self.used,
-                      claim=self.claim)
+                      write=self.write, send=self.send, finished_run=self.finished_run, reserve=self.reserve,
+                      used=self.used, claim=self.claim)
 
     def workers(self):
         return [(s[0], s[2]['slot']) for s in self.sent if s[1] == 'recommendations.yml']
@@ -123,7 +109,6 @@ def test_dispatches_one_slot_with_catch_up_on_time_all_day():
     assert runs[-1]['state'] == 'done_for_today'
     assert fake.workers() == [('11:30:00', 'morning'), ('19:30:00', 'evening')]
     assert fake.sent[0][2] == {'slot': 'morning', 'catch_up': 'true', 'send': 'true'}
-    assert fake.lease is None
     assert fake.store[f'jobs:github_ranking_completed:{DAY}:evening']
 
 
@@ -190,6 +175,7 @@ def test_evening_is_not_delayed_by_morning_retries_or_a_failing_post():
             raise RuntimeError('http_503')
         f.result('evening', 'already_sent', delay=0)
     fake.on_send = slow
+    fake.run_done = True  # GitHub reports the evening run finished: its result is read at once.
     fake.run()
     assert fake.workers()[:2] == [('19:30:00', 'evening'), ('19:30:08', 'morning')]
 
@@ -219,7 +205,9 @@ def test_one_slot_result_does_not_end_the_other_slot_wait():
     fake.run_done = False
     fake.chain()
     morning = [w[0] for w in fake.workers() if w[1] == 'morning']
-    assert morning[:2] == ['19:30:00', '20:00:00']
+    # GitHub never reports the evening run finished, so its result is found by the
+    # REFRESH check (19:40), not a query every minute.
+    assert morning[:2] == ['19:40:00', '20:10:00']
 
 
 def test_late_trigger_never_counts_tomorrow_and_reports_the_miss():
@@ -230,14 +218,6 @@ def test_late_trigger_never_counts_tomorrow_and_reports_the_miss():
     assert runs[-1]['state'] == 'unfinished' and runs[-1]['slots'] == ['evening']
     assert fake.now() <= at(0, 0, 1, day=18)
     assert all(k.endswith(DAY + ':evening') for k in fake.budget)
-
-
-def test_no_dispatch_after_the_lease_is_lost():
-    fake = Fake(at(19, 30))
-    morning_done(fake)
-    fake.session = lambda day: fake.sleep(181) or True  # Runner paused past the lease.
-    assert fake.run()['state'] == 'lease_lost'
-    assert fake.workers() == []
 
 
 def test_dispatch_failure_keeps_waiting_and_completion_is_sticky():
@@ -269,7 +249,6 @@ def test_permanent_dispatch_error_is_not_retried():
     fake.on_send = refuse
     out = fake.run()
     assert out['state'] == 'dispatch_refused' and len(fake.sent) == 1
-    assert fake.lease is None
 
 
 def test_uncertain_post_is_treated_like_a_started_run():
@@ -298,15 +277,47 @@ def test_relay_failure_recovers_once_then_reports():
     out = fake.run()
     assert fake.workers()[0] == ('11:30:00', 'morning')
     assert out['state'] == 'relay_failed'
-    assert fake.lease is None
 
 
-def test_second_copy_too_early_holiday():
-    fake = Fake(at(12, 58))
-    fake.lease = ('other', fake.t + 100)
-    assert fake.run() == {'state': 'already_waiting'}
-    assert Fake(at(5, 59)).run() == {'state': 'too_early'}
+def test_too_early_too_late_holiday():
+    for start, state in (((5, 59), 'too_early'), ((23, 30), 'too_late')):
+        fake = Fake(at(*start))
+        assert fake.run() == {'state': state} and fake.reads == []
     assert Fake(at(9, 0), session=False).run()['state'] == 'closed'
+
+
+def test_calendar_is_checked_again_right_before_a_dispatch():
+    fake = Fake(at(9, 0))
+    fake.session = lambda day: fake.now() < at(11, 0)  # Marked closed while we slept.
+    assert fake.chain()[-1]['state'] == 'closed'
+    assert fake.workers() == []
+
+
+def test_older_slot_still_gets_its_last_chance_when_the_run_id_is_unknown():
+    # Codex review 2026-12-19: a REFRESH-old cached result hid the finished evening run at
+    # 23:23 and the morning slot missed 23:30.
+    for status in (lambda run_id, env: None, lambda run_id, env: False):
+        fake = Fake(at(23, 23))
+        fake.finished_run = status
+
+        def answer(f, wf, inputs):
+            f.result(inputs['slot'], 'already_sent', delay=0)
+            return None
+        fake.on_send = answer
+        original = fake.send
+        fake.send = lambda wf, inputs, env, original=original: original(wf, inputs, env) and None
+        out = fake.run()
+        assert [w[1] for w in fake.workers()] == ['evening', 'morning']
+        assert fake.workers()[1][0] < '23:30:00'
+        assert out['state'] == 'done_for_today'
+
+
+def test_no_dispatch_once_the_checks_ran_past_the_deadline():
+    fake = Fake(at(23, 29, 58))
+    morning_done(fake)
+    fake.session = lambda day: fake.sleep(5) or True  # A slow (cold) database.
+    out = fake.run()
+    assert fake.workers() == [] and out['state'] == 'unfinished'
 
 
 def test_unknown_status_of_our_run_keeps_waiting_despite_other_failures():
@@ -382,3 +393,47 @@ def test_capped_newer_slot_whose_last_post_failed_does_not_block_or_crash():
     assert [w[1] for w in workers[:rw.RETRY_CAP]] == ['evening'] * rw.RETRY_CAP
     assert workers[rw.RETRY_CAP] == ('19:39:00', 'morning')  # Right after the last evening POST.
     assert out['state'] == 'unfinished' and out['slots'] == ['evening']
+
+
+def test_no_database_reads_while_sleeping_to_the_slots():
+    # Regression (2026-12-19): a lease renewal every minute kept Neon awake 17.5 h a day.
+    fake = Fake(at(6, 0))
+    fake.on_send = succeed
+    fake.run_done = True
+    runs = fake.chain()
+    assert runs[-1]['state'] == 'done_for_today'
+    relay_starts = [at(*map(int, s[0].split(':'))).timestamp() for s in fake.sent if s[1] == 'ranking-wake.yml']
+    idle = [t for t in fake.reads if at(6, 1).timestamp() < t < at(11, 30).timestamp()
+            or at(11, 31).timestamp() < t < at(19, 30).timestamp()]
+    # Reads while waiting happen only when a relayed run starts, never during the sleep.
+    assert all(t in relay_starts for t in idle)
+    assert len(fake.reads) <= 8 * len(runs) + 12
+
+
+def test_database_reads_are_rate_limited_while_a_worker_runs():
+    fake = Fake(at(19, 30))
+    morning_done(fake)
+    fake.run_done = False  # Our run never finishes: we keep polling GitHub, not the database.
+    fake.chain()
+    window = [t for t in fake.reads if at(19, 31).timestamp() <= t < at(20, 30).timestamp()]
+    assert len(window) <= 2 * (60 // (rw.REFRESH // 60)) + 4  # About one result check per REFRESH.
+
+
+def test_a_finished_run_is_checked_right_away():
+    fake = Fake(at(19, 30))
+    morning_done(fake)
+    fake.on_send = lambda f, wf, inputs: f.result('evening', 'top10_api_accepted', delay=0)
+    fake.finished_run = lambda run_id, env: fake.now() >= at(19, 33)
+    out = fake.run()
+    assert out['state'] == 'done_for_today'
+    assert fake.now() <= at(19, 34)  # Not a REFRESH later.
+    assert len(fake.workers()) == 1
+
+
+def test_no_dispatch_when_the_reservation_ran_past_the_deadline():
+    fake = Fake(at(23, 29, 58))
+    morning_done(fake)
+    slow_reserve = fake.reserve
+    fake.reserve = lambda key, cap: fake.sleep(3) or slow_reserve(key, cap)
+    out = fake.run()
+    assert fake.workers() == [] and out['state'] == 'unfinished'
