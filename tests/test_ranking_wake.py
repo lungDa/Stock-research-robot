@@ -3,9 +3,18 @@ from datetime import datetime
 import pytest
 
 from app.services.freshness import TAIPEI
+from app.services.ranking_diagnostics import EARLY_LEAD_MINUTES as REAL_LEAD
 from jobs import ranking_wake as rw
 
 DAY = '2026-12-17'
+
+
+@pytest.fixture(autouse=True)
+def no_lead(monkeypatch):
+    """Most tests below check pacing relative to the dispatch time; they use no lead.
+    test_dispatches_early_by_the_lead covers the real lead."""
+    from app.services import ranking_diagnostics
+    monkeypatch.setattr(ranking_diagnostics, 'EARLY_LEAD_MINUTES', 0)
 
 
 def at(h, m, s=0, day=17):
@@ -108,7 +117,7 @@ def test_dispatches_one_slot_with_catch_up_on_time_all_day():
     runs = fake.chain()
     assert runs[-1]['state'] == 'done_for_today'
     assert fake.workers() == [('11:30:00', 'morning'), ('19:30:00', 'evening')]
-    assert fake.sent[0][2] == {'slot': 'morning', 'catch_up': 'true', 'send': 'true'}
+    assert fake.sent[0][2] == {'slot': 'morning', 'catch_up': 'true', 'send': 'true', 'early': 'true'}
     assert fake.store[f'jobs:github_ranking_completed:{DAY}:evening']
 
 
@@ -437,3 +446,19 @@ def test_no_dispatch_when_the_reservation_ran_past_the_deadline():
     fake.reserve = lambda key, cap: fake.sleep(3) or slow_reserve(key, cap)
     out = fake.run()
     assert fake.workers() == [] and out['state'] == 'unfinished'
+
+
+def test_dispatches_early_by_the_lead(monkeypatch):
+    from app.services import ranking_diagnostics
+    monkeypatch.setattr(ranking_diagnostics, 'EARLY_LEAD_MINUTES', 12)
+    fake = Fake(at(10, 27))
+    fake.on_send = succeed
+    runs = fake.chain()
+    assert runs[-1]['state'] == 'done_for_today'
+    assert fake.workers() == [('11:18:00', 'morning'), ('19:18:00', 'evening')]
+    assert all(s[2]['early'] == 'true' for s in fake.sent if s[1] == 'recommendations.yml')
+
+
+def test_lead_stays_inside_the_worker_lease():
+    from jobs.recommend import WORKER_TTL
+    assert 0 < REAL_LEAD * 60 < WORKER_TTL - 60

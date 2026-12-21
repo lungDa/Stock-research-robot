@@ -1,5 +1,6 @@
 """交易日11:30/19:30排名，固定outbox及retry key防重送。"""
 import argparse,json,time,uuid
+from datetime import datetime,time as dt_time
 from requests.exceptions import ConnectionError, HTTPError, RequestException, Timeout
 from app.db import init_db,get,put,claim,owned_lease,renew_lease,put_many_leased
 from app.services.freshness import local_now,TAIPEI
@@ -10,8 +11,8 @@ from app.channels.line import LineQuotaError,quota,push,push_message,push_messag
 from app.config import settings
 from app.services import line_cards
 from app.services.ranking_diagnostics import (
-    RANKING_COUNT_FIELDS, RANKING_FAILURE_REASONS, RANKING_STATUSES, retain_github_completed, retain_github_latest,
-    retain_top10_acceptance,
+    EARLY_LEAD_MINUTES, RANKING_COUNT_FIELDS, RANKING_FAILURE_REASONS, RANKING_STATUSES, retain_github_completed,
+    retain_github_latest, retain_top10_acceptance,
 )
 
 
@@ -81,7 +82,7 @@ def _emit_attempt(record, diagnostics):
     print(json.dumps({'event': 'ranking_delivery_attempt', **record}, sort_keys=True), flush=True)
 
 
-def run_with_diagnostics(slot, *, source, dry_run=True, now=None, catch_up=False, diagnostics=None):
+def run_with_diagnostics(slot, *, source, dry_run=True, now=None, catch_up=False, diagnostics=None, early=False):
     """Run the same worker once and log only allowlisted delivery metadata."""
     if source not in ('github', 'http_scheduler') or slot not in ('morning', 'evening'):
         raise ValueError("invalid ranking diagnostic scope")
@@ -95,7 +96,7 @@ def run_with_diagnostics(slot, *, source, dry_run=True, now=None, catch_up=False
         accepted += 1
 
     try:
-        result = run(slot, dry_run=dry_run, now=started, catch_up=catch_up,
+        result = run(slot, dry_run=dry_run, now=started, catch_up=catch_up, early=early,
                      observe_top10_acceptance=observe_top10_acceptance)
     except Exception as exc:
         code = exc.reason if isinstance(exc, RankingBlocked) else None
@@ -126,9 +127,17 @@ def run_with_diagnostics(slot, *, source, dry_run=True, now=None, catch_up=False
     return result
 
 
-def _in_send_window(now, slot, catch_up):
-    start = 11 * 60 + 30 if slot == 'morning' else 19 * 60 + 30
+def _slot_minute(slot):
+    return 11 * 60 + 30 if slot == 'morning' else 19 * 60 + 30
+
+
+def _in_send_window(now, slot, catch_up, early=False):
+    """early: the run may start (and build) EARLY_LEAD_MINUTES before the slot; it still
+    sends nothing before the slot (see run's hold_for_slot)."""
+    start = _slot_minute(slot)
     end = 24 * 60 if catch_up else start + 60
+    if early:
+        start -= EARLY_LEAD_MINUTES
     return start <= now.hour * 60 + now.minute < end
 
 
@@ -281,19 +290,25 @@ class _Worker:
             raise RankingBlocked('worker_lease_lost','排名工作鎖已失效，停止發送')
 
 
-def run(slot,dry_run=True,now=None,catch_up=False,*,observe_top10_acceptance=None):
-    """Top 10 first, then the four-mode report. Each has its own time budget and
+def run(slot,dry_run=True,now=None,catch_up=False,*,observe_top10_acceptance=None,early=False,sleep=time.sleep):
+    """Top 10 first, then the four-mode report.
+
+    early (with catch_up, from ranking-wake): started up to EARLY_LEAD_MINUTES before the
+    slot. Both reports are built first and every push is held until the slot time, then
+    sent in the usual order (Top 10, then four-mode). Each has its own time budget and
     its own failures; only GLOBAL_BLOCKS stop both. A Top 10 error is raised
     after the four-mode report ran, a four-mode send error after Top 10 was sent,
     so diagnostics keep the exact reason and later runs resend only what is left."""
     now=(now or local_now()).astimezone(TAIPEI);today=now.date()
     if slot not in ('morning','evening'):raise ValueError('slot錯誤')
-    if not dry_run and not _in_send_window(now, slot, catch_up):
+    early=bool(early and catch_up and not dry_run)
+    if not dry_run and not _in_send_window(now, slot, catch_up, early):
         return {'status': 'outside_send_window', 'date': str(today), 'slot': slot}
+    slot_start=datetime.combine(today,dt_time(_slot_minute(slot)//60,_slot_minute(slot)%60),TAIPEI)
 
     def require_current_window():
         current = local_now().astimezone(TAIPEI)
-        if current.date() != today or not _in_send_window(current, slot, catch_up):
+        if current.date() != today or not _in_send_window(current, slot, catch_up, early):
             raise RankingBlocked('send_window_expired', '排名報告已超過原發送時段')
     init_db()
     if not is_session(today):return {'status':'closed','date':str(today)}
@@ -367,23 +382,55 @@ def run(slot,dry_run=True,now=None,catch_up=False,*,observe_top10_acceptance=Non
             progress[kind]+=before-after if not dry_run else 0
             progress['remaining']=after
 
+        held=[]  # Early run: pushes built before the slot wait here.
+
+        def send_or_hold(user,key,texts,kind):
+            if early and local_now().astimezone(TAIPEI)<slot_start:
+                held.append((user,key,texts,kind))
+            else:
+                send(user,key,texts,kind)
+
+        def hold_for_slot():
+            """Sleep until the slot; renew the worker lease at least every 5 minutes."""
+            while True:
+                left=(slot_start-local_now().astimezone(TAIPEI)).total_seconds()
+                if left<=0:
+                    return
+                sleep(min(left,300))
+                worker.renew()
+
+        def global_counts(exc):
+            exc.counts={'top10_messages_accepted':progress['top10'],
+                        'four_rank_messages_accepted':progress['four']}
+            return exc
+
         top10_out={'reports':[]}
         four_out={'reports':0,'build_failed':four_setup_failed,'rows':{},'inputs':{}}
         for stage,budget,work in (('top10',TOP10_BUDGET,lambda deadline:_run_top10(
-                                        users,today,slot,target,now,dry_run,deadline,market_rows,send,
+                                        users,today,slot,target,now,dry_run,deadline,market_rows,send_or_hold,
                                         require_current_window,top10_out)),
                                   ('four',FOUR_BUDGET,lambda deadline:_run_four(
-                                        four_users,today,slot,target,dry_run,deadline,market_rows,send,four_out))):
+                                        four_users,today,slot,target,dry_run,deadline,market_rows,send_or_hold,
+                                        four_out))):
             if not dry_run:
                 worker.renew()
             try:
                 work(time.monotonic()+budget)
             except Exception as exc:
                 if _is_global(exc):
-                    exc.counts={'top10_messages_accepted':progress['top10'],
-                                'four_rank_messages_accepted':progress['four']}
-                    raise
+                    raise global_counts(exc)
                 errors.append(exc)
+        if held:
+            built=int(time.monotonic()-started)
+            try:
+                hold_for_slot()
+                for item in held:  # Built order: Top 10 first, then four-mode.
+                    send(*item)
+            except Exception as exc:
+                if _is_global(exc):
+                    raise global_counts(exc)
+                errors.append(exc)
+            print({'stage':'ranking_early','built_seconds':built,'held_pushes':len(held)},flush=True)
         four_inputs=four_out['inputs']
         print({'stage':'ranking_timing','total_seconds':int(time.monotonic()-started),
                'snapshot_seconds':four_inputs.get('snapshot_seconds',0),
@@ -503,6 +550,8 @@ def main(argv=None):
     parser.add_argument('--send', action='store_true')
     parser.add_argument('--catch-up', action='store_true',
                         help='one named slot, still sendable until midnight (used by ranking-wake.yml)')
+    parser.add_argument('--early', action='store_true',
+                        help='with --catch-up: may start EARLY_LEAD_MINUTES before the slot; pushes wait for it')
     args = parser.parse_args(argv)
     now = local_now()
     catch_up = args.slot == 'auto' or args.catch_up
@@ -516,7 +565,8 @@ def main(argv=None):
         try:
             started = (local_now() if catch_up else now).astimezone(TAIPEI)
             result = run_with_diagnostics(slot, source='github', dry_run=not args.send,
-                                          now=started, catch_up=catch_up, diagnostics=audit)
+                                          now=started, catch_up=catch_up, diagnostics=audit,
+                                          early=args.early and args.catch_up and args.slot != 'auto')
             retain_top10_acceptance(audit, source='github', slot=slot, day=started.date().isoformat())
             print(result, flush=True)
             if result.get("four_build_failed"):

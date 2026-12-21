@@ -288,3 +288,47 @@ def test_compact_text_ranking_keeps_order_date_scope_and_missing_data_without_ru
     assert first.startswith('第1名｜測試甲（2412.TW）') and '部分加分資料缺漏' in first
     assert second.startswith('第2名｜測試乙（2330.TW）') and '缺漏' not in second
     assert '非報酬' not in heading + first + second and '非即時' not in heading
+
+
+def test_early_run_builds_first_and_holds_pushes_until_the_slot(monkeypatch):
+    from app.day_trader import reporting
+    j=setup_job(monkeypatch)
+    clock={'now':datetime(2026,11,10,11,18,tzinfo=TAIPEI)}
+    monkeypatch.setattr(j,'local_now',lambda:clock['now'])
+    monkeypatch.setattr(reporting,'preferences',lambda u:{'enabled':u=='Ualice'})
+    built=[]
+    def refresh(user,day,**kwargs):
+        built.append(clock['now'])
+        return {'as_of':day,'rankings':{'long_term':[{'symbol':'2330.TW'}]}}
+    monkeypatch.setattr(reporting,'refresh_cached',refresh)
+    monkeypatch.setattr(reporting,'summary',lambda report:'four')
+    monkeypatch.setattr(j,'four_payload',lambda report,summary:summary(report))
+    monkeypatch.setattr(j,'quota',lambda:100)
+    pushes=[]
+    monkeypatch.setattr(j,'push',lambda *a:pushes.append((clock['now'],'text')))
+    monkeypatch.setattr(j,'push_messages',lambda *a:pushes.append((clock['now'],'top10')))
+    naps=[]
+    def sleep(seconds):
+        naps.append(seconds)
+        clock['now']+=timedelta(seconds=seconds)
+    # Without early, 11:18 is outside the window and nothing runs.
+    assert j.run('morning',False,clock['now'],catch_up=True)['status']=='outside_send_window'
+    r=j.run('morning',False,clock['now'],catch_up=True,early=True,sleep=sleep)
+    assert r['status']=='sent' and r['top10_messages_accepted']==1 and r['four_rank_messages_accepted']==1
+    assert built and built[0]<datetime(2026,11,10,11,30,tzinfo=TAIPEI)  # Built before the slot.
+    slot=datetime(2026,11,10,11,30,tzinfo=TAIPEI)
+    assert [kind for _,kind in pushes]==['top10','text'] and all(t>=slot for t,_ in pushes)
+    assert max(naps)<=300  # The worker lease is renewed at least every 5 minutes while waiting.
+    # Earlier than the lead: still outside the window.
+    assert j.run('evening',False,datetime(2026,11,10,19,17,tzinfo=TAIPEI),catch_up=True,
+                 early=True)['status']=='outside_send_window'
+
+
+def test_early_run_started_after_the_slot_sends_at_once(monkeypatch):
+    j=setup_job(monkeypatch)
+    monkeypatch.setattr(j,'quota',lambda:100)
+    calls=[]
+    monkeypatch.setattr(j,'push_messages',lambda *a:calls.append(a))
+    r=j.run('morning',False,datetime(2026,11,10,11,30,tzinfo=TAIPEI),catch_up=True,early=True,
+            sleep=lambda s:pytest.fail('no wait after the slot'))
+    assert r['status']=='sent' and len(calls)==1
