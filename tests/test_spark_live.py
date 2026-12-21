@@ -230,6 +230,7 @@ def test_job_runs_executor_when_orders_are_due_even_without_quote_wants():
     assert len(made) == 1 and len(made[0].steps) == result['polls']
     assert result['orders']['sent'] == 0 and '2330' not in str(result)
     assert result['orders']['basket_shapes'] == ['equal', 'other5']  # Labels only, JSON-safe.
+    assert result['entry_risk_shadow'] == {'status': 'unavailable', 'reason': 'no_lease'}
     assert result['safety']['prod_orders'] is False and result['safety']['kill_switch_at_start'] is False
     assert result['safety']['buy_ready'] is False and result['safety']['buy_limits_problem'] == 'limits_not_set'
     assert result['safety']['sell_limit_mode'] == 'position_only' and len(result['safety']['limits_set']) == 8
@@ -327,3 +328,34 @@ def test_executor_keeps_the_session_after_the_close_until_settled():
     assert result['state'] == 'ok' and len(made[0].steps) == 4
     after = [w for w in writes[1:] if any(k.startswith(sl.QUOTE_PREFIX) for k in w)]
     assert after == []  # No quote polling after the close.
+
+
+def test_entry_risk_shadow_failure_keeps_the_run_result(monkeypatch):
+    from app.trading import live_entry_risk
+
+    def boom(owner):
+        raise RuntimeError('db')
+    monkeypatch.setattr(live_entry_risk, 'shadow', boom)
+
+    class Leased(FakeExecutor):
+        owner = 'Uowner'
+        _owner_token = 'tok'
+
+        def hold_lease(self):
+            raise AssertionError('the shadow must not renew or take the lease')
+    result, _, _ = run_job(at(9, 0), wants={}, needs_orders=lambda day: True, executor_factory=Leased)
+    assert result['state'] == 'ok'
+    assert result['entry_risk_shadow'] == {'status': 'unavailable', 'reason': 'error'}
+
+
+def test_entry_risk_shadow_skips_without_a_lease(monkeypatch):
+    from app.trading import live_entry_risk
+    called = []
+    monkeypatch.setattr(live_entry_risk, 'shadow', lambda owner: called.append(owner))
+
+    class NoLease(FakeExecutor):
+        owner = 'Uowner'
+        _owner_token = None
+    result, _, _ = run_job(at(9, 0), wants={}, needs_orders=lambda day: True, executor_factory=NoLease)
+    assert result['state'] == 'ok' and called == []
+    assert result['entry_risk_shadow'] == {'status': 'unavailable', 'reason': 'no_lease'}
