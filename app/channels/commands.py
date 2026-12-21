@@ -143,18 +143,22 @@ def _is_owner(user):
     return bool(owner) and user == owner
 
 
-def kill_command(user, command):
+def kill_command(user, command, sent_at=None):
     """Owner-only emergency stop for system orders (buys and sells); cancels keep running.
 
     Stopping needs only the owner id, so it still works when the order card is not set up.
-    The switch is stored as a plain True/False: the executor reads it with bool()."""
+    The switch is stored as a plain True/False: the executor reads it with bool().
+    sent_at: the LINE event's timestamp (ms). Commands are applied under one lease and an
+    older event never overrides a newer one (equal times: stop wins), so a delayed
+    「恢復下單」 cannot undo a later 「停止下單」."""
+    import time
     if not _is_owner(user):
         return '目前沒有開放下單。'
-    from app.db import get as read, put
+    from app.db import get as read, leased, put_many
     from app.services.freshness import local_now as now
     if command == '交易狀態':
         try:
-            on = read(KILL_KEY, False) is True
+            on = bool(read(KILL_KEY, False))  # Same reading as the executor.
             event = read(KILL_EVENT_KEY, None)
         except Exception:
             return '讀不到下單開關。系統讀不到時一律不送新委託。'
@@ -163,21 +167,33 @@ def kill_command(user, command):
         when = event.get('at') if isinstance(event, dict) and isinstance(event.get('at'), str) else ''
         state = '已停止：不送新的買單與賣單，撤單照常' if on else '運作中'
         return f"下單開關：{state}{f'（{when} 設定）' if when else ''}\n模式：{mode}"
+    if command not in ('停止下單', '恢復下單'):
+        return '目前沒有開放下單。'
     stop = command == '停止下單'
+    stamp = int(sent_at) if isinstance(sent_at, (int, float)) and not isinstance(sent_at, bool) else int(time.time() * 1000)
+    unsure = ('無法確認是否已停止。請立刻到元大 App 刪單，並再傳一次「停止下單」，之後傳「交易狀態」確認。' if stop
+              else '無法確認開關狀態，可能已恢復下單。請傳「交易狀態」確認。')
     try:
-        put(KILL_KEY, stop)
-        put(KILL_EVENT_KEY, {'action': 'stop' if stop else 'resume', 'source': 'line',
-                             'at': now().strftime('%Y-%m-%d %H:%M')})
-        confirmed = read(KILL_KEY, None) is stop
+        with leased('trade:kill:switch', 30) as owned:
+            if not owned:
+                return ('另一個開關指令正在處理，請幾秒後再傳一次「停止下單」；急需停止也可到元大 App 刪單。' if stop
+                        else '另一個開關指令正在處理，請稍後再傳「恢復下單」。')
+            last = read(KILL_EVENT_KEY, None)
+            last_ts = last.get('line_ts') if isinstance(last, dict) else None
+            if type(last_ts) is int and (last_ts > stamp or (last_ts == stamp and not stop)):
+                return '這個指令比目前的開關設定還早送出，已忽略。請傳「交易狀態」看目前狀態。'
+            put_many({KILL_KEY: stop,
+                      KILL_EVENT_KEY: {'action': 'stop' if stop else 'resume', 'source': 'line', 'line_ts': stamp,
+                                       'at': now().strftime('%Y-%m-%d %H:%M')}})
+            confirmed = read(KILL_KEY, None) is stop
     except Exception:
-        confirmed = False
+        return unsure
     if not confirmed:
-        return ('停止失敗，系統沒有寫入開關。請立刻到元大 App 刪單，並稍後再傳「停止下單」。' if stop
-                else '恢復失敗，下單仍維持停止。請稍後再傳「恢復下單」。')
+        return unsure
     if stop:
         return ('已停止下單：系統不再送出新的買單與賣單（下一次送單前就會生效）。'
                 '已經在元大的委託不會自動刪除，要撤請到元大 App 或傳「取消 編號」。恢復請傳「恢復下單」。')
-    return '已恢復下單：下一個交易時段起照原本條件送單。'
+    return '已恢復下單，立即生效：交易時段內符合原本條件的委託可能馬上送出。'
 
 
 def handle(user,text):
@@ -304,11 +320,13 @@ def price_alert_response(user, text, *, group=False):
         return '未完成設定，請私訊確認格式與追蹤狀態。' if group else str(exc)
 
 
-def respond(user,text):
+def respond(user,text,sent_at=None):
     if is_price_alert_command(text):
         return {'type':'text','text':price_alert_response(user, text)[:4900],'quickReply':quick_reply()}
     command,_=parse(text)
     if command=='功能選單':return menu()
+    if command in ('停止下單','恢復下單'):  # Needs the event time to keep commands in order.
+        return {'type':'text','text':kill_command(user,command,sent_at),'quickReply':quick_reply()}
     try:result=handle(user,text)
     except ValueError as e:result=str(e)
     return {'type':'text','text':result[:4900],'quickReply':quick_reply()}

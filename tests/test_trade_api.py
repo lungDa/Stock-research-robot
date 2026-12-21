@@ -926,9 +926,56 @@ def test_line_kill_switch_reports_failed_write(client, monkeypatch):
     from app.channels import commands
     from app.db import get
     import app.db as db
-    def broken(key, value):
+    def broken(documents, timeout_seconds=None):
         raise RuntimeError('db down')
-    monkeypatch.setattr(db, 'put', broken)
-    assert commands.handle(OWNER, '停止下單').startswith('停止失敗')
-    assert commands.handle(OWNER, '恢復下單').startswith('恢復失敗')
+    monkeypatch.setattr(db, 'put_many', broken)
+    assert commands.handle(OWNER, '停止下單').startswith('無法確認是否已停止')
+    assert '可能已恢復下單' in commands.handle(OWNER, '恢復下單')
     assert get('trade:kill', None) is None
+
+
+def test_line_kill_switch_unconfirmed_resume_never_claims_stopped(client, monkeypatch):
+    """Written but not read back: the reply must not say trading is still stopped."""
+    from app.channels import commands
+    import app.db as db
+    real_get = db.get
+    commands.handle(OWNER, '停止下單')
+    def flaky(key, default=None):
+        if key == 'trade:kill':
+            raise RuntimeError('read failed')
+        return real_get(key, default)
+    monkeypatch.setattr(db, 'get', flaky)
+    reply = commands.handle(OWNER, '恢復下單')
+    assert '可能已恢復下單' in reply and '維持停止' not in reply
+
+
+def test_line_kill_switch_older_event_never_overrides_newer(client):
+    from app.channels import commands
+    from app.db import get
+    assert commands.respond(OWNER, '停止下單', sent_at=2000)['text'].startswith('已停止下單')
+    late_resume = commands.respond(OWNER, '恢復下單', sent_at=1000)['text']  # Sent earlier, processed later.
+    assert late_resume.startswith('這個指令比目前的開關設定還早') and get('trade:kill') is True
+    assert commands.respond(OWNER, '恢復下單', sent_at=2000)['text'].startswith('這個指令')  # Same time: stop wins.
+    assert commands.respond(OWNER, '恢復下單', sent_at=3000)['text'].startswith('已恢復下單，立即生效')
+    assert get('trade:kill') is False
+    assert commands.respond(OWNER, '停止下單', sent_at=2500)['text'].startswith('這個指令')
+    assert commands.respond('U' + 'c' * 32, '停止下單', sent_at=9000)['text'] == '目前沒有開放下單。'
+
+
+def test_line_kill_status_reads_like_the_executor(client):
+    from app.channels.commands import handle
+    from app.db import put
+    for value in (1, 'false', {'on': False}):  # The executor treats any truthy value as stopped.
+        put('trade:kill', value)
+        assert handle(OWNER, '交易狀態').startswith('下單開關：已停止')
+
+
+def test_line_kill_switch_waits_for_another_command(client, monkeypatch):
+    from contextlib import contextmanager
+    from app.channels import commands
+    import app.db as db
+    @contextmanager
+    def busy(key, seconds=180):
+        yield False
+    monkeypatch.setattr(db, 'leased', busy)
+    assert commands.handle(OWNER, '停止下單').startswith('另一個開關指令正在處理')

@@ -91,7 +91,8 @@ def deliver(events, notified=None):
                                     event['message']['text'], group=True)
                             else:
                                 response = commands.respond(event['source']['userId'],
-                                    '開始使用' if event['type'] == 'follow' else event['message']['text'])
+                                    '開始使用' if event['type'] == 'follow' else event['message']['text'],
+                                    sent_at=event.get('timestamp'))
                         except Exception as exc:
                             report(stage, exc)
                             response = TIMEOUT if isinstance(exc, (TimeoutError, requests.Timeout)) else COMMAND_FAILED

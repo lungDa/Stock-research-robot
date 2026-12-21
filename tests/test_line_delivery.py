@@ -128,3 +128,12 @@ def test_pending_storage_failure_reports_uncertainty_and_does_not_reexecute(monk
     assert not webhook.deliver([event()])
     command.assert_called_once()
     assert all(call.args[1]==webhook.COMMAND_FAILED for call in reply.call_args_list)
+
+
+def test_event_time_reaches_commands(monkeypatch):
+    """The kill switch keeps commands in order by LINE's event timestamp."""
+    command=Mock(return_value={'type':'text','text':'ok'})
+    monkeypatch.setattr(commands,'respond',command)
+    monkeypatch.setattr(webhook.line,'reply',Mock())
+    assert webhook.deliver([{**event('delivery-ts'),'timestamp':1766300000000}])
+    assert command.call_args.kwargs=={'sent_at':1766300000000}
