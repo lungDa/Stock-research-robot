@@ -1,8 +1,10 @@
 """One bounded public health check, allowing time for a free instance to start.
 
-A free Render instance that is waking up answers HTTP 429 (or a 5xx) or holds the
-request past the read timeout (2026-12-20/21: 13 of the last 100 runs failed this
-way). Those answers are retried within one overall budget; anything else fails at once.
+A free Render instance that is waking up answers HTTP 429 (or 502/503/504), or a
+timeout / connection error (2026-12-20/21: 13 of the last 100 runs failed this way).
+/health retries those; /ready (which queries the database) retries only an edge 429.
+At most MAX_ATTEMPTS requests inside BUDGET_SECONDS, enforced by a hard timer when
+run as a script; anything else fails at once with fixed text.
 """
 import argparse
 import json
@@ -114,9 +116,18 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--ready', action='store_true', help='Verify database connectivity')
     args = parser.parse_args()
+    import signal
+
+    def out_of_time(signum, frame):
+        raise HealthCheckFailed('Render health budget used up')
+    # Hard stop for the whole check: socket timeouts alone cannot bound a slow trickle.
+    signal.signal(signal.SIGALRM, out_of_time)
+    signal.setitimer(signal.ITIMER_REAL, BUDGET_SECONDS)
     try:
         check(checked_url(os.getenv('RENDER_HEALTH_URL', '')), readiness=args.ready)
     except HealthCheckFailed as exc:
         print(f'::error::{exc}')
         raise SystemExit(1)
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
 
