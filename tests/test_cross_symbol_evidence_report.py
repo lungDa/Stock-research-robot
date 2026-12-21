@@ -411,11 +411,12 @@ def test_registered_v2_below_v1_maximal_trades_is_blocked_as_an_error(evidence, 
 
 
 def test_registered_v2_months_match_the_workflow_preset():
-    import yaml
-    workflow = yaml.safe_load(Path(".github/workflows/day-trader-evidence.yml").read_text())
-    env = workflow["jobs"]["evidence"]["env"]
-    assert env["MAXIMAL_MONTHS"].split() == gate.V2_REGISTERED["months"]
-    assert env["SYMBOLS"].split() == gate.V2_REGISTERED["symbols"]
+    # Plain-text read: the CI image has no YAML library.
+    import re
+    text = Path(".github/workflows/day-trader-evidence.yml").read_text(encoding="utf-8")
+    block = re.search(r"MAXIMAL_MONTHS: >-\n((?:\s{8}\S.*\n)+)", text).group(1)
+    assert block.split() == gate.V2_REGISTERED["months"]
+    assert re.search(r"SYMBOLS: '([^']+)'", text).group(1).split() == gate.V2_REGISTERED["symbols"]
 
 
 def test_staged_repair_keeps_the_v2_peer_rule(staged_repair):
