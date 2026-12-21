@@ -6,9 +6,9 @@ push was never sent). This job is started by any earlier trigger of the day;
 the workflow's concurrency group lets only one copy run at a time (others wait,
 then start and exit in seconds). It sleeps until EARLY_LEAD_MINUTES
 before the slot, then dispatches ``recommendations.yml`` for that one slot
-(catch_up=true, send=true, early=true): the run builds both reports first and
-holds every push until 11:30 / 19:30 (2026-12-21: building took 459 s, so a
-dispatch at the slot reached LINE at 11:38).
+(catch_up=true, send=true, early=true): the run builds Top 10 first, holds it
+until 11:30 / 19:30, sends it, then builds and sends four-mode (2026-12-21:
+building took 459 s, so a dispatch at the slot reached LINE at 11:38).
 It follows that run and dispatches again every RETRY_EVERY until the slot is
 complete, its retry cap is used, or RETRY_UNTIL passes. Work is for the day the
 run started; a run never carries over into the next day. One run lasts at most

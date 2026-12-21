@@ -457,3 +457,71 @@ def test_early_top10_always_goes_out_before_four_mode_is_built(monkeypatch, read
     slot=datetime(2026,11,10,11,30,tzinfo=TAIPEI)
     assert r['status']=='sent' and pushes==['top10','four']
     assert clock['top10_sent']==slot and built[0]>=slot
+
+
+def test_early_partial_market_file_waits_for_the_slot(monkeypatch):
+    """Evening: TWO has target-day rows at 19:18 but is still marked partial: build at 19:30."""
+    from app.providers import taiwan_official
+    j,clock,pushes,sleep=early_job(monkeypatch,top10_at=datetime(2026,11,10,19,31,tzinfo=TAIPEI),
+                                   four_at=datetime(2026,11,10,19,32,tzinfo=TAIPEI))
+    clock['now']=datetime(2026,11,10,19,18,tzinfo=TAIPEI)
+    calls=[]
+    def snapshot(market,**k):
+        calls.append(clock['now'])
+        done=market=='TW' or clock['now']>=datetime(2026,11,10,19,30,tzinfo=TAIPEI)
+        return {'2412' if market=='TW' else '6488':{'date':'2026-11-10','close':100,'name':'stock'},
+                '_meta':{'complete':done}}
+    monkeypatch.setattr(taiwan_official,'snapshot',snapshot)
+    monkeypatch.setattr(taiwan_official,'dated_tpex_snapshot',lambda day:{})
+    j.run('evening',False,clock['now'],catch_up=True,early=True,sleep=sleep)
+    assert any(t>=datetime(2026,11,10,19,30,tzinfo=TAIPEI) for t in calls)  # Fetched again at the slot.
+
+
+def test_early_one_failed_recheck_does_not_stop_the_others(monkeypatch):
+    from app.day_trader import reporting
+    j,clock,pushes,sleep=early_job(monkeypatch,top10_at=datetime(2026,11,10,11,20,tzinfo=TAIPEI),
+                                   four_at=datetime(2026,11,10,11,21,tzinfo=TAIPEI))
+    real=j.can_use_personal
+    def flaky(user):
+        if clock['now']>=datetime(2026,11,10,11,30,tzinfo=TAIPEI) and not clock.get('failed'):
+            clock['failed']=True
+            raise RuntimeError('one member read failed')
+        return real(user)
+    monkeypatch.setattr(j,'can_use_personal',flaky)
+    m.enable('Ubob',True)  # Two held Top 10 pushes; the first member's re-check fails.
+    real_refresh=reporting.refresh_cached
+    monkeypatch.setattr(reporting,'refresh_cached',lambda *a,**k:(pushes.append('build_four'),real_refresh(*a,**k))[1])
+    with pytest.raises(RuntimeError):
+        j.run('morning',False,clock['now'],catch_up=True,early=True,sleep=sleep)
+    # The other member's Top 10 still went out at the slot, before four-mode was built;
+    # the failure is reported at the end.
+    assert clock['failed'] and pushes[:2]==['top10','build_four']
+
+
+def test_early_wait_never_touches_the_database(monkeypatch):
+    """Between the renewal before the wait and the slot, no lease renewal or other DB call."""
+    import app.db as db
+    j,clock,pushes,sleep=early_job(monkeypatch,top10_at=datetime(2026,11,10,11,20,tzinfo=TAIPEI),
+                                   four_at=datetime(2026,11,10,11,21,tzinfo=TAIPEI))
+    waiting={'on':False}
+    def watched_sleep(seconds):
+        waiting['on']=True
+        sleep(seconds)
+        waiting['on']=False
+    touched=[]
+    real_session=db.Session
+    class Spy:
+        def __call__(self,*a,**k):
+            if waiting['on']:touched.append('session')
+            return real_session(*a,**k)
+        def begin(self,*a,**k):
+            if waiting['on']:touched.append('begin')
+            return real_session.begin(*a,**k)
+    monkeypatch.setattr(db,'Session',Spy())
+    real_renew=j.renew_lease
+    def renew(*a):
+        if waiting['on']:touched.append('renew')
+        return real_renew(*a)
+    monkeypatch.setattr(j,'renew_lease',renew)
+    r=j.run('morning',False,clock['now'],catch_up=True,early=True,sleep=watched_sleep)
+    assert r['status']=='sent' and touched==[]

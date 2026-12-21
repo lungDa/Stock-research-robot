@@ -259,7 +259,6 @@ def ranking_snapshots(target):
 WORKER_KEY='recommendations:worker'
 WORKER_TTL=840      # Renewed at each stage and before every push, so it only bounds crash recovery.
 TOP10_BUDGET=480    # Seconds for Top 10 (building and sending).
-                    # (twice its budget; 2026-12-21 it took 107 s), else Top 10 is sent first.
 FOUR_BUDGET=240     # Seconds for the four-mode report, counted from when it starts. Both slots of
                     # an auto run stay inside the 27-minute job timeout.
 # Errors that stop the whole run: the other report must not keep sending either.
@@ -295,8 +294,8 @@ def run(slot,dry_run=True,now=None,catch_up=False,*,observe_top10_acceptance=Non
     """Top 10 first, then the four-mode report.
 
     early (with catch_up, from ranking-wake): started up to EARLY_LEAD_MINUTES before the
-    slot. Both reports are built first and every push is held until the slot time, then
-    sent in the usual order (Top 10, then four-mode). Each has its own time budget and
+    slot. Top 10 is built first and held until the slot time, sent then, and only after
+    that is four-mode built and sent (a slow four-mode can never delay Top 10). Each has its own time budget and
     its own failures; only GLOBAL_BLOCKS stop both. A Top 10 error is raised
     after the four-mode report ran, a four-mode send error after Top 10 was sent,
     so diagnostics keep the exact reason and later runs resend only what is left."""
@@ -402,7 +401,12 @@ def run(slot,dry_run=True,now=None,catch_up=False,*,observe_top10_acceptance=Non
 
         def flush_held():
             while held:
-                send_checked(*held.pop(0))
+                try:
+                    send_checked(*held.pop(0))
+                except Exception as exc:
+                    if _is_global(exc):
+                        raise
+                    errors.append(exc)  # One member's failed re-check never holds up the rest.
 
         def send_or_hold(user,key,texts,kind):
             if early and local_now().astimezone(TAIPEI)<slot_start:
@@ -501,10 +505,12 @@ def run(slot,dry_run=True,now=None,catch_up=False,*,observe_top10_acceptance=Non
 
 def _snapshots_complete(snapshots,target):
     """Both markets already hold target-day rows (the same test Top 10 uses for missing_markets).
-    The official files are usually published hours before 19:18; a market still missing
-    then means data is arriving late, so the run builds at the slot instead."""
+    The official files are usually published hours before 19:18; a market still missing or
+    partial then means data is arriving late, so the run builds at the slot instead."""
     from app.services.market_coverage import date_rows
-    return all(date_rows(snapshots.get(m) or {},target) for m in ('TW','TWO'))
+    return all(date_rows(snapshots.get(m) or {},target)
+               and ((snapshots.get(m) or {}).get('_meta') or {}).get('complete') is not False
+               for m in ('TW','TWO'))  # A file still marked partial counts as not ready.
 
 
 def _run_top10(users,today,slot,target,now,dry_run,deadline,market_rows,send,require_current_window,out):
