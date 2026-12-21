@@ -365,7 +365,7 @@ def early_job(monkeypatch, *, top10_at, four_at):
 
 
 def test_early_four_mode_finishing_after_the_slot_never_overtakes_top10(monkeypatch):
-    j,clock,pushes,sleep=early_job(monkeypatch,top10_at=datetime(2026,11,10,11,27,tzinfo=TAIPEI),
+    j,clock,pushes,sleep=early_job(monkeypatch,top10_at=datetime(2026,11,10,11,22,tzinfo=TAIPEI),
                                    four_at=datetime(2026,11,10,11,31,tzinfo=TAIPEI))
     r=j.run('morning',False,clock['now'],catch_up=True,early=True,sleep=sleep)
     assert pushes==['top10','four'] and r['status']=='sent'
@@ -440,3 +440,19 @@ def test_early_precheck_failure_does_not_block_the_reports(monkeypatch):
     monkeypatch.setattr(j,'_snapshots_complete',flaky)
     r=j.run('morning',False,clock['now'],catch_up=True,early=True,sleep=sleep)
     assert calls and r['status']=='sent' and pushes==['top10','four']
+
+
+@pytest.mark.parametrize('ready,top10_at_slot', [((11,22,0),True), ((11,21,59),False)])
+def test_early_four_mode_room_boundary(monkeypatch, ready, top10_at_slot):
+    """With FOUR_EARLY_ROOM (8 min) or less left when Top 10 is ready, Top 10 goes out at the
+    slot before four-mode is built; with more, both are built first and sent at the slot."""
+    j,clock,pushes,sleep=early_job(monkeypatch,top10_at=datetime(2026,11,10,*ready,tzinfo=TAIPEI),
+                                   four_at=datetime(2026,11,10,11,24,tzinfo=TAIPEI))
+    built=[]
+    from app.day_trader import reporting
+    real=reporting.refresh_cached
+    monkeypatch.setattr(reporting,'refresh_cached',lambda *a,**k:(built.append(clock['now']),real(*a,**k))[1])
+    j.run('morning',False,clock['now'],catch_up=True,early=True,sleep=sleep)
+    slot=datetime(2026,11,10,11,30,tzinfo=TAIPEI)
+    assert clock['top10_sent']==slot and pushes==['top10','four']
+    assert (built[0]>=slot)==top10_at_slot
