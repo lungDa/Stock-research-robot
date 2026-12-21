@@ -1004,3 +1004,23 @@ def test_line_resume_needs_a_valid_event_time(client, stamp):
     assert commands.respond(OWNER, '停止下單', sent_at=stamp)['text'].startswith('已停止下單')  # Stop still applies.
     assert commands.respond(OWNER, '恢復下單', sent_at=stamp)['text'].startswith('無法確認這個指令的送出時間')
     assert get('trade:kill') is True
+
+
+def test_kill_lock_wait_outlasts_a_stalled_holder():
+    """A newer command waits longer than the lease lives, so a stalled older holder's lease
+    always expires first; put_many_leased then refuses that holder's late write."""
+    from app.channels import commands
+    assert commands.KILL_LOCK_TRIES * commands.KILL_LOCK_WAIT > commands.KILL_LOCK_SECONDS
+
+
+def test_kill_switch_takes_over_an_expired_holder(client, monkeypatch):
+    from app.channels import commands
+    from app.db import acquire_lease, get, put_many_leased
+    stalled = acquire_lease('trade:kill:switch', 1)  # An older command that stalled.
+    import time as clock
+    clock.sleep(1.1)
+    monkeypatch.setattr(commands, 'KILL_LOCK_WAIT', 0.05)
+    assert commands.respond(OWNER, '停止下單', sent_at=2000)['text'].startswith('已停止下單')
+    # The stalled holder wakes up and tries to write its older resume: refused.
+    assert not put_many_leased({'trade:kill': False}, 'trade:kill:switch', stalled, seconds=10)
+    assert get('trade:kill') is True

@@ -135,8 +135,8 @@ def order_command(user, command, arg):
 
 KILL_KEY = 'trade:kill'          # Read by the executor before every send; unreadable counts as on.
 KILL_EVENT_KEY = 'trade:kill:event'
-KILL_LOCK_SECONDS = 30
-KILL_LOCK_TRIES = 40           # x KILL_LOCK_WAIT = up to 10 s waiting for another switch command
+KILL_LOCK_SECONDS = 10           # The holder needs milliseconds; a stalled one loses it after this.
+KILL_LOCK_TRIES = 60           # x KILL_LOCK_WAIT = 15 s: longer than the lease, so a stalled holder always expires first
 KILL_LOCK_WAIT = 0.25
 
 
