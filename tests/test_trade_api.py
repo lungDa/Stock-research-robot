@@ -926,9 +926,9 @@ def test_line_kill_switch_reports_failed_write(client, monkeypatch):
     from app.channels import commands
     from app.db import get
     import app.db as db
-    def broken(documents, key, owner, seconds=180):
+    def broken(lock_key, decide, timeout_seconds=None):
         raise RuntimeError('db down')
-    monkeypatch.setattr(db, 'put_many_leased', broken)
+    monkeypatch.setattr(db, 'update_locked', broken)
     assert commands.handle(OWNER, '停止下單').startswith('無法確認是否已停止')
     assert '可能已恢復下單' in commands.handle(OWNER, '恢復下單')
     assert get('trade:kill', None) is None
@@ -970,31 +970,30 @@ def test_line_kill_status_reads_like_the_executor(client):
         assert handle(OWNER, '交易狀態').startswith('下單開關：已停止')
 
 
-def test_line_kill_switch_waits_for_another_command(client, monkeypatch):
+def test_line_kill_switch_concurrent_commands_end_on_the_newest(client, monkeypatch):
+    """Many stop/resume commands at once, in any order: the newest event decides."""
+    import random
+    import threading
     from app.channels import commands
     from app.db import get
-    import app.db as db
-    real = db.acquire_lease
-    tries = []
-    def busy_twice(key, seconds=180):
-        tries.append(key)
-        return None if len(tries) <= 2 else real(key, seconds)
-    monkeypatch.setattr(db, 'acquire_lease', busy_twice)
-    monkeypatch.setattr(commands, 'KILL_LOCK_WAIT', 0)
-    assert commands.handle(OWNER, '停止下單').startswith('已停止下單') and get('trade:kill') is True
-    monkeypatch.setattr(db, 'acquire_lease', lambda key, seconds=180: None)
-    assert commands.handle(OWNER, '恢復下單').startswith('另一個開關指令一直沒有處理完')
-    assert get('trade:kill') is True
+    events = [(1000 + i, '停止下單' if i % 2 else '恢復下單') for i in range(20)]
+    random.Random(7).shuffle(events)
+    threads = [threading.Thread(target=commands.respond, args=(OWNER, text), kwargs={'sent_at': ts})
+               for ts, text in events]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    newest = max(events)
+    assert get('trade:kill') is (newest[1] == '停止下單')
+    assert get('trade:kill:event')['line_ts'] == newest[0]
 
 
-def test_line_kill_switch_stale_holder_cannot_write(client, monkeypatch):
-    """A command whose lease was taken over (it stalled) must not write the switch."""
-    from app.channels import commands
-    from app.db import get
-    import app.db as db
-    monkeypatch.setattr(db, 'put_many_leased', lambda documents, key, owner, seconds=180: False)
-    assert '可能已恢復下單' in commands.handle(OWNER, '恢復下單')
-    assert get('trade:kill', None) is None
+def test_locked_update_serialises_read_and_write(client):
+    from app.db import get, update_locked
+    assert update_locked('lock:test', lambda cur: ({'lock:test': {'n': 1}}, cur)) is None
+    assert update_locked('lock:test', lambda cur: ({'lock:test': {'n': cur['n'] + 1}}, cur['n'])) == 1
+    assert update_locked('lock:test', lambda cur: (None, 'kept')) == 'kept' and get('lock:test') == {'n': 2}
 
 
 @pytest.mark.parametrize('stamp', [None, '1000', True, -5, 1.5])
@@ -1003,24 +1002,4 @@ def test_line_resume_needs_a_valid_event_time(client, stamp):
     from app.db import get
     assert commands.respond(OWNER, '停止下單', sent_at=stamp)['text'].startswith('已停止下單')  # Stop still applies.
     assert commands.respond(OWNER, '恢復下單', sent_at=stamp)['text'].startswith('無法確認這個指令的送出時間')
-    assert get('trade:kill') is True
-
-
-def test_kill_lock_wait_outlasts_a_stalled_holder():
-    """A newer command waits longer than the lease lives, so a stalled older holder's lease
-    always expires first; put_many_leased then refuses that holder's late write."""
-    from app.channels import commands
-    assert commands.KILL_LOCK_TRIES * commands.KILL_LOCK_WAIT > commands.KILL_LOCK_SECONDS
-
-
-def test_kill_switch_takes_over_an_expired_holder(client, monkeypatch):
-    from app.channels import commands
-    from app.db import acquire_lease, get, put_many_leased
-    stalled = acquire_lease('trade:kill:switch', 1)  # An older command that stalled.
-    import time as clock
-    clock.sleep(1.1)
-    monkeypatch.setattr(commands, 'KILL_LOCK_WAIT', 0.05)
-    assert commands.respond(OWNER, '停止下單', sent_at=2000)['text'].startswith('已停止下單')
-    # The stalled holder wakes up and tries to write its older resume: refused.
-    assert not put_many_leased({'trade:kill': False}, 'trade:kill:switch', stalled, seconds=10)
     assert get('trade:kill') is True

@@ -135,9 +135,7 @@ def order_command(user, command, arg):
 
 KILL_KEY = 'trade:kill'          # Read by the executor before every send; unreadable counts as on.
 KILL_EVENT_KEY = 'trade:kill:event'
-KILL_LOCK_SECONDS = 10           # The holder needs milliseconds; a stalled one loses it after this.
-KILL_LOCK_TRIES = 60           # x KILL_LOCK_WAIT = 15 s: longer than the lease, so a stalled holder always expires first
-KILL_LOCK_WAIT = 0.25
+KILL_WRITE_SECONDS = 10          # Bound on the locked read-and-write (statements, not the commit).
 
 
 def _is_owner(user):
@@ -157,7 +155,7 @@ def kill_command(user, command, sent_at=None, *, require_stamp=False):
     import time
     if not _is_owner(user):
         return '目前沒有開放下單。'
-    from app.db import acquire_lease, get as read, get_many, put_many_leased, release_lease
+    from app.db import get as read, get_many, update_locked
     from app.services.freshness import local_now as now
     if command == '交易狀態':
         try:
@@ -181,32 +179,20 @@ def kill_command(user, command, sent_at=None, *, require_stamp=False):
     stamp = sent_at if valid else int(time.time() * 1000)  # A stop without a time still applies now.
     unsure = ('無法確認是否已停止。請立刻到元大 App 刪單，並再傳一次「停止下單」，之後傳「交易狀態」確認。' if stop
               else '無法確認開關狀態，可能已恢復下單。請傳「交易狀態」確認。')
-    lease_key = 'trade:kill:switch'
+    record = {'action': 'stop' if stop else 'resume', 'source': 'line', 'line_ts': stamp,
+              'at': now().strftime('%Y-%m-%d %H:%M')}
+
+    def decide(last):
+        # Runs with the switch record locked: an older event never overrides a newer one
+        # (equal times: stop wins), however the two commands interleave.
+        last_ts = last.get('line_ts') if isinstance(last, dict) else None
+        if type(last_ts) is int and (last_ts > stamp or (last_ts == stamp and not stop)):
+            return None, 'older'
+        return {KILL_KEY: stop, KILL_EVENT_KEY: record}, 'written'
     try:
-        owner = None
-        for _ in range(KILL_LOCK_TRIES):  # The holder needs milliseconds; wait a little for it.
-            owner = acquire_lease(lease_key, KILL_LOCK_SECONDS)
-            if owner:
-                break
-            time.sleep(KILL_LOCK_WAIT)
-        if not owner:
-            return ('另一個開關指令一直沒有處理完，請再傳一次「停止下單」；急需停止也可到元大 App 刪單。' if stop
-                    else '另一個開關指令一直沒有處理完，請稍後再傳「恢復下單」。')
-        try:
-            last = read(KILL_EVENT_KEY, None)
-            last_ts = last.get('line_ts') if isinstance(last, dict) else None
-            if type(last_ts) is int and (last_ts > stamp or (last_ts == stamp and not stop)):
-                return '這個指令比目前的開關設定還早送出，已忽略。請傳「交易狀態」看目前狀態。'
-            # Written only while this command still holds the lease (checked in the same
-            # transaction), so a stalled older command can never land after a newer one.
-            if not put_many_leased({KILL_KEY: stop,
-                                    KILL_EVENT_KEY: {'action': 'stop' if stop else 'resume', 'source': 'line',
-                                                     'line_ts': stamp, 'at': now().strftime('%Y-%m-%d %H:%M')}},
-                                   lease_key, owner, seconds=KILL_LOCK_SECONDS):
-                return unsure
-            confirmed = read(KILL_KEY, None) is stop
-        finally:
-            release_lease(lease_key, owner)
+        if update_locked(KILL_EVENT_KEY, decide, timeout_seconds=KILL_WRITE_SECONDS) == 'older':
+            return '這個指令比目前的開關設定還早送出，已忽略。請傳「交易狀態」看目前狀態。'
+        confirmed = read(KILL_KEY, None) is stop
     except Exception:
         return unsure
     if not confirmed:
