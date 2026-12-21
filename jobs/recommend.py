@@ -259,7 +259,6 @@ def ranking_snapshots(target):
 WORKER_KEY='recommendations:worker'
 WORKER_TTL=840      # Renewed at each stage and before every push, so it only bounds crash recovery.
 TOP10_BUDGET=480    # Seconds for Top 10 (building and sending).
-FOUR_EARLY_ROOM=480 # Early run: four-mode is built before the slot only with this much time left
                     # (twice its budget; 2026-12-21 it took 107 s), else Top 10 is sent first.
 FOUR_BUDGET=240     # Seconds for the four-mode report, counted from when it starts. Both slots of
                     # an auto run stay inside the 27-minute job timeout.
@@ -453,10 +452,9 @@ def run(slot,dry_run=True,now=None,catch_up=False,*,observe_top10_acceptance=Non
                                         four_out))):
             if not dry_run:
                 worker.renew()
-            if (stage=='four' and held
-                    and (slot_start-local_now().astimezone(TAIPEI)).total_seconds()<=FOUR_EARLY_ROOM):
-                # Top 10 is ready but four-mode might run past the slot (its budget is checked
-                # per member, not a hard stop): send Top 10 on time first, then build four-mode.
+            if stage=='four' and held:
+                # Four-mode's budget is checked per member, not a hard stop, so it could run past
+                # the slot: always send Top 10 on time first, then build four-mode.
                 try:
                     hold_for_slot()
                     flush_held()

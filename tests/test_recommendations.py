@@ -315,8 +315,9 @@ def test_early_run_builds_first_and_holds_pushes_until_the_slot(monkeypatch):
     assert j.run('morning',False,clock['now'],catch_up=True)['status']=='outside_send_window'
     r=j.run('morning',False,clock['now'],catch_up=True,early=True,sleep=sleep)
     assert r['status']=='sent' and r['top10_messages_accepted']==1 and r['four_rank_messages_accepted']==1
-    assert built and built[0]<datetime(2026,11,10,11,30,tzinfo=TAIPEI)  # Built before the slot.
     slot=datetime(2026,11,10,11,30,tzinfo=TAIPEI)
+    # Top 10 was built before the slot and held; four-mode is built only after Top 10 went out.
+    assert built and built[0]>=slot
     assert [kind for _,kind in pushes]==['top10','text'] and all(t>=slot for t,_ in pushes)
     assert len(naps)==1  # One plain sleep: nothing touches the database while waiting.
     # Earlier than the lead: still outside the window.
@@ -343,11 +344,11 @@ def early_job(monkeypatch, *, top10_at, four_at):
     monkeypatch.setattr(reporting,'preferences',lambda u:{'enabled':u=='Ualice'})
     real_collect=j.collect
     def collect(*a):
-        clock['now']=top10_at
+        clock['now']=max(clock['now'],top10_at)  # The clock never runs backwards.
         return real_collect(*a)
     monkeypatch.setattr(j,'collect',collect)
     def refresh(user,day,**kwargs):
-        clock['now']=four_at
+        clock['now']=max(clock['now'],four_at)
         return {'as_of':day,'rankings':{'long_term':[{'symbol':'2330.TW'}]}}
     monkeypatch.setattr(reporting,'refresh_cached',refresh)
     monkeypatch.setattr(reporting,'summary',lambda report:'four')
@@ -442,17 +443,17 @@ def test_early_precheck_failure_does_not_block_the_reports(monkeypatch):
     assert calls and r['status']=='sent' and pushes==['top10','four']
 
 
-@pytest.mark.parametrize('ready,top10_at_slot', [((11,22,0),True), ((11,21,59),False)])
-def test_early_four_mode_room_boundary(monkeypatch, ready, top10_at_slot):
-    """With FOUR_EARLY_ROOM (8 min) or less left when Top 10 is ready, Top 10 goes out at the
-    slot before four-mode is built; with more, both are built first and sent at the slot."""
+@pytest.mark.parametrize('ready', [(11,20,0), (11,21,59), (11,22,0)])
+def test_early_top10_always_goes_out_before_four_mode_is_built(monkeypatch, ready):
+    """Whenever Top 10 is held, it goes out at the slot before four-mode is built, so a slow
+    four-mode (its budget is checked per member) can never delay Top 10."""
     j,clock,pushes,sleep=early_job(monkeypatch,top10_at=datetime(2026,11,10,*ready,tzinfo=TAIPEI),
-                                   four_at=datetime(2026,11,10,11,24,tzinfo=TAIPEI))
+                                   four_at=datetime(2026,11,10,11,31,tzinfo=TAIPEI))
     built=[]
     from app.day_trader import reporting
     real=reporting.refresh_cached
     monkeypatch.setattr(reporting,'refresh_cached',lambda *a,**k:(built.append(clock['now']),real(*a,**k))[1])
-    j.run('morning',False,clock['now'],catch_up=True,early=True,sleep=sleep)
+    r=j.run('morning',False,clock['now'],catch_up=True,early=True,sleep=sleep)
     slot=datetime(2026,11,10,11,30,tzinfo=TAIPEI)
-    assert clock['top10_sent']==slot and pushes==['top10','four']
-    assert (built[0]>=slot)==top10_at_slot
+    assert r['status']=='sent' and pushes==['top10','four']
+    assert clock['top10_sent']==slot and built[0]>=slot
