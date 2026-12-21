@@ -926,9 +926,9 @@ def test_line_kill_switch_reports_failed_write(client, monkeypatch):
     from app.channels import commands
     from app.db import get
     import app.db as db
-    def broken(documents, timeout_seconds=None):
+    def broken(documents, key, owner, seconds=180):
         raise RuntimeError('db down')
-    monkeypatch.setattr(db, 'put_many', broken)
+    monkeypatch.setattr(db, 'put_many_leased', broken)
     assert commands.handle(OWNER, '停止下單').startswith('無法確認是否已停止')
     assert '可能已恢復下單' in commands.handle(OWNER, '恢復下單')
     assert get('trade:kill', None) is None
@@ -971,11 +971,36 @@ def test_line_kill_status_reads_like_the_executor(client):
 
 
 def test_line_kill_switch_waits_for_another_command(client, monkeypatch):
-    from contextlib import contextmanager
     from app.channels import commands
+    from app.db import get
     import app.db as db
-    @contextmanager
-    def busy(key, seconds=180):
-        yield False
-    monkeypatch.setattr(db, 'leased', busy)
-    assert commands.handle(OWNER, '停止下單').startswith('另一個開關指令正在處理')
+    real = db.acquire_lease
+    tries = []
+    def busy_twice(key, seconds=180):
+        tries.append(key)
+        return None if len(tries) <= 2 else real(key, seconds)
+    monkeypatch.setattr(db, 'acquire_lease', busy_twice)
+    monkeypatch.setattr(commands, 'KILL_LOCK_WAIT', 0)
+    assert commands.handle(OWNER, '停止下單').startswith('已停止下單') and get('trade:kill') is True
+    monkeypatch.setattr(db, 'acquire_lease', lambda key, seconds=180: None)
+    assert commands.handle(OWNER, '恢復下單').startswith('另一個開關指令一直沒有處理完')
+    assert get('trade:kill') is True
+
+
+def test_line_kill_switch_stale_holder_cannot_write(client, monkeypatch):
+    """A command whose lease was taken over (it stalled) must not write the switch."""
+    from app.channels import commands
+    from app.db import get
+    import app.db as db
+    monkeypatch.setattr(db, 'put_many_leased', lambda documents, key, owner, seconds=180: False)
+    assert '可能已恢復下單' in commands.handle(OWNER, '恢復下單')
+    assert get('trade:kill', None) is None
+
+
+@pytest.mark.parametrize('stamp', [None, '1000', True, -5, 1.5])
+def test_line_resume_needs_a_valid_event_time(client, stamp):
+    from app.channels import commands
+    from app.db import get
+    assert commands.respond(OWNER, '停止下單', sent_at=stamp)['text'].startswith('已停止下單')  # Stop still applies.
+    assert commands.respond(OWNER, '恢復下單', sent_at=stamp)['text'].startswith('無法確認這個指令的送出時間')
+    assert get('trade:kill') is True

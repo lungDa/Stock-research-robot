@@ -135,6 +135,9 @@ def order_command(user, command, arg):
 
 KILL_KEY = 'trade:kill'          # Read by the executor before every send; unreadable counts as on.
 KILL_EVENT_KEY = 'trade:kill:event'
+KILL_LOCK_SECONDS = 30
+KILL_LOCK_TRIES = 40           # x KILL_LOCK_WAIT = up to 10 s waiting for another switch command
+KILL_LOCK_WAIT = 0.25
 
 
 def _is_owner(user):
@@ -143,7 +146,7 @@ def _is_owner(user):
     return bool(owner) and user == owner
 
 
-def kill_command(user, command, sent_at=None):
+def kill_command(user, command, sent_at=None, *, require_stamp=False):
     """Owner-only emergency stop for system orders (buys and sells); cancels keep running.
 
     Stopping needs only the owner id, so it still works when the order card is not set up.
@@ -154,12 +157,13 @@ def kill_command(user, command, sent_at=None):
     import time
     if not _is_owner(user):
         return '目前沒有開放下單。'
-    from app.db import get as read, leased, put_many
+    from app.db import acquire_lease, get as read, get_many, put_many_leased, release_lease
     from app.services.freshness import local_now as now
     if command == '交易狀態':
         try:
-            on = bool(read(KILL_KEY, False))  # Same reading as the executor.
-            event = read(KILL_EVENT_KEY, None)
+            docs = get_many([KILL_KEY, KILL_EVENT_KEY])  # One read: switch and its record agree.
+            on = bool(docs.get(KILL_KEY, False))  # Same reading as the executor.
+            event = docs.get(KILL_EVENT_KEY)
         except Exception:
             return '讀不到下單開關。系統讀不到時一律不送新委託。'
         from app.api.trade import live_orders_on
@@ -170,22 +174,39 @@ def kill_command(user, command, sent_at=None):
     if command not in ('停止下單', '恢復下單'):
         return '目前沒有開放下單。'
     stop = command == '停止下單'
-    stamp = int(sent_at) if isinstance(sent_at, (int, float)) and not isinstance(sent_at, bool) else int(time.time() * 1000)
+    valid = type(sent_at) is int and sent_at > 0
+    if require_stamp and not valid and not stop:
+        # Without LINE's event time a delayed resume could look newer than a later stop.
+        return '無法確認這個指令的送出時間，沒有恢復。請再傳一次「恢復下單」。'
+    stamp = sent_at if valid else int(time.time() * 1000)  # A stop without a time still applies now.
     unsure = ('無法確認是否已停止。請立刻到元大 App 刪單，並再傳一次「停止下單」，之後傳「交易狀態」確認。' if stop
               else '無法確認開關狀態，可能已恢復下單。請傳「交易狀態」確認。')
+    lease_key = 'trade:kill:switch'
     try:
-        with leased('trade:kill:switch', 30) as owned:
-            if not owned:
-                return ('另一個開關指令正在處理，請幾秒後再傳一次「停止下單」；急需停止也可到元大 App 刪單。' if stop
-                        else '另一個開關指令正在處理，請稍後再傳「恢復下單」。')
+        owner = None
+        for _ in range(KILL_LOCK_TRIES):  # The holder needs milliseconds; wait a little for it.
+            owner = acquire_lease(lease_key, KILL_LOCK_SECONDS)
+            if owner:
+                break
+            time.sleep(KILL_LOCK_WAIT)
+        if not owner:
+            return ('另一個開關指令一直沒有處理完，請再傳一次「停止下單」；急需停止也可到元大 App 刪單。' if stop
+                    else '另一個開關指令一直沒有處理完，請稍後再傳「恢復下單」。')
+        try:
             last = read(KILL_EVENT_KEY, None)
             last_ts = last.get('line_ts') if isinstance(last, dict) else None
             if type(last_ts) is int and (last_ts > stamp or (last_ts == stamp and not stop)):
                 return '這個指令比目前的開關設定還早送出，已忽略。請傳「交易狀態」看目前狀態。'
-            put_many({KILL_KEY: stop,
-                      KILL_EVENT_KEY: {'action': 'stop' if stop else 'resume', 'source': 'line', 'line_ts': stamp,
-                                       'at': now().strftime('%Y-%m-%d %H:%M')}})
+            # Written only while this command still holds the lease (checked in the same
+            # transaction), so a stalled older command can never land after a newer one.
+            if not put_many_leased({KILL_KEY: stop,
+                                    KILL_EVENT_KEY: {'action': 'stop' if stop else 'resume', 'source': 'line',
+                                                     'line_ts': stamp, 'at': now().strftime('%Y-%m-%d %H:%M')}},
+                                   lease_key, owner, seconds=KILL_LOCK_SECONDS):
+                return unsure
             confirmed = read(KILL_KEY, None) is stop
+        finally:
+            release_lease(lease_key, owner)
     except Exception:
         return unsure
     if not confirmed:
@@ -326,7 +347,7 @@ def respond(user,text,sent_at=None):
     command,_=parse(text)
     if command=='功能選單':return menu()
     if command in ('停止下單','恢復下單'):  # Needs the event time to keep commands in order.
-        return {'type':'text','text':kill_command(user,command,sent_at),'quickReply':quick_reply()}
+        return {'type':'text','text':kill_command(user,command,sent_at,require_stamp=True),'quickReply':quick_reply()}
     try:result=handle(user,text)
     except ValueError as e:result=str(e)
     return {'type':'text','text':result[:4900],'quickReply':quick_reply()}
