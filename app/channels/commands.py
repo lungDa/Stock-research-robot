@@ -216,6 +216,8 @@ def kill_replay(user, text, sent_at, response):
     """A stored stop/resume reply that is sent again later (LINE reply retry): if a newer
     command has changed the switch since, say so instead of repeating a stale success."""
     command, _ = parse(text or '')
+    if command == '交易狀態' and _is_owner(user) and isinstance(response, dict):
+        return {**response, 'text': kill_command(user, '交易狀態')}  # A status is read again, never replayed.
     if (command not in ('停止下單', '恢復下單') or not _is_owner(user) or not isinstance(response, dict)
             or not str(response.get('text', '')).startswith(('已停止下單', '已恢復下單'))):
         return response  # Only a stored success can go stale; other replies stay as they were.
@@ -225,7 +227,8 @@ def kill_replay(user, text, sent_at, response):
         on = bool(docs.get(KILL_KEY, False))
         event = docs.get(KILL_EVENT_KEY)
     except Exception:
-        return {**response, 'text': response['text'] + '\n（這是較早指令的回覆，目前狀態請傳「交易狀態」確認。）'}
+        return {**response, 'text': f'這是先前「{command}」指令的回覆，目前無法確認下單開關狀態，'
+                                    '請傳「交易狀態」重新確認。'}
     latest = event.get('line_ts') if isinstance(event, dict) else None
     if on == (command == '停止下單') and latest == sent_at:
         return response

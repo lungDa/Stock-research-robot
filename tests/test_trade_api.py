@@ -1021,3 +1021,17 @@ def test_line_kill_replayed_success_is_rechecked(client):
     other = {'type': 'text', 'text': '無法確認是否已停止。'}
     assert commands.kill_replay(OWNER, '停止下單', 1, other) is other  # Failures stay as they were.
     assert commands.kill_replay(OWNER, '查 2330', 1, stop) is stop
+
+
+def test_line_kill_replay_rereads_status_and_never_keeps_a_stale_claim(client, monkeypatch):
+    from app.channels import commands
+    commands.respond(OWNER, '停止下單', sent_at=1_700_000_000_000)
+    status = commands.respond(OWNER, '交易狀態')
+    assert status['text'].startswith('下單開關：已停止')
+    commands.respond(OWNER, '恢復下單', sent_at=1_700_000_100_000)
+    assert commands.kill_replay(OWNER, '交易狀態', None, status)['text'].startswith('下單開關：運作中')
+    stop = {'type': 'text', 'text': '已停止下單（舊）'}
+    import app.db as db
+    monkeypatch.setattr(db, 'get_many', lambda keys: (_ for _ in ()).throw(RuntimeError('db down')))
+    unsure = commands.kill_replay(OWNER, '停止下單', 1_700_000_000_000, stop)['text']
+    assert unsure.startswith('這是先前「停止下單」指令的回覆') and '已停止下單' not in unsure
