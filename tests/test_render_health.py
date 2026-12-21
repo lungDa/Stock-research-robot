@@ -43,7 +43,7 @@ def test_rejects_urls_that_are_not_public_health_endpoints(url):
 def test_health_checks_once_and_reports_elapsed_time(monkeypatch, capsys):
     request = Mock(return_value=Response())
     monkeypatch.setattr(health, 'urlopen', request)
-    ticks = iter([10.0, 12.5])
+    ticks = iter([10.0, 10.0, 12.5])
     monkeypatch.setattr(health.time, 'monotonic', lambda: next(ticks))
     health.check(health.checked_url(''))
     assert request.call_count == 1
@@ -68,12 +68,67 @@ def test_loading_or_invalid_response_never_reports_success(monkeypatch, capsys, 
     assert 'Confirmed' not in capsys.readouterr().out
 
 
-def test_timeout_propagates_without_unbounded_retries(monkeypatch):
-    request = Mock(side_effect=TimeoutError('unavailable'))
+class Clock:
+    def __init__(self):
+        self.t = 0.0
+
+    def monotonic(self):
+        return self.t
+
+    def sleep(self, seconds):
+        self.t += seconds
+
+
+def test_timeout_retries_within_the_budget_then_propagates(monkeypatch):
+    clock = Clock()
+
+    def slow(request, timeout):
+        clock.t += timeout
+        raise TimeoutError('unavailable')
+    request = Mock(side_effect=slow)
     monkeypatch.setattr(health, 'urlopen', request)
+    monkeypatch.setattr(health.time, 'monotonic', clock.monotonic)
     with pytest.raises(TimeoutError):
-        health.check(health.DEFAULT_URL)
+        health.check(health.DEFAULT_URL, sleep=clock.sleep)
+    assert request.call_count == 2 and clock.t <= health.BUDGET_SECONDS
+
+
+def http_error(code, retry_after=None):
+    from email.message import Message
+    from urllib.error import HTTPError
+    headers = Message()
+    if retry_after is not None:
+        headers['Retry-After'] = retry_after
+    return HTTPError(health.DEFAULT_URL, code, 'x', headers, None)
+
+
+def test_waking_429_is_retried_and_reports_attempts(monkeypatch, capsys):
+    clock = Clock()
+    request = Mock(side_effect=[http_error(429, '3'), http_error(503), Response()])
+    monkeypatch.setattr(health, 'urlopen', request)
+    monkeypatch.setattr(health.time, 'monotonic', clock.monotonic)
+    health.check(health.DEFAULT_URL, sleep=clock.sleep)
+    assert request.call_count == 3 and clock.t == 3 + 10
+    out = capsys.readouterr().out
+    assert 'HTTP 429' in out and 'after 3 attempts' in out and 'Confirmed' in out
+
+
+@pytest.mark.parametrize('code', [400, 401, 403, 404, 500])
+def test_other_http_errors_fail_at_once(monkeypatch, code):
+    request = Mock(side_effect=http_error(code))
+    monkeypatch.setattr(health, 'urlopen', request)
+    with pytest.raises(Exception):
+        health.check(health.DEFAULT_URL, sleep=lambda s: pytest.fail('no retry'))
     assert request.call_count == 1
+
+
+def test_retry_after_is_capped(monkeypatch):
+    clock = Clock()
+    request = Mock(side_effect=[http_error(429, '3600'), Response()])
+    monkeypatch.setattr(health, 'urlopen', request)
+    monkeypatch.setattr(health.time, 'monotonic', clock.monotonic)
+    health.check(health.DEFAULT_URL, sleep=clock.sleep)
+    assert clock.t == health.MAX_WAIT
 
 
 def test_readiness_requires_database_ok(monkeypatch):
