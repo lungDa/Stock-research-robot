@@ -124,6 +124,9 @@ def render_summary(report):
             "結果只屬探索性、描述性研究，不是獨立樣本外確認，也不能作為實盤依據。",
         ]
 
+    if status == "evaluation_blocked" and report.get("reason") == "below_v1_maximal_trades":
+        lines += ["", "v2 的配對交易數低於 v1 最大視窗，依事先登記視為資料或程式異常，不作研究結論。"]
+
     if status == "input_blocked":
         blockers = checks.get("blockers")
         if not isinstance(blockers, list) or any(not isinstance(row, dict) for row in blockers):

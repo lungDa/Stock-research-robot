@@ -25,6 +25,27 @@ EXIT_CODES = {
 }
 
 
+# The registered v2 run (docs/DAY_TRADER_INTEGRATION.md, 2026-12-21): with the
+# same inputs every fold v1 maximal evaluated is evaluated by v2 too, so its
+# matched trades cannot fall below v1 maximal's. A drop is a data or code
+# error, reported as evaluation_blocked rather than read as a result.
+V2_REGISTERED = {"symbols": ["2002", "2303", "2330"],
+                 "months": [f"{y}-{m:02d}" for y, m in
+                            [(2024, m) for m in range(2, 13)] + [(2025, m) for m in range(1, 13)]
+                            + [(2026, m) for m in range(1, 4)]]}
+V1_MAXIMAL_TRADES = {"2002.TW": 13, "2303.TW": 16, "2330.TW": 19}
+
+
+def _peer_training_by_fold(out):
+    """v2 diagnostics without performance: per fold and held-out stock."""
+    keep = ("status", "train_trades_by_symbol", "total_peer_train_trades",
+            "active_peer_count", "largest_peer_trade_share", "test_matched_trades")
+    return [{"test_dates_taipei": fold["test_dates_taipei"],
+             "held_out": {symbol: {k: row[k] for k in keep if k in row}
+                          for symbol, row in fold["held_out_results"].items()}}
+            for fold in out["folds"]]
+
+
 def _validate_request(symbols, months, limits):
     if len(symbols) < 2 or len(set(symbols)) != len(symbols) or any(s not in ARCHIVE_SHA256 for s in symbols):
         raise ValueError("choose at least two distinct pinned archive symbols")
@@ -174,6 +195,18 @@ def report(inputs, symbols, months, *, train_sessions=DEFAULT_TRAIN_SESSIONS,
         except (OSError, ValueError, KeyError, TypeError, ArithmeticError):
             return {**result, "status": "evaluation_blocked", "reason": "inconsistent_or_unusable_replay_result"}
 
+    if peer_rule == "pooled":
+        result["peer_training_by_fold"] = _peer_training_by_fold(out)
+        defaults = (train_sessions, test_sessions, min_train_trades, min_test_folds, min_test_trades) == (
+            DEFAULT_TRAIN_SESSIONS, DEFAULT_TEST_SESSIONS, DEFAULT_MIN_TRAIN_TRADES,
+            DEFAULT_MIN_TEST_FOLDS, DEFAULT_MIN_TEST_TRADES)
+        if (defaults and not stress_args and symbols == V2_REGISTERED["symbols"]
+                and list(months) == V2_REGISTERED["months"]):
+            below = {symbol: summaries[symbol]["matched_test_trades"] for symbol, floor in V1_MAXIMAL_TRADES.items()
+                     if summaries[symbol]["matched_test_trades"] < floor}
+            if below:
+                return {**result, "test_coverage_by_symbol": summaries, "status": "evaluation_blocked",
+                        "reason": "below_v1_maximal_trades", "below_v1_maximal_trades": below}
     shortages = {
         symbol: [field for field, required in (("evaluated_folds", min_test_folds),
                                                ("matched_test_trades", min_test_trades))
