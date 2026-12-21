@@ -727,3 +727,49 @@ chosen without looking at signal counts) or a separately pre-registered v2
 design reported on its own. Lowering any threshold, or choosing stocks by
 signal count, is not allowed.
 
+
+### v2 pre-registration: pooled peer training (registered 2026-12-21, before any v2 run)
+
+Chosen by BOSS after v1 stayed `insufficient_oos_coverage`. This section is
+committed before the code that runs it and before any v2 result exists.
+
+| Item | v2 (`v2_pooled`) |
+| --- | --- |
+| `peer_rule` | `pooled` (v1 = `each`, unchanged default) |
+| Stocks | 2002, 2303, 2330 |
+| Months | 2024-02 to 2026-03 (26 months, same as v1 maximal); custom months refused |
+| Train / test | 20 / 5 common sessions |
+| `min_train_trades` | 5 |
+| Abstain rule | peers' baseline training trades **summed** < 5 × number of peers (10 for 2 peers); a peer with 0 trades no longer forces abstention by itself |
+| Ranking | `pooled_mean_net_bps`: every peer training trade weighted equally (v1 averages within each stock, then across stocks) |
+| Signal, exit candidates, costs, slippage, fills | unchanged from v1 |
+| Gate | unchanged: every stock needs 3 valid folds **and** 20 matched trades; no pooling across stocks |
+| `tradable` | False |
+
+Disclosed per fold (diagnostics only, never part of the gate): total peer
+training trades, active peers and the largest single peer's share.
+
+Expected regression property: with the same inputs, every fold v1 evaluated
+is also evaluated by v2, so matched trades cannot fall below v1 maximal's
+13 / 16 / 19. A drop means a data or implementation error.
+
+Reading rules, fixed now:
+
+- `input_blocked` / `evaluation_blocked`: no research conclusion.
+- `insufficient_oos_coverage`: v2 also lacks evidence; this research line stops.
+- `descriptive_report_ready`: descriptive performance may be shown. Main
+  metric: each stock's `net_delta_twd_by_slippage_bps` at the existing
+  ranking slippage (selected exit minus baseline). All three > 0: consistent
+  descriptive improvement worth an independent test; mixed: no cross-stock
+  evidence; all ≤ 0: no improvement observed. Absolute net P&L and the other
+  slippage cases are always shown; no case is picked afterwards.
+- Not allowed after seeing v2: another month window, a 5-trade pooled
+  threshold, another ranking, or choosing the better of v1 and v2 as
+  confirmation. A technical failure may be re-run with the same spec.
+
+Disclosure: the pooled threshold and trade-weighted ranking were proposed
+after seeing v1's peer shortages and abstentions. The months are the same as
+v1 maximal, so the data already informed the rule design. Folds still train
+before they test, but the result is exploratory and descriptive only: not an
+independent out-of-sample confirmation, not proof the strategy works, and not
+a basis for live trading.
