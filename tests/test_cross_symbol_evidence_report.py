@@ -416,3 +416,12 @@ def test_registered_v2_months_match_the_workflow_preset():
     env = workflow["jobs"]["evidence"]["env"]
     assert env["MAXIMAL_MONTHS"].split() == gate.V2_REGISTERED["months"]
     assert env["SYMBOLS"].split() == gate.V2_REGISTERED["symbols"]
+
+
+def test_staged_repair_keeps_the_v2_peer_rule(staged_repair):
+    from scripts import verify_staged_twse_backfill as tool
+    previous, active, stage, keep = staged_repair
+    prior = gate.report(active, SYMBOLS, MONTHS, peer_rule="pooled", **WINDOW)
+    r = tool.verify_backfill(prior, active, stage, existing_originals=keep)
+    assert r["evidence"]["recipe"] == prior["evidence"]["recipe"]
+    assert r["evidence"]["recipe"]["peer_rule"] == "pooled"
