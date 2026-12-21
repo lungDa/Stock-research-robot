@@ -956,7 +956,7 @@ def test_line_kill_switch_older_event_never_overrides_newer(client):
     late_resume = commands.respond(OWNER, '恢復下單', sent_at=1000)['text']  # Sent earlier, processed later.
     assert late_resume.startswith('這個指令比目前的開關設定還早') and get('trade:kill') is True
     assert commands.respond(OWNER, '恢復下單', sent_at=2000)['text'].startswith('這個指令')  # Same time: stop wins.
-    assert commands.respond(OWNER, '恢復下單', sent_at=3000)['text'].startswith('已恢復下單，立即生效')
+    assert commands.respond(OWNER, '恢復下單', sent_at=3000)['text'].startswith('已恢復下單（')
     assert get('trade:kill') is False
     assert commands.respond(OWNER, '停止下單', sent_at=2500)['text'].startswith('這個指令')
     assert commands.respond('U' + 'c' * 32, '停止下單', sent_at=9000)['text'] == '目前沒有開放下單。'
@@ -978,8 +978,10 @@ def test_line_kill_switch_concurrent_commands_end_on_the_newest(client, monkeypa
     from app.db import get
     events = [(1000 + i, '停止下單' if i % 2 else '恢復下單') for i in range(20)]
     random.Random(7).shuffle(events)
-    threads = [threading.Thread(target=commands.respond, args=(OWNER, text), kwargs={'sent_at': ts})
-               for ts, text in events]
+    results = []
+    def run(text, ts):
+        results.append(commands.respond(OWNER, text, sent_at=ts)['text'])
+    threads = [threading.Thread(target=run, args=(text, ts)) for ts, text in events]
     for t in threads:
         t.start()
     for t in threads:
@@ -987,6 +989,8 @@ def test_line_kill_switch_concurrent_commands_end_on_the_newest(client, monkeypa
     newest = max(events)
     assert get('trade:kill') is (newest[1] == '停止下單')
     assert get('trade:kill:event')['line_ts'] == newest[0]
+    # Every command got a definite answer: applied, or ignored as older. None timed out.
+    assert len(results) == 20 and all(r.startswith(('已停止下單（', '已恢復下單（', '這個指令比目前')) for r in results)
 
 
 def test_locked_update_serialises_read_and_write(client):
@@ -1003,3 +1007,17 @@ def test_line_resume_needs_a_valid_event_time(client, stamp):
     assert commands.respond(OWNER, '停止下單', sent_at=stamp)['text'].startswith('已停止下單')  # Stop still applies.
     assert commands.respond(OWNER, '恢復下單', sent_at=stamp)['text'].startswith('無法確認這個指令的送出時間')
     assert get('trade:kill') is True
+
+
+def test_line_kill_replayed_success_is_rechecked(client):
+    """A stored 「已停止下單」 sent again after a newer resume must not claim the switch is on."""
+    from app.channels import commands
+    stop = commands.respond(OWNER, '停止下單', sent_at=1_700_000_000_000)
+    assert stop['text'].startswith('已停止下單（') and '送出途中的委託仍可能送出' in stop['text']
+    assert commands.kill_replay(OWNER, '停止下單', 1_700_000_000_000, stop) == stop  # Still current.
+    commands.respond(OWNER, '恢復下單', sent_at=1_700_000_100_000)
+    stale = commands.kill_replay(OWNER, '停止下單', 1_700_000_000_000, stop)['text']
+    assert '之後開關設定又變更了' in stale and '目前下單開關：運作中' in stale
+    other = {'type': 'text', 'text': '無法確認是否已停止。'}
+    assert commands.kill_replay(OWNER, '停止下單', 1, other) is other  # Failures stay as they were.
+    assert commands.kill_replay(OWNER, '查 2330', 1, stop) is stop

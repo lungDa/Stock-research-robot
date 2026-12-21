@@ -137,3 +137,19 @@ def test_event_time_reaches_commands(monkeypatch):
     monkeypatch.setattr(webhook.line,'reply',Mock())
     assert webhook.deliver([{**event('delivery-ts'),'timestamp':1766300000000}])
     assert command.call_args.kwargs=={'sent_at':1766300000000}
+
+
+def test_replayed_reply_goes_through_the_kill_recheck(monkeypatch):
+    """A stored reply sent again later is passed through commands.kill_replay first."""
+    from app.db import put
+    item=event('delivery-replay')
+    stored={'type':'text','text':'已停止下單（舊）'}
+    put('event:delivery-replay',{'status':'pending','at':0,'response':stored})
+    monkeypatch.setattr(commands,'respond',Mock(side_effect=AssertionError('must not run again')))
+    recheck=Mock(return_value={'type':'text','text':'已變更'})
+    monkeypatch.setattr(commands,'kill_replay',recheck)
+    reply=Mock()
+    monkeypatch.setattr(webhook.line,'reply',reply)
+    assert webhook.deliver([{**item,'timestamp':1766300000000}])
+    assert recheck.call_args.args[2:]==(1766300000000,stored)
+    assert reply.call_args.args[1]=={'type':'text','text':'已變更'}

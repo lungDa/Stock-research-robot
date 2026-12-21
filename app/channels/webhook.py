@@ -77,6 +77,10 @@ def deliver(events, notified=None):
                     continue
                 # A reply failure must not repeat notification/watchlist changes.
                 response = state.get('response')
+                if response is not None and event['source']['type'] != 'group' and event['type'] == 'message':
+                    # Replaying a stored reply: an emergency-switch success may be stale by now.
+                    response = commands.kill_replay(event['source']['userId'], event['message']['text'],
+                                                    event.get('timestamp'), response)
                 if response is None:
                     # If a prior worker stopped during a command, its side effects
                     # are unknown. Report that fact rather than executing it twice.

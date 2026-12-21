@@ -149,9 +149,10 @@ def kill_command(user, command, sent_at=None, *, require_stamp=False):
 
     Stopping needs only the owner id, so it still works when the order card is not set up.
     The switch is stored as a plain True/False: the executor reads it with bool().
-    sent_at: the LINE event's timestamp (ms). Commands are applied under one lease and an
+    sent_at: the LINE event's timestamp (ms). An
     older event never overrides a newer one (equal times: stop wins), so a delayed
-    「恢復下單」 cannot undo a later 「停止下單」."""
+    「恢復下單」 cannot undo a later 「停止下單」. Read and write happen in one locked
+    database transaction (app.db.update_locked)."""
     import time
     if not _is_owner(user):
         return '目前沒有開放下單。'
@@ -197,10 +198,41 @@ def kill_command(user, command, sent_at=None, *, require_stamp=False):
         return unsure
     if not confirmed:
         return unsure
+    told = _stamp_text(stamp)
     if stop:
-        return ('已停止下單：系統不再送出新的買單與賣單（下一次送單前就會生效）。'
-                '已經在元大的委託不會自動刪除，要撤請到元大 App 或傳「取消 編號」。恢復請傳「恢復下單」。')
-    return '已恢復下單，立即生效：交易時段內符合原本條件的委託可能馬上送出。'
+        return (f'已停止下單（{told} 的指令）：之後的送單檢查會擋下新的買單與賣單。'
+                '當下已在送出途中的委託仍可能送出，已經在元大的委託也不會自動刪除，請到元大 App 確認，'
+                '或傳「取消 編號」。恢復請傳「恢復下單」。')
+    return f'已恢復下單（{told} 的指令），立即生效：交易時段內符合原本條件的委託可能馬上送出。'
+
+
+def _stamp_text(stamp):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    return datetime.fromtimestamp(stamp / 1000, ZoneInfo('Asia/Taipei')).strftime('%m/%d %H:%M:%S')
+
+
+def kill_replay(user, text, sent_at, response):
+    """A stored stop/resume reply that is sent again later (LINE reply retry): if a newer
+    command has changed the switch since, say so instead of repeating a stale success."""
+    command, _ = parse(text or '')
+    if (command not in ('停止下單', '恢復下單') or not _is_owner(user) or not isinstance(response, dict)
+            or not str(response.get('text', '')).startswith(('已停止下單', '已恢復下單'))):
+        return response  # Only a stored success can go stale; other replies stay as they were.
+    from app.db import get_many
+    try:
+        docs = get_many([KILL_KEY, KILL_EVENT_KEY])
+        on = bool(docs.get(KILL_KEY, False))
+        event = docs.get(KILL_EVENT_KEY)
+    except Exception:
+        return {**response, 'text': response['text'] + '\n（這是較早指令的回覆，目前狀態請傳「交易狀態」確認。）'}
+    latest = event.get('line_ts') if isinstance(event, dict) else None
+    if on == (command == '停止下單') and latest == sent_at:
+        return response
+    state = '已停止' if on else '運作中'
+    when = _stamp_text(sent_at) if type(sent_at) is int and sent_at > 0 else '稍早'
+    return {**response, 'text': f'你在 {when} 傳的「{command}」已執行，但之後開關設定又變更了。'
+                                f'目前下單開關：{state}。請傳「交易狀態」確認。'}
 
 
 def handle(user,text):
