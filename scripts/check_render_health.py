@@ -18,8 +18,13 @@ MAX_BYTES = 16 * 1024
 BUDGET_SECONDS = 150          # All attempts together; the workflow step allows 3 minutes.
 FIRST_TIMEOUT = 65            # A cold start usually answers within a minute.
 MIN_ATTEMPT_SECONDS = 10      # Not worth another request with less time than this left.
+MAX_ATTEMPTS = 4
 RETRY_STATUSES = frozenset({429, 502, 503, 504})
-MAX_WAIT = 15                 # Cap on Retry-After / back-off between attempts.
+MIN_WAIT, MAX_WAIT = 2, 15    # Bounds on Retry-After / back-off between attempts.
+
+
+class HealthCheckFailed(RuntimeError):
+    """Fixed wording only: nothing from the remote side reaches the public log."""
 
 
 def checked_url(value):
@@ -38,35 +43,51 @@ def _retry_wait(error, attempt):
         asked = int(error.headers.get('Retry-After', '')) if isinstance(error, HTTPError) else None
     except (TypeError, ValueError):
         asked = None
-    return min(MAX_WAIT, asked if asked is not None and asked >= 0 else 5 * attempt)
+    return max(MIN_WAIT, min(MAX_WAIT, asked if asked is not None else 5 * attempt))
 
 
-def _transient(error):
+def _waking(error, readiness):
+    """True for answers a waking free instance gives. /ready reaches the database, so only
+    an edge 429 (the app never ran) is retried there; its 5xx may mean the database is down."""
     if isinstance(error, HTTPError):
-        return error.code in RETRY_STATUSES
+        return error.code == 429 if readiness else error.code in RETRY_STATUSES
     if isinstance(error, URLError):
-        return isinstance(error.reason, (TimeoutError, socket.timeout, ConnectionError))
-    return isinstance(error, (TimeoutError, socket.timeout, ConnectionError))
+        error = error.reason
+    return isinstance(error, (TimeoutError, socket.timeout, ConnectionError)) and not readiness
 
 
-def _open(request, started, sleep):
-    """urlopen with bounded retries of waking-up answers; returns (response, attempts)."""
+def _fetch(request, timeout):
+    """Headers and body in one attempt, both under the same socket timeout."""
+    with urlopen(request, timeout=timeout) as response:
+        if response.status != 200:
+            raise HealthCheckFailed('Render health did not return HTTP 200')
+        return response.read(MAX_BYTES + 1)
+
+
+def _body(request, started, sleep, readiness):
+    """Fetch with bounded retries of waking-up answers; returns (body, attempts)."""
     attempt = 0
     while True:
         attempt += 1
         left = BUDGET_SECONDS - (time.monotonic() - started)
+        if left < MIN_ATTEMPT_SECONDS:
+            raise HealthCheckFailed('Render health budget used up')
         try:
-            return urlopen(request, timeout=max(1, min(FIRST_TIMEOUT, left))), attempt
+            body = _fetch(request, min(FIRST_TIMEOUT, left))
+        except HealthCheckFailed:
+            raise
         except Exception as error:
-            if not _transient(error):
-                raise
+            label = f'HTTP {error.code}' if isinstance(error, HTTPError) else 'timeout or connection error'
             wait = _retry_wait(error, attempt)
             left = BUDGET_SECONDS - (time.monotonic() - started)
-            if left - wait < MIN_ATTEMPT_SECONDS:
-                raise
-            label = f'HTTP {error.code}' if isinstance(error, HTTPError) else 'timeout or connection error'
+            if not _waking(error, readiness) or attempt >= MAX_ATTEMPTS or left - wait < MIN_ATTEMPT_SECONDS:
+                raise HealthCheckFailed(f'Render health failed ({label}) after {attempt} attempt(s)') from None
             print(f'Render is waking up ({label}); retrying in {wait}s.')
             sleep(wait)
+            continue
+        if time.monotonic() - started > BUDGET_SECONDS:
+            raise HealthCheckFailed('Render health answered after the time budget')
+        return body, attempt
 
 
 def check(url, *, readiness=False, sleep=time.sleep):
@@ -75,11 +96,7 @@ def check(url, *, readiness=False, sleep=time.sleep):
     started = time.monotonic()
     request = Request(url, headers={'Accept': 'application/json',
                                    'User-Agent': 'Stock-Lighthouse-Health-Check/1.0'})
-    response, attempts = _open(request, started, sleep)
-    with response:
-        if response.status != 200:
-            raise RuntimeError('Render health did not return HTTP 200')
-        body = response.read(MAX_BYTES + 1)
+    body, attempts = _body(request, started, sleep, readiness)
     if len(body) > MAX_BYTES:
         raise RuntimeError('Render health response exceeded 16 KiB budget')
     payload = json.loads(body)
@@ -97,5 +114,9 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--ready', action='store_true', help='Verify database connectivity')
     args = parser.parse_args()
-    check(checked_url(os.getenv('RENDER_HEALTH_URL', '')), readiness=args.ready)
+    try:
+        check(checked_url(os.getenv('RENDER_HEALTH_URL', '')), readiness=args.ready)
+    except HealthCheckFailed as exc:
+        print(f'::error::{exc}')
+        raise SystemExit(1)
 
