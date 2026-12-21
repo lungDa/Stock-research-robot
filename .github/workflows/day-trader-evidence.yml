@@ -100,6 +100,9 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
           python -m scripts.summarize_cross_symbol_evidence evidence-report.json | tee evidence-summary.md
           cat evidence-summary.md >> "$GITHUB_STEP_SUMMARY"
+          if [ "$WINDOW" = "v2_pooled" ] && [ "$status" = "0" ]; then
+            python -m scripts.v2_registered_metrics evidence-report.json | tee -a evidence-summary.md >> "$GITHUB_STEP_SUMMARY"
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
