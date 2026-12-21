@@ -462,3 +462,16 @@ def test_dispatches_early_by_the_lead(monkeypatch):
 def test_lead_stays_inside_the_worker_lease():
     from jobs.recommend import WORKER_TTL
     assert 0 < REAL_LEAD * 60 < WORKER_TTL - 60
+
+
+def test_real_lead_keeps_evening_first_and_the_same_last_dispatch(monkeypatch):
+    from app.services import ranking_diagnostics
+    monkeypatch.setattr(ranking_diagnostics, 'EARLY_LEAD_MINUTES', REAL_LEAD)
+    fake = Fake(at(18, 58))
+    fake.on_send = lambda f, wf, inputs: f.result(inputs['slot'], 'failed')
+    fake.run_done = True
+    fake.run()
+    # Morning keeps failing; the quiet window now sits before 19:18, evening still goes first.
+    assert fake.workers()[:3] == [('18:58:00', 'morning'), ('19:18:00', 'evening'), ('19:18:00', 'morning')]
+    late = [t for t, wf, _ in fake.sent if wf == 'recommendations.yml']
+    assert max(late) < '23:30:00'

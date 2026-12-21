@@ -382,22 +382,43 @@ def run(slot,dry_run=True,now=None,catch_up=False,*,observe_top10_acceptance=Non
             progress[kind]+=before-after if not dry_run else 0
             progress['remaining']=after
 
-        held=[]  # Early run: pushes built before the slot wait here.
+        held=[]  # Early run: pushes built before the slot wait here, in build order.
+
+        def still_wanted(user,kind):
+            """Re-checked after the wait: a member who turned the report off meanwhile gets nothing."""
+            if not can_use_personal(user):
+                return False
+            if kind=='top10':
+                return bool(preferences(user)['enabled'])
+            from app.day_trader.reporting import preferences as four_preferences
+            return bool(four_preferences(user).get('enabled'))
+
+        def flush_held():
+            while held:
+                user,key,texts,kind=held.pop(0)
+                if still_wanted(user,kind):
+                    send(user,key,texts,kind)
 
         def send_or_hold(user,key,texts,kind):
             if early and local_now().astimezone(TAIPEI)<slot_start:
                 held.append((user,key,texts,kind))
-            else:
-                send(user,key,texts,kind)
+                return
+            flush_held()  # Never let a later push overtake one already built (Top 10 first).
+            send(user,key,texts,kind)
 
         def hold_for_slot():
-            """Sleep until the slot; renew the worker lease at least every 5 minutes."""
+            """One lease renewal, then a plain sleep: nothing touches the database while waiting.
+            EARLY_LEAD_MINUTES stays below WORKER_TTL (tested), and before_send renews again."""
+            worker.renew()
             while True:
                 left=(slot_start-local_now().astimezone(TAIPEI)).total_seconds()
                 if left<=0:
                     return
-                sleep(min(left,300))
-                worker.renew()
+                if left>WORKER_TTL-120:  # Only if the lead were ever raised past the lease.
+                    sleep(WORKER_TTL-120)
+                    worker.renew()
+                    continue
+                sleep(left)
 
         def global_counts(exc):
             exc.counts={'top10_messages_accepted':progress['top10'],
@@ -406,6 +427,11 @@ def run(slot,dry_run=True,now=None,catch_up=False,*,observe_top10_acceptance=Non
 
         top10_out={'reports':[]}
         four_out={'reports':0,'build_failed':four_setup_failed,'rows':{},'inputs':{}}
+        if early and local_now().astimezone(TAIPEI)<slot_start and not _snapshots_complete(market_rows(),target):
+            # Evening data may still be arriving: build from what is there at the slot instead.
+            hold_for_slot()
+            shared.clear()
+            print({'stage':'ranking_early','skipped':'incomplete_market_data'},flush=True)
         for stage,budget,work in (('top10',TOP10_BUDGET,lambda deadline:_run_top10(
                                         users,today,slot,target,now,dry_run,deadline,market_rows,send_or_hold,
                                         require_current_window,top10_out)),
@@ -422,15 +448,15 @@ def run(slot,dry_run=True,now=None,catch_up=False,*,observe_top10_acceptance=Non
                 errors.append(exc)
         if held:
             built=int(time.monotonic()-started)
+            held_count=len(held)
             try:
                 hold_for_slot()
-                for item in held:  # Built order: Top 10 first, then four-mode.
-                    send(*item)
+                flush_held()  # Built order: Top 10 first, then four-mode.
             except Exception as exc:
                 if _is_global(exc):
                     raise global_counts(exc)
                 errors.append(exc)
-            print({'stage':'ranking_early','built_seconds':built,'held_pushes':len(held)},flush=True)
+            print({'stage':'ranking_early','built_seconds':built,'held_pushes':held_count},flush=True)
         four_inputs=four_out['inputs']
         print({'stage':'ranking_timing','total_seconds':int(time.monotonic()-started),
                'snapshot_seconds':four_inputs.get('snapshot_seconds',0),
@@ -450,6 +476,14 @@ def run(slot,dry_run=True,now=None,catch_up=False,*,observe_top10_acceptance=Non
             'top10_messages_accepted': progress['top10'],
             'four_rank_messages_accepted': progress['four'],
         }
+
+
+def _snapshots_complete(snapshots,target):
+    """Both markets already hold target-day rows (the same test Top 10 uses for missing_markets).
+    The official files are usually published hours before 19:18; a market still missing
+    then means data is arriving late, so the run builds at the slot instead."""
+    from app.services.market_coverage import date_rows
+    return all(date_rows(snapshots.get(m) or {},target) for m in ('TW','TWO'))
 
 
 def _run_top10(users,today,slot,target,now,dry_run,deadline,market_rows,send,require_current_window,out):
