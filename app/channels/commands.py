@@ -26,6 +26,9 @@ def parse(text):
     if short in synonyms:return synonyms[short],''
     if short in ('下單','我要下單','下單卡片'):return '下單',''
     if short in ('查單','我的下單','下單狀態'):return '查單',''
+    if short in ('停止下單','緊急停止','停止交易','暫停下單'):return '停止下單',''
+    if short in ('恢復下單','恢復交易'):return '恢復下單',''
+    if short in ('交易狀態','下單開關'):return '交易狀態',''
     found=re.fullmatch(r'取消(?:下單)?([0-9a-fA-F]{8,20})',short)
     if found:return '取消下單',found[1].lower()
     known={'排名通知開啟','排名通知關閉','排名通知狀態','功能選單','我的清單','我的分級','今日重點','綁定','個人設定','修改密碼','歷史資料','使用說明','通知設定','通知開啟','通知關閉','盤後摘要開啟','盤後摘要關閉','只看重要訊號','資料狀態','存股選股','波段選股','查詢','追蹤','取消追蹤'}
@@ -130,6 +133,53 @@ def order_command(user, command, arg):
                 state, '取消失敗，請稍後再試。')
 
 
+KILL_KEY = 'trade:kill'          # Read by the executor before every send; unreadable counts as on.
+KILL_EVENT_KEY = 'trade:kill:event'
+
+
+def _is_owner(user):
+    import os
+    owner = os.getenv('TRADE_OWNER_LINE_ID', '').strip()
+    return bool(owner) and user == owner
+
+
+def kill_command(user, command):
+    """Owner-only emergency stop for system orders (buys and sells); cancels keep running.
+
+    Stopping needs only the owner id, so it still works when the order card is not set up.
+    The switch is stored as a plain True/False: the executor reads it with bool()."""
+    if not _is_owner(user):
+        return '目前沒有開放下單。'
+    from app.db import get as read, put
+    from app.services.freshness import local_now as now
+    if command == '交易狀態':
+        try:
+            on = read(KILL_KEY, False) is True
+            event = read(KILL_EVENT_KEY, None)
+        except Exception:
+            return '讀不到下單開關。系統讀不到時一律不送新委託。'
+        from app.api.trade import live_orders_on
+        mode = '正式下單' if live_orders_on() else '測試階段（只儲存條件）'
+        when = event.get('at') if isinstance(event, dict) and isinstance(event.get('at'), str) else ''
+        state = '已停止：不送新的買單與賣單，撤單照常' if on else '運作中'
+        return f"下單開關：{state}{f'（{when} 設定）' if when else ''}\n模式：{mode}"
+    stop = command == '停止下單'
+    try:
+        put(KILL_KEY, stop)
+        put(KILL_EVENT_KEY, {'action': 'stop' if stop else 'resume', 'source': 'line',
+                             'at': now().strftime('%Y-%m-%d %H:%M')})
+        confirmed = read(KILL_KEY, None) is stop
+    except Exception:
+        confirmed = False
+    if not confirmed:
+        return ('停止失敗，系統沒有寫入開關。請立刻到元大 App 刪單，並稍後再傳「停止下單」。' if stop
+                else '恢復失敗，下單仍維持停止。請稍後再傳「恢復下單」。')
+    if stop:
+        return ('已停止下單：系統不再送出新的買單與賣單（下一次送單前就會生效）。'
+                '已經在元大的委託不會自動刪除，要撤請到元大 App 或傳「取消 編號」。恢復請傳「恢復下單」。')
+    return '已恢復下單：下一個交易時段起照原本條件送單。'
+
+
 def handle(user,text):
     command,arg=parse(text)
     # These instructions do not need a member lookup or market data.
@@ -141,6 +191,8 @@ def handle(user,text):
         return order_card_link(user)
     if command in ('查單','取消下單'):
         return order_command(user,command,arg)
+    if command in ('停止下單','恢復下單','交易狀態'):
+        return kill_command(user,command)
     personal=can_use_personal(user)
     if command in PRIVATE and not personal:return login_help()
     if command in ('綁定','個人設定','修改密碼','歷史資料'):

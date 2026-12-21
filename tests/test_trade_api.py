@@ -902,3 +902,33 @@ def test_live_card_needs_its_limits_set_at_preview_and_confirm(client, monkeypat
     monkeypatch.delenv('SPARK_MAX_SHARES_PER_ORDER')  # Removed while the card is open.
     r = client.post('/trade/intents', headers=headers, json={'confirm': body['confirm'], 'pin': PIN})
     assert r.status_code == 503 and '額度未設定' in r.json()['detail'] and live_ledger.live_intents() == []
+
+
+def test_line_kill_switch_owner_only(client, monkeypatch):
+    from app.channels.commands import handle
+    from app.db import get, put
+    assert handle(OTHER, '停止下單') == '目前沒有開放下單。' and get('trade:kill', None) is None
+    assert handle(OTHER, '恢復下單') == '目前沒有開放下單。'
+    assert handle(OTHER, '交易狀態') == '目前沒有開放下單。'
+    assert handle(OWNER, '交易狀態').startswith('下單開關：運作中')
+    assert handle(OWNER, '緊急停止').startswith('已停止下單')
+    assert get('trade:kill') is True and get('trade:kill:event')['action'] == 'stop'
+    assert handle(OWNER, '交易狀態').startswith('下單開關：已停止')
+    assert handle(OWNER, '恢復下單').startswith('已恢復下單')
+    assert get('trade:kill') is False and get('trade:kill:event')['action'] == 'resume'
+    # Stopping needs only the owner id: it works even when the order card is not configured.
+    monkeypatch.setenv('LIFF_ID', '')
+    put('trade:kill', False)
+    assert handle(OWNER, '停止下單').startswith('已停止下單') and get('trade:kill') is True
+
+
+def test_line_kill_switch_reports_failed_write(client, monkeypatch):
+    from app.channels import commands
+    from app.db import get
+    import app.db as db
+    def broken(key, value):
+        raise RuntimeError('db down')
+    monkeypatch.setattr(db, 'put', broken)
+    assert commands.handle(OWNER, '停止下單').startswith('停止失敗')
+    assert commands.handle(OWNER, '恢復下單').startswith('恢復失敗')
+    assert get('trade:kill', None) is None
