@@ -355,17 +355,22 @@ def early_job(monkeypatch, *, top10_at, four_at):
     monkeypatch.setattr(j,'quota',lambda:100)
     pushes=[]
     monkeypatch.setattr(j,'push',lambda *a:pushes.append('four'))
-    monkeypatch.setattr(j,'push_messages',lambda *a:pushes.append('top10'))
+    def top10_push(*a):
+        pushes.append('top10')
+        clock.setdefault('top10_sent',clock['now'])
+    monkeypatch.setattr(j,'push_messages',top10_push)
     def sleep(seconds):
         clock['now']+=timedelta(seconds=seconds)
     return j,clock,pushes,sleep
 
 
 def test_early_four_mode_finishing_after_the_slot_never_overtakes_top10(monkeypatch):
-    j,clock,pushes,sleep=early_job(monkeypatch,top10_at=datetime(2026,11,10,11,26,tzinfo=TAIPEI),
+    j,clock,pushes,sleep=early_job(monkeypatch,top10_at=datetime(2026,11,10,11,27,tzinfo=TAIPEI),
                                    four_at=datetime(2026,11,10,11,31,tzinfo=TAIPEI))
     r=j.run('morning',False,clock['now'],catch_up=True,early=True,sleep=sleep)
     assert pushes==['top10','four'] and r['status']=='sent'
+    # Top 10 was ready with less than FOUR_BUDGET left: it went out at 11:30, before four-mode ran.
+    assert clock['top10_sent']==datetime(2026,11,10,11,30,tzinfo=TAIPEI)
 
 
 def test_early_hold_rechecks_subscription_after_the_wait(monkeypatch):
@@ -409,3 +414,29 @@ def test_early_run_waits_for_the_slot_when_a_market_is_missing(monkeypatch):
     r=j.run('morning',False,clock['now'],catch_up=True,early=True,sleep=sleep)
     assert r['status']=='sent' and pushes==['top10','four']
     assert any(t>=datetime(2026,11,10,11,30,tzinfo=TAIPEI) for t in calls)  # Fetched again at the slot.
+
+
+def test_early_direct_send_after_the_slot_still_rechecks_subscription(monkeypatch):
+    from app.day_trader import reporting
+    j,clock,pushes,sleep=early_job(monkeypatch,top10_at=datetime(2026,11,10,11,20,tzinfo=TAIPEI),
+                                   four_at=datetime(2026,11,10,11,33,tzinfo=TAIPEI))
+    real=reporting.refresh_cached
+    def refresh_then_unsubscribe(user,day,**kwargs):
+        out=real(user,day,**kwargs)
+        monkeypatch.setattr(reporting,'preferences',lambda u:{'enabled':False})  # Turned off at 11:33.
+        return out
+    monkeypatch.setattr(reporting,'refresh_cached',refresh_then_unsubscribe)
+    j.run('morning',False,clock['now'],catch_up=True,early=True,sleep=sleep)
+    assert pushes==['top10']
+
+
+def test_early_precheck_failure_does_not_block_the_reports(monkeypatch):
+    j,clock,pushes,sleep=early_job(monkeypatch,top10_at=datetime(2026,11,10,11,20,tzinfo=TAIPEI),
+                                   four_at=datetime(2026,11,10,11,21,tzinfo=TAIPEI))
+    calls=[]
+    def flaky(*a,**k):
+        calls.append(1)
+        raise RuntimeError('snapshot store down')
+    monkeypatch.setattr(j,'_snapshots_complete',flaky)
+    r=j.run('morning',False,clock['now'],catch_up=True,early=True,sleep=sleep)
+    assert calls and r['status']=='sent' and pushes==['top10','four']

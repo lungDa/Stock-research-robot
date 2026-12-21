@@ -383,6 +383,7 @@ def run(slot,dry_run=True,now=None,catch_up=False,*,observe_top10_acceptance=Non
             progress['remaining']=after
 
         held=[]  # Early run: pushes built before the slot wait here, in build order.
+        early_stats={'held':0}
 
         def still_wanted(user,kind):
             """Re-checked after the wait: a member who turned the report off meanwhile gets nothing."""
@@ -393,18 +394,22 @@ def run(slot,dry_run=True,now=None,catch_up=False,*,observe_top10_acceptance=Non
             from app.day_trader.reporting import preferences as four_preferences
             return bool(four_preferences(user).get('enabled'))
 
+        def send_checked(user,key,texts,kind):
+            # Early runs build long before they send: check the member still wants it.
+            if not early or still_wanted(user,kind):
+                send(user,key,texts,kind)
+
         def flush_held():
             while held:
-                user,key,texts,kind=held.pop(0)
-                if still_wanted(user,kind):
-                    send(user,key,texts,kind)
+                send_checked(*held.pop(0))
 
         def send_or_hold(user,key,texts,kind):
             if early and local_now().astimezone(TAIPEI)<slot_start:
                 held.append((user,key,texts,kind))
+                early_stats['held']+=1
                 return
             flush_held()  # Never let a later push overtake one already built (Top 10 first).
-            send(user,key,texts,kind)
+            send_checked(user,key,texts,kind)
 
         def hold_for_slot():
             """One lease renewal, then a plain sleep: nothing touches the database while waiting.
@@ -427,11 +432,17 @@ def run(slot,dry_run=True,now=None,catch_up=False,*,observe_top10_acceptance=Non
 
         top10_out={'reports':[]}
         four_out={'reports':0,'build_failed':four_setup_failed,'rows':{},'inputs':{}}
-        if early and local_now().astimezone(TAIPEI)<slot_start and not _snapshots_complete(market_rows(),target):
-            # Evening data may still be arriving: build from what is there at the slot instead.
-            hold_for_slot()
-            shared.clear()
-            print({'stage':'ranking_early','skipped':'incomplete_market_data'},flush=True)
+        if early and local_now().astimezone(TAIPEI)<slot_start:
+            try:
+                complete=_snapshots_complete(market_rows(),target)
+            except Exception:
+                complete=True  # The reports fetch again and keep their own error handling.
+                shared.clear()
+            if not complete:
+                # Evening data may still be arriving: build from what is there at the slot instead.
+                hold_for_slot()
+                shared.clear()
+                print({'stage':'ranking_early','skipped':'incomplete_market_data'},flush=True)
         for stage,budget,work in (('top10',TOP10_BUDGET,lambda deadline:_run_top10(
                                         users,today,slot,target,now,dry_run,deadline,market_rows,send_or_hold,
                                         require_current_window,top10_out)),
@@ -440,6 +451,16 @@ def run(slot,dry_run=True,now=None,catch_up=False,*,observe_top10_acceptance=Non
                                         four_out))):
             if not dry_run:
                 worker.renew()
+            if (stage=='four' and held
+                    and (slot_start-local_now().astimezone(TAIPEI)).total_seconds()<FOUR_BUDGET):
+                # Top 10 is ready but four-mode might run past the slot: send Top 10 on time first.
+                try:
+                    hold_for_slot()
+                    flush_held()
+                except Exception as exc:
+                    if _is_global(exc):
+                        raise global_counts(exc)
+                    errors.append(exc)
             try:
                 work(time.monotonic()+budget)
             except Exception as exc:
@@ -447,8 +468,6 @@ def run(slot,dry_run=True,now=None,catch_up=False,*,observe_top10_acceptance=Non
                     raise global_counts(exc)
                 errors.append(exc)
         if held:
-            built=int(time.monotonic()-started)
-            held_count=len(held)
             try:
                 hold_for_slot()
                 flush_held()  # Built order: Top 10 first, then four-mode.
@@ -456,7 +475,8 @@ def run(slot,dry_run=True,now=None,catch_up=False,*,observe_top10_acceptance=Non
                 if _is_global(exc):
                     raise global_counts(exc)
                 errors.append(exc)
-            print({'stage':'ranking_early','built_seconds':built,'held_pushes':held_count},flush=True)
+        if early_stats['held']:
+            print({'stage':'ranking_early','held_pushes':early_stats['held']},flush=True)
         four_inputs=four_out['inputs']
         print({'stage':'ranking_timing','total_seconds':int(time.monotonic()-started),
                'snapshot_seconds':four_inputs.get('snapshot_seconds',0),
