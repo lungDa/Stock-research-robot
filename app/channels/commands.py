@@ -25,6 +25,7 @@ def parse(text):
        '只通知重要訊號':'只看重要訊號','開啟盤後摘要':'盤後摘要開啟','關閉盤後摘要':'盤後摘要關閉'}
     if short in synonyms:return synonyms[short],''
     if short in ('下單','我要下單','下單卡片'):return '下單',''
+    if short in ('績效','持倉','我的持倉','下單績效'):return '績效',''
     if short in ('查單','我的下單','下單狀態'):return '查單',''
     found=re.fullmatch(r'取消(?:下單)?([0-9a-fA-F]{8,20})',short)
     if found:return '取消下單',found[1].lower()
@@ -130,6 +131,22 @@ def order_command(user, command, arg):
                 state, '取消失敗，請稍後再試。')
 
 
+def performance_text(user):
+    """Owner-only: realized P&L, open positions with cost weights, fill quality, shadow risk."""
+    import os
+    owner = os.getenv('TRADE_OWNER_LINE_ID', '').strip()
+    if not owner or user != owner:
+        return '目前沒有開放下單。'
+    from app.trading.live_entry_risk import evaluate
+    from app.trading.live_performance import read_live_performance
+    from app.trading.live_report_text import format_report
+    try:
+        report = read_live_performance(owner, with_closes=True)
+    except Exception:
+        report = None
+    return format_report(report, evaluate(report) if isinstance(report, dict) else None)
+
+
 def handle(user,text):
     command,arg=parse(text)
     # These instructions do not need a member lookup or market data.
@@ -139,6 +156,8 @@ def handle(user,text):
         return HELP
     if command=='下單':
         return order_card_link(user)
+    if command=='績效':
+        return performance_text(user)
     if command in ('查單','取消下單'):
         return order_command(user,command,arg)
     personal=can_use_personal(user)

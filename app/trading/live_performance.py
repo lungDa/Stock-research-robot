@@ -126,13 +126,29 @@ def _intent_ledger(intent, orders):
     return {"events": events, "shares": shares_held, "cost": cost_held, "bought": bought}, ""
 
 
-def build_live_performance(intents, orders, *, owner, sectors=None):
+def _market(intent):
+    return "TWO" if intent.get("market") == "TWO" else "TW"
+
+
+def _close_slippage_bps(side, close, avg):
+    """Average fill against the same session's official close; positive = worse for us
+    (paid more on a buy, got less on a sell). The backtests assume a close fill plus
+    0/5/10 bps per side, so this is the figure to compare those assumptions with."""
+    diff = (avg - close) if side == "buy" else (close - avg)
+    return diff / close * 10000
+
+
+def build_live_performance(intents, orders, *, owner, sectors=None, closes=None):
     """intents: rows with id, owner, payload (JSON), state; orders: rows of live_orders.
 
     Every intent is validated and its book rebuilt first; only a fully valid intent
     contributes to any figure, so one bad intent is listed in anomalies and the rest
-    of the report still stands."""
+    of the report still stands.
+
+    closes: {(market, "YYYY-MM-DD"): {code: Decimal close}} official session closes, used
+    only to pair each settled fill with its session close (see _close_slippage_bps)."""
     sectors = sectors or {}
+    closes = closes or {}
     mine = {}
     for row in intents:
         if row.owner != owner:
@@ -150,6 +166,8 @@ def build_live_performance(intents, orders, *, owner, sectors=None):
     realized, trades = [], []
     positions = defaultdict(lambda: {"shares": 0, "cost": Decimal(0)})
     fills = {"buy": [], "sell": []}
+    vs_close = {"buy": [], "sell": []}
+    unpaired = {"buy": 0, "sell": 0}
     submitted = defaultdict(int)
     filled_total = defaultdict(int)
     intended = bought_total = 0
@@ -176,7 +194,13 @@ def build_live_performance(intents, orders, *, owner, sectors=None):
             filled_total[o.side] += o.filled
             if o.filled:
                 value = Decimal(o.filled_value)
-                fills[o.side].append((value, _improvement_bps(o.side, Decimal(o.price), value / o.filled)))
+                avg = value / o.filled
+                fills[o.side].append((value, _improvement_bps(o.side, Decimal(o.price), avg)))
+                close = _dec((closes.get((_market(intent), o.trade_date)) or {}).get(o.symbol))
+                if close is not None and close > 0:
+                    vs_close[o.side].append((value, _close_slippage_bps(o.side, close, avg)))
+                else:
+                    unpaired[o.side] += 1
         stamp_events = [RealizedEvent(_session_close(day), pnl, intent_id) for day, pnl in book["events"]]
         realized.extend(stamp_events)
         open_orders = [o for o in rows if o.state in OPEN_STATES]
@@ -202,10 +226,16 @@ def build_live_performance(intents, orders, *, owner, sectors=None):
     def quality(side):
         rows = fills[side]
         value = sum((v for v, _ in rows), Decimal(0))
+        paired = vs_close[side]
+        paired_value = sum((v for v, _ in paired), Decimal(0))
         return {
             "filled_orders": len(rows),
             "value_weighted_improvement_bps": float(sum(v * b for v, b in rows) / value) if value else None,
             "aggregate_fill_ratio": (filled_total[side] / submitted[side]) if submitted[side] else None,
+            "close_paired_orders": len(paired),
+            "close_unpaired_orders": unpaired[side],
+            "value_weighted_slippage_vs_close_bps": (float(sum(v * b for v, b in paired) / paired_value)
+                                                     if paired_value else None),
         }
 
     q = Decimal("0.01")
@@ -223,17 +253,52 @@ def build_live_performance(intents, orders, *, owner, sectors=None):
         "execution": {"buy": quality("buy"), "sell": quality("sell"),
                       "intent_buy_completion": (bought_total / intended) if intended else None,
                       "completion_basis": "intents_with_a_settled_buy_order_target_counted_once",
-                      "improvement_basis": "limit_price_vs_average_fill_positive_is_better"},
+                      "improvement_basis": "limit_price_vs_average_fill_positive_is_better",
+                      "slippage_basis": "average_fill_vs_official_session_close_positive_is_worse"},
         "unsettled_intents": unsettled,
         "anomalies": anomalies,
     }
 
 
-def read_live_performance(owner, sectors=None):
+def session_closes(intents, orders, owner, read_many=None):
+    """Official closes for every (market, session) with a settled fill of this owner's orders,
+    from the dated whole-market snapshots jobs.recommend keeps. Missing days are left out."""
+    from app.services.market_coverage import date_rows
+    if read_many is None:
+        from app.db import get_many as read_many
+    markets = {}
+    for row in intents:
+        if row.owner == owner:
+            try:
+                markets[row.id] = _market(json.loads(row.payload))
+            except (TypeError, ValueError, AttributeError):
+                continue
+    wanted = {(markets[o.intent_id], o.trade_date) for o in orders
+              if o.intent_id in markets and o.state == "closed" and o.filled
+              and isinstance(o.trade_date, str) and ISO_DAY.fullmatch(o.trade_date)}
+    if not wanted:
+        return {}
+    keys = {pair: f"recommendations:prices:{pair[0]}:{pair[1]}" for pair in wanted}
+    docs = read_many(list(keys.values()))
+    out = {}
+    for (market, day), key in keys.items():
+        rows = date_rows(docs.get(key) or {}, day)
+        out[(market, day)] = {code: row.get("close") for code, row in rows.items() if isinstance(row, dict)}
+    return out
+
+
+def read_live_performance(owner, sectors=None, *, with_closes=False):
     """One verified snapshot; no figures at all if the ledger fails its integrity check."""
     from app.trading import live_ledger as ledger
 
     problem, intents, orders = ledger.snapshot()
     if problem:
         return {"status": "integrity_error", "reason": problem, "scope": SCOPE}
-    return build_live_performance(list(intents.values()), orders, owner=owner, sectors=sectors)
+    intents = list(intents.values())
+    closes = None
+    if with_closes:
+        try:
+            closes = session_closes(intents, orders, owner)
+        except Exception:
+            closes = None  # Prices are optional: the ledger figures still stand.
+    return build_live_performance(intents, orders, owner=owner, sectors=sectors, closes=closes)

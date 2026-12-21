@@ -117,7 +117,8 @@ def test_anomalous_intent_contributes_nothing():
     report = build_live_performance([intent('p1')], oversold, owner=OWNER)
     assert report['anomalies'] == [{'intent': 'p1', 'code': 'sold_more_than_held'}]
     assert report['execution']['sell'] == {'filled_orders': 0, 'value_weighted_improvement_bps': None,
-                                           'aggregate_fill_ratio': None}
+                                           'aggregate_fill_ratio': None, 'close_paired_orders': 0,
+                                           'close_unpaired_orders': 0, 'value_weighted_slippage_vs_close_bps': None}
     assert report['execution']['intent_buy_completion'] is None
 
 
@@ -176,3 +177,45 @@ def test_compact_dates_and_blank_symbols_are_rejected():
     report = build_live_performance([intent('u1', shares=100), intent('u2', shares=100)], rows + [blank], owner=OWNER)
     assert {a['intent']: a['code'] for a in report['anomalies']} == {'u1': 'order_date', 'u2': 'order_symbol_mismatch'}
     assert report['realized_events']['trades'] == 0
+
+
+def test_fills_are_paired_with_the_session_close():
+    from app.trading.live_performance import session_closes
+    rows = [order('s1', 'buy', '2026-12-01', 1000, 100, 1000, 99500),      # avg 99.5 vs close 99 -> +50.5 bps worse
+            order('s1', 'sell', '2026-12-02', 1000, 105, 1000, 105000),    # avg 105 vs close 106 -> +94.3 bps worse
+            order('s2', 'buy', '2026-12-03', 1000, 50, 1000, 50000, symbol='2317')]
+    intents = [intent('s1'), intent('s2', symbol='2317')]
+    stored = {'recommendations:prices:TW:2026-12-01': {'2330': {'date': '2026-12-01', 'close': 99}},
+              'recommendations:prices:TW:2026-12-02': {'2330': {'date': '2026-12-02', 'close': 106},
+                                                       '_meta': {'complete': True}},
+              'recommendations:prices:TW:2026-12-03': {'2317': {'date': '2026-12-02', 'close': 50}}}  # wrong date
+    asked = []
+
+    def read_many(keys):
+        asked.extend(keys)
+        return {k: stored.get(k) for k in keys}
+    closes = session_closes(intents, rows, OWNER, read_many=read_many)
+    assert sorted(asked) == sorted(stored)
+    report = build_live_performance(intents, rows, owner=OWNER, closes=closes)
+    buy, sell = report['execution']['buy'], report['execution']['sell']
+    assert buy['close_paired_orders'] == 1 and buy['close_unpaired_orders'] == 1
+    assert buy['value_weighted_slippage_vs_close_bps'] == pytest.approx((99.5 - 99) / 99 * 10000)
+    assert sell['value_weighted_slippage_vs_close_bps'] == pytest.approx((106 - 105) / 106 * 10000)
+    # Without prices the ledger figures are unchanged and nothing is paired.
+    plain = build_live_performance(intents, rows, owner=OWNER)
+    assert plain['execution']['buy']['value_weighted_slippage_vs_close_bps'] is None
+    assert plain['closed_trades'] == report['closed_trades']
+
+
+def test_owner_report_text_shows_concentration_and_shadow_verdict():
+    from app.trading.live_entry_risk import evaluate
+    from app.trading.live_report_text import format_report
+    rows = [order('t1', 'buy', '2026-12-01', 1000, 100, 1000, 100000),
+            order('t2', 'buy', '2026-12-01', 1000, 50, 1000, 50000, symbol='2317')]
+    report = build_live_performance([intent('t1', state='holding'), intent('t2', symbol='2317', state='holding')],
+                                    rows, owner=OWNER)
+    text = format_report(report, evaluate(report))
+    assert '2330 1,000 股' in text and '67%' in text and '33%' in text
+    assert text.index('2330') < text.index('2317')  # Largest first.
+    assert '風控（只記錄不擋單）：未觸發' in text
+    assert format_report({'status': 'integrity_error'}).startswith('績效暫時無法計算')

@@ -902,3 +902,10 @@ def test_live_card_needs_its_limits_set_at_preview_and_confirm(client, monkeypat
     monkeypatch.delenv('SPARK_MAX_SHARES_PER_ORDER')  # Removed while the card is open.
     r = client.post('/trade/intents', headers=headers, json={'confirm': body['confirm'], 'pin': PIN})
     assert r.status_code == 503 and '額度未設定' in r.json()['detail'] and live_ledger.live_intents() == []
+
+
+def test_line_performance_command_owner_only(client, monkeypatch):
+    from app.channels.commands import handle
+    assert handle(OTHER, '績效') == '目前沒有開放下單。'
+    text = handle(OWNER, '持倉')
+    assert text.startswith('系統下單績效') and '目前沒有持倉' in text
