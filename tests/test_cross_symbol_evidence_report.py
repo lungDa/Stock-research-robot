@@ -374,3 +374,16 @@ def test_staged_repair_reuses_participation_cap(staged_repair):
     assert repaired["evidence"]["recipe"] == previous["evidence"]["recipe"]
     assert repaired["volume_stress"]["minimum_reported_volume_per_bar"] == 100000
     assert repaired["status"] == "insufficient_oos_coverage"
+
+
+def test_v2_pooled_recipe_has_its_own_evidence_id_and_v1_id_is_unchanged(evidence):
+    v1 = gate.report(evidence, SYMBOLS, MONTHS, **WINDOW)
+    explicit = gate.report(evidence, SYMBOLS, MONTHS, peer_rule="each", **WINDOW)
+    v2 = gate.report(evidence, SYMBOLS, MONTHS, peer_rule="pooled", **WINDOW)
+    assert v1 == explicit and "peer_rule" not in v1["evidence"]["recipe"]
+    assert v2["evidence"]["recipe"]["peer_rule"] == "pooled"
+    assert v2["evidence"]["id"] != v1["evidence"]["id"]
+    assert v2["out_of_sample"]["ranking_method"] == "pooled_mean_net_bps"
+    assert all("evaluated_folds_single_active_peer" in c for c in v2["test_coverage_by_symbol"].values())
+    with pytest.raises(ValueError):
+        gate.report(evidence, SYMBOLS, MONTHS, peer_rule="any", **WINDOW)
