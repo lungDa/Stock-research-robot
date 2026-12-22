@@ -256,7 +256,7 @@ def _checked_daily(quotes, gaps=None):
 
 # Why a month-history repair left a quote unchanged: fixed codes only,
 # counted in the public missing_reasons (never symbols or raw text).
-MONTH_REPAIR_CODES=('older_month_missing','all_cached_months_empty','only_future_rows','duplicate_close_conflict','target_close_mismatch',
+MONTH_REPAIR_CODES=('older_month_missing','all_cached_months_empty','months_source_no_data','months_no_trade','only_future_rows','duplicate_close_conflict','target_close_mismatch',
                     'snapshot_missing','not_continuous','error','adjustment_failed','repaired')
 
 
@@ -303,7 +303,7 @@ def _repair(data, target_date):
             rows[when]=r
     # No usable row: tell an all-empty cache (e.g. suspended, or fetched
     # empty) apart from one holding only rows after the target date.
-    if not rows:return data,'only_future_rows' if future else 'all_cached_months_empty'
+    if not rows:return data,'only_future_rows' if future else _empty_months_reason(market,code,day)
     close=data.get('price')
     if target_date in rows and rows[target_date].get('close')!=close:return data,'target_close_mismatch'
     rows.setdefault(target_date,{'date':target_date,'close':close,'volume':None})
@@ -322,6 +322,23 @@ def _repair(data, target_date):
     candidate={**data,**{k:rebuilt[k] for k in fields},'technical_history_incomplete':False}
     result=attach(candidate,get)
     return result,('repaired' if result.get('adjustment_status')=='verified' else 'adjustment_failed')
+
+
+def _empty_months_reason(market, code, day):
+    """Why every cached month is empty, from the reasons stored when each month was fetched:
+    all 'source_no_data' = the exchange lists nothing (likely suspended or delisted); otherwise
+    all no_trade/empty_table = listed but no trades; any month without a stored reason (older
+    caches, or a write that failed) stays the generic all_cached_months_empty."""
+    from app.db import get_many
+    from jobs.refresh_history import months
+    from app.providers.taiwan_official import empty_month_key
+    keys=[empty_month_key(market,code,first) for first in months(day)]
+    found=get_many(keys)
+    reasons=[(found.get(k) or {}).get('reason') for k in keys]
+    if not all(reasons):return 'all_cached_months_empty'
+    if all(r=='source_no_data' for r in reasons):return 'months_source_no_data'
+    if all(r in ('no_trade','empty_table') for r in reasons):return 'months_no_trade'
+    return 'all_cached_months_empty'
 
 
 SNAPSHOT_FILL_SESSIONS=25   # At most about one month of sessions per stock.

@@ -550,3 +550,34 @@ def test_early_rechecks_and_builds_once_the_late_market_arrives(monkeypatch):
     assert r['status']=='sent' and pushes[0]=='top10' and clock['top10_sent']==slot
     assert built and built[0]<slot              # Built before the slot, once the data was in.
     assert max(calls)<slot                      # No second wait-and-fetch at the slot.
+
+
+def test_early_failed_look_keeps_waiting_instead_of_building_on_old_data(monkeypatch, capsys):
+    """Codex 25-item review 04: a snapshot read that fails at 19:18 used to count as 'complete',
+    so Top 10 was built at once from whatever was cached. Now it keeps looking every 2 minutes."""
+    from app.providers import taiwan_official
+    j,clock,pushes,sleep=early_job(monkeypatch,top10_at=datetime(2026,11,10,19,24,tzinfo=TAIPEI),
+                                   four_at=datetime(2026,11,10,19,32,tzinfo=TAIPEI))
+    clock['now']=datetime(2026,11,10,19,18,tzinfo=TAIPEI)
+    def snapshot(market,**k):
+        if clock['now']<datetime(2026,11,10,19,21,tzinfo=TAIPEI):
+            raise TimeoutError('read timed out')
+        return {'2412' if market=='TW' else '6488':{'date':'2026-11-10','close':100,'name':'stock'},
+                '_meta':{'complete':True}}
+    monkeypatch.setattr(taiwan_official,'snapshot',snapshot)
+    monkeypatch.setattr(taiwan_official,'dated_tpex_snapshot',lambda day:{})
+    real_complete=j._snapshots_complete
+    def complete(rows,target):   # The completeness check itself failing (bad row shape, etc.).
+        if clock['now']<datetime(2026,11,10,19,21,tzinfo=TAIPEI):
+            raise ValueError('bad snapshot shape')
+        return real_complete(rows,target)
+    monkeypatch.setattr(j,'_snapshots_complete',complete)
+    built=[]
+    real_collect=j.collect
+    monkeypatch.setattr(j,'collect',lambda *a:(built.append(clock['now']),real_collect(*a))[1])
+    r=j.run('evening',False,clock['now'],catch_up=True,early=True,sleep=sleep)
+    slot=datetime(2026,11,10,19,30,tzinfo=TAIPEI)
+    assert r['status']=='sent' and clock['top10_sent']==slot
+    assert built and datetime(2026,11,10,19,21,tzinfo=TAIPEI)<=built[0]<slot
+    out=capsys.readouterr().out
+    assert "'ready_after_checks'" in out and "'fetch_errors': 2" in out and "'top10_seconds'" in out and "'top10_symbols'" in out
