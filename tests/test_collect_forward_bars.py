@@ -20,12 +20,19 @@ def session(d, close=100.0, last=(13, 20), skip=()):
     return rows
 
 
+def report(code='2330', month='202612', extra=''):
+    roc = int(month[:4]) - 1911
+    return json.dumps({'stat': 'OK', 'title': f'{roc}年{int(month[4:]):02d}月 {code} 各日成交資訊' + extra,
+                       'data': [[f'{roc}/{month[4:]}/22', '1', '1', '1', '1', '1', '1', '1', '1']]}).encode()
+
+
 def fake_bars(rows):
     return lambda code: (b'raw-' + code.encode(), list(rows))
 
 
-def run(root, now, rows, twse=b'{}'):
-    return fb.collect(root, now, bars=fake_bars(rows), twse=lambda c, m: twse, pause=lambda s: None)
+def run(root, now, rows, twse=''):
+    return fb.collect(root, now, bars=fake_bars(rows), twse=lambda c, m: report(c, m, twse),
+                      pause=lambda s: None)
 
 
 def manifests(root):
@@ -71,12 +78,15 @@ def test_a_stored_session_is_never_rewritten_and_a_differing_copy_is_a_conflict(
 
 def test_originals_and_twse_reports_are_kept_with_hashes(tmp_path):
     now = datetime(2026, 12, 23, 15, 30, tzinfo=TAIPEI)
-    run(tmp_path, now, session(22), twse=b'{"stat":"OK"}')
+    run(tmp_path, now, session(22))
     lines = manifests(tmp_path)
     originals = [m for m in lines if m['kind'] == 'original']
     assert len(originals) == 3 and all((tmp_path / m['path']).read_bytes().startswith(b'raw-') for m in originals)
     assert [m['month'] for m in lines if m['kind'] == 'twse_report'] == ['202612'] * 3
-    assert run(tmp_path, now + timedelta(hours=1), session(22), twse=b'{"stat":"OK"}')['twse_stored'] == 0
+    assert run(tmp_path, now + timedelta(hours=1), session(22))['twse_stored'] == 0
+    # Codex P1: an unchanged report is still logged as retrieved (the governing report is auditable).
+    again = [m for m in manifests(tmp_path) if m['kind'] == 'twse_report']
+    assert len(again) == 6 and [m['new'] for m in again].count(False) == 3
 
 
 def test_early_in_a_month_last_months_report_is_fetched_too():
@@ -91,7 +101,7 @@ def test_a_failing_yahoo_download_still_fetches_twse_and_the_rest_continue(tmp_p
         if code == '2303':
             raise TimeoutError()
         return b'raw', session(22)
-    counts = fb.collect(tmp_path, now, bars=bars, twse=lambda c, m: asked.append(c) or b'{}',
+    counts = fb.collect(tmp_path, now, bars=bars, twse=lambda c, m: asked.append(c) or report(c, m),
                         pause=lambda s: None)
     assert counts['errors'] == 1 and counts['stored'] == 2 and counts['downloads'] == 2
     assert asked == list(fb.SYMBOLS)
@@ -108,7 +118,7 @@ def test_two_runs_in_git_only_ever_add_files(tmp_path):
     now = datetime(2026, 12, 23, 15, 30, tzinfo=TAIPEI)
     for step in range(3):
         rows = session(22, close=100.0 + step)       # Later copies differ: conflicts, no rewrite.
-        run(tmp_path, now + timedelta(hours=step), rows, twse=b'{"n":%d}' % step)
+        run(tmp_path, now + timedelta(hours=step), rows, twse=' r%d' % step)
         git('add', '-A')
         assert git('diff', '--cached', '--diff-filter=a', '--name-only') == ''
         git('commit', '-q', '-m', f'run {step}')
@@ -120,3 +130,26 @@ def test_workflow_only_adds_files_and_touches_no_secrets():
     assert '--diff-filter=a' in text and 'refs/heads/main' in text
     assert 'push --force' not in text and 'push -f' not in text
     assert 'x-access-token:${{' not in text            # Token never inside a remote URL.
+
+
+def test_empty_yahoo_answers_are_not_downloads(tmp_path):
+    now = datetime(2026, 12, 23, 15, 30, tzinfo=TAIPEI)
+    counts = fb.collect(tmp_path, now, bars=lambda code: (b'raw', []), twse=lambda c, m: report(c, m),
+                        pause=lambda s: None)
+    assert counts['downloads'] == 0 and counts['twse_stored'] == 3   # Reports still kept.
+
+
+@pytest.mark.parametrize('raw', [b'not json', json.dumps({'stat': '很抱歉'}).encode(), None])
+def test_bad_twse_reports_are_not_stored(tmp_path, raw):
+    now = datetime(2026, 12, 23, 15, 30, tzinfo=TAIPEI)
+    bad = raw if raw is not None else report('2317')          # Another stock's report.
+    counts = fb.collect(tmp_path, now, bars=fake_bars(session(22)), twse=lambda c, m: bad,
+                        pause=lambda s: None)
+    assert counts['twse_stored'] == 0 and counts['errors'] == 3
+    assert not (tmp_path / 'originals' / 'twse').exists()
+
+
+def test_workflow_fails_on_no_downloads_only_after_pushing():
+    text = open('.github/workflows/day-trader-forward.yml', encoding='utf-8').read()
+    assert text.index('Commit and push') < text.index('Fail when Yahoo gave no usable bars')
+    assert 'persist-credentials: false' in text

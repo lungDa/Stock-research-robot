@@ -25,6 +25,8 @@ jobs:
         id: ref_gate
         run: '[ "$GITHUB_REF" = "refs/heads/main" ] || { echo "::error::main only"; exit 1; }'
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.11'
@@ -48,7 +50,7 @@ jobs:
             git add README.md && git commit --quiet -m "Start forward validation data"
           fi
       - name: Collect
-        run: python -m scripts.collect_forward_bars forward
+        run: python -m scripts.collect_forward_bars forward --result collect-result.json
       - name: Commit and push (additions only)
         env:
           TOKEN: ${{ github.token }}
@@ -72,3 +74,5 @@ jobs:
             fi
           done
           exit 1
+      - name: Fail when Yahoo gave no usable bars (after the TWSE reports were pushed)
+        run: python -c "import json,sys; sys.exit(0 if json.load(open('collect-result.json'))['downloads'] else 1)"

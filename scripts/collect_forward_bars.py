@@ -105,15 +105,31 @@ def store_session(root, code, day, rows, meta, manifest):
     return 'stored'
 
 
+def valid_twse(raw, code, month):
+    """A usable STOCK_DAY report: JSON, stat OK, about this stock, rows from this month."""
+    try:
+        payload = json.loads(raw)
+    except ValueError:
+        return False
+    if not isinstance(payload, dict) or payload.get('stat') != 'OK' or code not in str(payload.get('title', '')):
+        return False
+    year, mon = int(month[:4]) - 1911, int(month[4:])
+    rows = payload.get('data') or []
+    return bool(rows) and all(str(r[0]).startswith(f'{year}/{mon:02d}/') for r in rows if r)
+
+
 def store_twse(root, code, month, raw, meta, manifest):
+    """Bytes stored once per distinct report; every retrieval is logged, so the governing
+    report (the last one retrieved after the month ended) can always be audited."""
     digest = sha256(raw)
     target = root / 'originals' / 'twse' / code / f'{month}-{digest[:12]}.json'
-    if target.exists():
-        return 'same'
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_bytes(raw)
-    manifest.append({'kind': 'twse_report', 'symbol': code, 'month': month, 'sha256': digest, **meta})
-    return 'stored'
+    new = not target.exists()
+    if new:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(raw)
+    manifest.append({'kind': 'twse_report', 'symbol': code, 'month': month, 'sha256': digest,
+                     'path': str(target.relative_to(root)), 'new': new, **meta})
+    return 'stored' if new else 'same'
 
 
 def download_bars(code):  # pragma: no cover - network
@@ -165,7 +181,7 @@ def collect(root, now, *, bars=download_bars, twse=download_twse, pause=time.sle
     for code in SYMBOLS:
         try:
             raw, rows = bars(code)
-            counts['downloads'] += 1
+            counts['downloads'] += bool(rows)   # Empty or unplaceable bars are not a download.
         except Exception:
             counts['errors'] += 1
             raw = rows = None
@@ -180,7 +196,11 @@ def collect(root, now, *, bars=download_bars, twse=download_twse, pause=time.sle
         for month in report_months(now):   # TWSE reports are fetched even if Yahoo failed.
             try:
                 pause(3.5)   # TWSE blocks clients that ask faster than about one report every 3 s.
-                counts['twse_stored'] += store_twse(root, code, month, twse(code, month),
+                raw_report = twse(code, month)
+                if not valid_twse(raw_report, code, month):
+                    counts['errors'] += 1
+                    continue
+                counts['twse_stored'] += store_twse(root, code, month, raw_report,
                                                     {'retrieved_at': now.isoformat()}, manifest) == 'stored'
             except Exception:
                 counts['errors'] += 1
@@ -198,11 +218,15 @@ def main(argv=None):  # pragma: no cover - entry point
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('data_dir')
     parser.add_argument('--now')
+    parser.add_argument('--result', help='write the counts here (the workflow fails on 0 downloads '
+                                         'only after the TWSE reports are pushed)')
     args = parser.parse_args(argv)
     now = datetime.fromisoformat(args.now) if args.now else datetime.now(TAIPEI)
     counts = collect(args.data_dir, now)
     print(json.dumps({'stage': 'forward_bars', **counts}, sort_keys=True), flush=True)
-    return 0 if counts['downloads'] else 1   # No Yahoo download at all: fail so it is seen.
+    if args.result:
+        Path(args.result).write_text(json.dumps(counts))
+    return 0
 
 
 if __name__ == '__main__':  # pragma: no cover
