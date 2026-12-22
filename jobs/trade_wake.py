@@ -61,12 +61,16 @@ def dispatch(workflow, env):  # pragma: no cover - calls GitHub
 
 
 def keyless_has_work(day):
-    """needs_run() on the live intents as stored. This job has no signing key on purpose, so it
-    cannot check row MACs: without the key every row would look changed and the watcher would be
-    started (and restarted up to the daily cap, with a LINE alert) on every session day even with
-    no order work at all (2026-12-22). The watcher checks everything with the key before it sends."""
+    """needs_run() without the signing key, which this job does not hold on purpose. The keyed
+    check would see every row as changed and start the watcher (and restart it up to the daily
+    cap, with a LINE alert) on every session day even with no order work at all (2026-12-22).
+    What can be checked keylessly still starts the watcher, whose keyed check alerts the owner:
+    a row deleted, added or re-MACed against the manifest. The watcher checks everything with
+    the key before it sends anything."""
     from app.trading import live_ledger as ledger
     from app.trading.live_executor import needs_run
+    if ledger.unkeyed_problem():
+        return True
     return needs_run(day, read_rows=ledger.live_intents())
 
 

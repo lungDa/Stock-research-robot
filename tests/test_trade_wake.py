@@ -122,3 +122,36 @@ def test_keyless_work_check_ignores_row_macs(monkeypatch):
     finally:
         ledger.use_key(None)
     assert tw.keyless_has_work(date(2026, 12, 22)) is True  # Armed for today: real work.
+
+
+def test_keyless_work_check_still_wakes_on_deleted_row(monkeypatch):
+    """A row removed behind the ledger's back still starts the watcher, whose keyed check alerts."""
+    from datetime import date
+    from sqlalchemy import delete
+    from app.db import Session
+    from app.trading import live_ledger as ledger
+    key = 'k' * 40
+    ledger.use_key(key)
+    try:
+        assert ledger.create_intent(key, 'y' * 20, 'U' + 'a' * 32, {'session': '2026-12-21', 'symbol': '2330'},
+                                    now=1_765_000_000)
+        assert ledger.move_intent(ledger.get_intent('y' * 20), state='done', reason='test')
+    finally:
+        ledger.use_key(None)
+    assert ledger.unkeyed_problem() == ''
+    assert tw.keyless_has_work(date(2026, 12, 22)) is False
+    with Session.begin() as s:
+        s.execute(delete(ledger.LiveIntent).where(ledger.LiveIntent.id == 'y' * 20))
+    assert ledger.unkeyed_problem() == 'manifest_rows'
+    assert tw.keyless_has_work(date(2026, 12, 22)) is True
+
+
+def test_default_work_check_skips_restart_when_ledger_is_quiet(monkeypatch):
+    """Started after 08:40 with nothing to do: no restart slot, no dispatch, no alert."""
+    calls = []
+    monkeypatch.setattr(tw, 'keyless_has_work', lambda day: False)
+    _, clock, sleep = clocked(datetime(2026, 12, 22, 8, 41, tzinfo=TAIPEI))
+    result = tw.run({}, clock=clock, sleep=sleep, is_session=weekday,
+                    send=lambda wf, env: calls.append(wf), alert=lambda *a: calls.append(a),
+                    read=lambda k, d=None: d, reserve=lambda *a: calls.append('reserve') or True)
+    assert result == {'state': 'nothing'} and calls == []

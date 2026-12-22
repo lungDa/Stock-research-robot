@@ -222,6 +222,26 @@ def snapshot():
     return "", intents, order_rows
 
 
+def unkeyed_problem():
+    """What can be checked WITHOUT the signing key: the manifest still lists exactly the rows and
+    row MACs that are stored (a deleted, added or re-MACed row shows). A field edited while the old
+    MAC is kept cannot be seen here; only the keyed snapshot() catches that. '' or a fixed code."""
+    with Session.begin() as s:
+        manifest = s.scalars(select(LiveManifest).where(LiveManifest.id == "main")
+                             .with_for_update(read=True)).first()
+        macs_i = {i: m for i, m in s.execute(select(LiveIntent.id, LiveIntent.mac))}
+        macs_o = {i: m for i, m in s.execute(select(LiveOrder.request_id, LiveOrder.mac))}
+    if manifest is None:
+        return "manifest_missing" if macs_i or macs_o else ""
+    try:
+        body = json.loads(manifest.body)
+    except (ValueError, TypeError):
+        return "manifest_bad"
+    if not isinstance(body, dict) or body.get("i") != macs_i or body.get("o") != macs_o:
+        return "manifest_rows"
+    return ""
+
+
 def manifest_problem():
     """'' when every intent and order row is exactly as last written, else a fixed code."""
     return snapshot()[0]
