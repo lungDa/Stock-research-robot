@@ -407,9 +407,13 @@ def refresh_cached(user, target_date=None, *, snapshots=None, deadline=None):
     from app.db import get_many
     from app.day_trader import intraday as minute
     minute_keys=[minute.summary_key(q.get('date'),q['symbol']) for q in quotes]
+    minute_keys+=[minute.thin_key(q.get('date'),q['symbol']) for q in quotes]
     minute_docs={}
     for offset in range(0,len(minute_keys),80):minute_docs.update(get_many(minute_keys[offset:offset+80]))
     minute_found=0
+    # Private (stored for this user only, shown on their own 資料狀態): which tracked stock has
+    # which gap. The public counters above stay codes-only.
+    gaps={}
     skipped['missing_minute_bars']=skipped['unverified_minute_bars']=0
     for quote in quotes:
         if not market_usable(quote) or (target_date and quote.get('date')!=target_date):
@@ -420,6 +424,7 @@ def refresh_cached(user, target_date=None, *, snapshots=None, deadline=None):
         technical=_component([c for c in checks if c.get('metric') in {'price_ma20','ma20_ma60','volatility'}])
         if quote.get('daily_problem'):
             bump('daily_problem',quote['daily_problem'] if quote['daily_problem'] in DAILY_PROBLEMS else 'other')
+            gaps.setdefault(quote['symbol'],[]).append('month:'+str(quote.get('month_repair') or quote['daily_problem']))
             why=quote.get('month_repair')
             allowed=set(MONTH_REPAIR_CODES)|{'not_ready_after_repair','unknown'}|{'adjust:'+c for c in [*ADJUSTMENT_CODES.values(),'other']}
             bump('month_repair',why if why in allowed else 'other')
@@ -436,6 +441,12 @@ def refresh_cached(user, target_date=None, *, snapshots=None, deadline=None):
         minute_found+=int(bool(session))
         intraday_ok=bool(session) and minute.verified(session,quote['date'],_official_close(quote,official))
         intraday_score=minute.score(session)[0] if intraday_ok else None
+        if not session:
+            thin=minute_docs.get(minute.thin_key(quote['date'],quote['symbol']))
+            gaps.setdefault(quote['symbol'],[]).append('minute:thin_session' if minute.is_thin(thin,quote['date'])
+                                                       else 'minute:missing')
+        elif not intraday_ok:
+            gaps.setdefault(quote['symbol'],[]).append('minute:unverified')
         skipped['missing_minute_bars']+=int(not session)
         skipped['unverified_minute_bars']+=int(bool(session) and not intraday_ok)
         rows.append({'symbol':quote['symbol'],'name':quote.get('name',quote['symbol']),
@@ -450,7 +461,7 @@ def refresh_cached(user, target_date=None, *, snapshots=None, deadline=None):
     report.update(as_of=target_date or (min(dates) if dates else None),
                   generated_at=local_now().isoformat(),scope='personal_watchlist',
                   scope_label='個人追蹤清單（最多30檔台股）；非全市場排名',
-                  symbols_checked=len(symbols),skipped=skipped,missing_reasons=reasons,
+                  symbols_checked=len(symbols),skipped=skipped,missing_reasons=reasons,gaps=gaps,
                   score_basis='依個人已啟用條件的權重計算通過率；未通過條件仍可列入研究排序，並非買入建議。',
                   mode_messages={'combined':'需要完整基本面與日線條件。',
                                  'long_term':'需要完整基本面條件。',

@@ -427,8 +427,9 @@ def handle(user,text):
     if command=='資料狀態':
         r=get('scan:latest',{})
         dates='、'.join(r.get('data_dates', [])) or '未記錄'
-        return (f"更新：{format_updated_at(r.get('updated_at'))}\n"
-                f"涵蓋 {r.get('fresh_count', 0)}/{r.get('universe_size', 0)} 檔（僅本批）｜行情日：{dates}")
+        text=(f"更新：{format_updated_at(r.get('updated_at'))}\n"
+              f"涵蓋 {r.get('fresh_count', 0)}/{r.get('universe_size', 0)} 檔（僅本批）｜行情日：{dates}")
+        return text+(_gap_lines(user) if personal else '')
     if command in ('存股選股','波段選股'):
         report=get('scan:latest',{});key='income' if command=='存股選股' else 'swing'
         from app.services.multifactor import rated_report
@@ -439,6 +440,24 @@ def handle(user,text):
         else:rows=[s.replace('.TWO','／上櫃').replace('.TW','／上市') for s in report.get(key,[])]
         return command+'｜最近批次，非全市場\n更新 '+format_updated_at(report.get('updated_at'))+'\n'+('\n'.join(rows[:5]) or '本批無可確認符合的標的。')
     return '看不懂這句。可輸入股票代號，或點「全部功能」。'
+
+
+GAP_LABELS = {'month:all_cached_months_empty': '日線官方月檔是空的', 'month:older_month_missing': '日線舊月份未補',
+              'month:only_future_rows': '日線月檔只有更晚的資料', 'month:snapshot_missing': '日線缺當月快照',
+              'month:not_continuous': '日線不連續', 'minute:thin_session': '分鐘線成交分鐘不足（已存，不列入當沖）',
+              'minute:missing': '分鐘線未取得', 'minute:unverified': '分鐘線收盤價未核對'}
+
+
+def _gap_lines(user):
+    """The user's own tracked stocks with a data gap, from their last four-mode report."""
+    report = get('four_rankings:latest:' + user, {}) or {}
+    gaps = report.get('gaps') if isinstance(report.get('gaps'), dict) else {}
+    if not gaps:
+        return ''
+    lines = [f"{assistant.display_symbol(symbol)}：" + '、'.join(GAP_LABELS.get(c, '日線其他缺口' if str(c).startswith('month:')
+                                                                   else '其他缺口') for c in codes)
+             for symbol, codes in sorted(gaps.items()) if isinstance(codes, list)][:30]   # Watchlist cap.
+    return f"\n追蹤清單缺漏 {len(lines)} 檔（行情日 {report.get('as_of') or '未記錄'}）：\n" + '\n'.join(lines)
 
 
 _ALERT_HELP = '設定：股價提醒 2330 上限 1000 下限 900\n查詢：查股價提醒\n取消：股價提醒 2330 取消'

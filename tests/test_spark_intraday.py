@@ -170,6 +170,7 @@ def test_report_ranks_intraday_only_with_verified_summary(monkeypatch):
     # 2317: close differs; 2412: price has no official source.
     assert report['skipped']['unverified_minute_bars'] == 2
     assert 'intraday' not in report['mode_status']
+    assert {s for s, codes in report['gaps'].items() if 'minute:unverified' in codes} == {'2317.TW', '2412.TW'}
 
 
 def test_missing_opening_or_old_version_is_incomplete():
@@ -284,3 +285,50 @@ def test_order_symbols_puts_live_orders_first_and_skips_bad_rows():
         return Row(payload=payloads[i])
     assert job.order_symbols('2026-12-01', lambda day: orders, read_intent) == ['6488.TWO', '2330.TW']
     assert job.order_symbols('2026-12-01', lambda day: 1 / 0, read_intent) == []
+
+
+def test_short_session_after_1430_is_stored_labelled_and_not_fetched_again(monkeypatch):
+    """few_bars after 14:30: kept under its own key, never a summary (當沖 eligibility unchanged)."""
+    _fake_spark(monkeypatch)
+    stored, reserved = {}, []
+    late = {**ctx(stored, reserved), 'now': lambda: datetime(2026, 12, 15, 15, 0, tzinfo=TAIPEI)}
+    result = job.run({}, ctx=late, session_factory=FakeSession, symbols=['2330.TW', '6488.TWO'])
+    assert result['state'] == 'ok' and result['stored'] == 1 and result['thin_stored'] == 1
+    thin = stored['intraday:minute:thin:2026-12-15:6488.TWO']
+    assert thin['kind'] == 'thin_session' and thin['reason'] == 'few_bars' and thin['bars'] == 100
+    assert 'intraday:minute:2026-12-15:6488.TWO' not in stored
+    assert not minute.complete(thin, '2026-12-15') and minute.is_thin(thin, '2026-12-15')
+    assert 'spark:intraday:failed:2026-12-15' not in stored
+    assert job.missing(['2330.TW', '6488.TWO'], '2026-12-15', late['get_many']) == []
+
+
+def test_short_session_before_1430_is_retried_not_stored(monkeypatch):
+    _fake_spark(monkeypatch)
+    stored = {}
+    result = job.run({}, ctx=ctx(stored, []), session_factory=FakeSession, symbols=['6488.TWO'])
+    assert result['state'] == 'failed' and 'thin_stored' not in result
+    assert not any(':thin:' in k for k in stored)
+    assert job.missing(['6488.TWO'], '2026-12-15', lambda keys: {k: stored[k] for k in keys if k in stored}) == ['6488.TWO']
+
+
+def test_thin_record_needs_the_same_day_and_few_bars():
+    thin = minute.summarize_thin(bars(count=100), '2026-12-15')
+    assert minute.is_thin(thin, '2026-12-15') and not minute.is_thin(thin, '2026-12-16')
+    assert minute.summarize_thin(bars(), '2026-12-15') is None          # Full session: not thin.
+    assert minute.summarize_thin([], '2026-12-15') is None
+    broken = bars(count=50)
+    broken[3] = {**broken[3], 'close': -1}
+    assert minute.summarize_thin(broken, '2026-12-15') is None
+
+
+def test_short_session_with_rejected_rows_is_retried(monkeypatch):
+    _fake_spark(monkeypatch)
+
+    class Rejecting(FakeSession):
+        def kline(self, symbol, period, start, end):
+            return bars(start.isoformat(), 100), 3
+    stored = {}
+    late = {**ctx(stored, []), 'now': lambda: datetime(2026, 12, 15, 15, 0, tzinfo=TAIPEI)}
+    job.run({}, ctx=late, session_factory=Rejecting, symbols=['6488.TWO'])
+    assert not any(':thin:' in k for k in stored)
+    assert stored['spark:intraday:failed:2026-12-15'] == {'symbols': ['6488.TWO']}
