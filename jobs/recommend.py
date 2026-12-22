@@ -5,7 +5,7 @@ from requests.exceptions import ConnectionError, HTTPError, RequestException, Ti
 from app.db import init_db,get,put,claim,owned_lease,renew_lease,put_many_leased
 from app.services.freshness import local_now,TAIPEI
 from app.services.accounts import member_users,can_use_personal
-from app.services.market_recommendations import preferences,is_session,target_day,collect,rank,messages
+from app.services.market_recommendations import preferences,is_session,target_day,collect,rank,messages,COLLECT_READERS
 from app.services.multifactor import settings_for
 from app.channels.line import LineQuotaError,quota,push,push_message,push_messages
 from app.config import settings
@@ -439,10 +439,14 @@ def run(slot,dry_run=True,now=None,catch_up=False,*,observe_top10_acceptance=Non
         top10_out={'reports':[]}
         four_out={'reports':0,'build_failed':four_setup_failed,'rows':{},'inputs':{}}
         if early and local_now().astimezone(TAIPEI)<slot_start:
+            fetch_errors=0
             try:
                 complete=_snapshots_complete(market_rows(),target)
             except Exception:
-                complete=True  # The reports fetch again and keep their own error handling.
+                # A failed look proves nothing: keep looking until the slot, then build from
+                # whatever is there (the reports fetch again with their own error handling).
+                complete=False
+                fetch_errors+=1
                 shared.clear()
             checks=1
             while not complete and local_now().astimezone(TAIPEI)<slot_start:
@@ -461,14 +465,17 @@ def run(slot,dry_run=True,now=None,catch_up=False,*,observe_top10_acceptance=Non
                 try:
                     complete=_snapshots_complete(market_rows(),target)
                 except Exception:
-                    complete=True
+                    complete=False
+                    fetch_errors+=1
                     shared.clear()
             if not complete:
                 hold_for_slot()
                 shared.clear()
-                print({'stage':'ranking_early','skipped':'incomplete_market_data','checks':checks},flush=True)
+                print({'stage':'ranking_early','skipped':'incomplete_market_data','checks':checks,
+                       'fetch_errors':fetch_errors},flush=True)
             elif checks>1:
-                print({'stage':'ranking_early','ready_after_checks':checks},flush=True)
+                print({'stage':'ranking_early','ready_after_checks':checks,'fetch_errors':fetch_errors},flush=True)
+        stage_seconds={}   # Build time per report, held pushes excluded: the Top 10 read speed.
         for stage,budget,work in (('top10',TOP10_BUDGET,lambda deadline:_run_top10(
                                         users,today,slot,target,now,dry_run,deadline,market_rows,send_or_hold,
                                         require_current_window,top10_out)),
@@ -487,12 +494,15 @@ def run(slot,dry_run=True,now=None,catch_up=False,*,observe_top10_acceptance=Non
                     if _is_global(exc):
                         raise global_counts(exc)
                     errors.append(exc)
+            stage_started=time.monotonic()
             try:
                 work(time.monotonic()+budget)
             except Exception as exc:
                 if _is_global(exc):
                     raise global_counts(exc)
                 errors.append(exc)
+            finally:
+                stage_seconds[stage]=int(time.monotonic()-stage_started)
         if held:
             try:
                 hold_for_slot()
@@ -506,7 +516,9 @@ def run(slot,dry_run=True,now=None,catch_up=False,*,observe_top10_acceptance=Non
         four_inputs=four_out['inputs']
         print({'stage':'ranking_timing','total_seconds':int(time.monotonic()-started),
                'snapshot_seconds':four_inputs.get('snapshot_seconds',0),
-               'four_seconds':four_inputs.get('four_seconds',0)},flush=True)
+               'four_seconds':four_inputs.get('four_seconds',0),
+               'top10_seconds':stage_seconds.get('top10'),'top10_symbols':top10_out.get('symbols'),
+               'collect_readers':COLLECT_READERS},flush=True)
         if errors:
             exc=errors[0]  # Top 10's error first; otherwise the four-mode one.
             exc.counts={'top10_messages_accepted':progress['top10'],'four_rank_messages_accepted':progress['four']}
@@ -558,6 +570,7 @@ def _run_top10(users,today,slot,target,now,dry_run,deadline,market_rows,send,req
     print({'stage':'ranking_market_coverage','target_date':str(target),'missing_markets':missing_markets},flush=True)
     if len(missing_markets)==2:raise RankingBlocked('target_quotes_missing','No target-date market quotes available')
     symbols=sorted(set(s for s in load() if s.endswith(('.TW','.TWO'))))
+    out['symbols']=len(symbols)
     partial=bool(missing_markets) or get('universe:scope',{}).get('partial',True) or any(not v.get('_meta',{}).get('complete',True) for v in snapshots.values())
     for user in users:
         if time.monotonic()>deadline:raise TimeoutError('排名工作超過時間預算')
