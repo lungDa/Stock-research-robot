@@ -133,6 +133,10 @@ class Executor:
         self._settle_ok = {}                    # request_id -> final for settlement
         self._bands = {}
         self._owner_token = None
+        from app.trading.live_entry_gate import enforce_setting
+        self.entry_enforced, self.entry_setting_valid = enforce_setting(env)
+        self._entry_gate = None                 # This pass's verdict, decided at the first buy.
+        self.entry_risk = {"status": "not_evaluated"}  # Last verdict, codes only (spark-live result).
 
     # -- helpers ---------------------------------------------------------
     def hold_lease(self):
@@ -175,6 +179,29 @@ class Executor:
             return bool(get("trade:kill", False))
         except Exception:
             return True
+
+    def entry_blocked(self, today):
+        """True when the owner's entry-risk rules pause new buys (see live_entry_gate).
+        Decided once per pass; never raises: any failure blocks buys and nothing else."""
+        if self._entry_gate is None:
+            from app.trading.live_entry_gate import blocked_text, gate
+            try:
+                verdict = gate(self.verified(), self.owner, today, self.key)
+            except Exception:  # Includes Halt from an unreadable ledger: buys stop, the pass goes on.
+                verdict = {"blocked": True, "reasons": ["unavailable"]}
+            enforced = self.entry_enforced
+            self._entry_gate = verdict["blocked"] and enforced
+            self.entry_risk = {"status": "blocked" if self._entry_gate else "allowed", "enforced": enforced,
+                               "setting_valid": self.entry_setting_valid, "would_block": verdict["blocked"],
+                               "reasons": list(verdict["reasons"]),
+                               "frozen_open_orders": verdict.get("frozen_open_orders")}
+            if self._entry_gate and self.owner:
+                try:
+                    ledger.notify(f"entry_risk:{'+'.join(verdict['reasons'])}:{today.isoformat()}", self.owner,
+                                  blocked_text(verdict["reasons"]))
+                except Exception:
+                    pass  # The pause holds either way; a failed notice must not stop sells or cancels.
+        return self._entry_gate
 
     def notice(self, row, event, text):
         ledger.notify(event, row.owner, text)
@@ -308,6 +335,7 @@ class Executor:
             return
         if self._last_report is None or monotonic - self._last_report >= REPORT_EVERY:
             self.refresh(today, monotonic, local)
+        self._entry_gate = None  # Decided again at this pass's first buy (after reconciliation).
         window = OPEN <= local.time() < LAST_SEND
         for row in self.live_rows():  # Re-read after reconciliation: freezes take effect now.
             try:
@@ -385,6 +413,12 @@ class Executor:
             self.limits_notice("buy", self.buy_limit_error, today)
             if row.state == "armed":
                 ledger.move_intent(row, state="active")  # Started: the buy rule decides what follows.
+            return
+        if self.entry_blocked(today):
+            # Paused by the entry-risk rules: same as a used-up quota, the buy rule decides
+            # whether it is placed again on a later session. Sells and cancels are not affected.
+            if row.state == "armed":
+                ledger.move_intent(row, state="active")
             return
         band = self.band(intent["symbol"], self.market_of(intent), today)
         if band is None:

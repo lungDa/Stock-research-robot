@@ -29,6 +29,7 @@ def parse(text):
     if short in ('查單','我的下單','下單狀態'):return '查單',''
     if short in ('停止下單','緊急停止','停止交易','暫停下單'):return '停止下單',''
     if short in ('恢復下單','恢復交易'):return '恢復下單',''
+    if short in ('恢復買進','解除風控'):return '恢復買進',''
     if short in ('交易狀態','下單開關'):return '交易狀態',''
     found=re.fullmatch(r'取消(?:下單)?([0-9a-fA-F]{8,20})',short)
     if found:return '取消下單',found[1].lower()
@@ -170,7 +171,7 @@ def kill_command(user, command, sent_at=None, *, require_stamp=False):
         mode = '正式下單' if live_orders_on() else '測試階段（只儲存條件）'
         when = event.get('at') if isinstance(event, dict) and isinstance(event.get('at'), str) else ''
         state = '已停止：不送新的買單與賣單，撤單照常' if on else '運作中'
-        return f"下單開關：{state}{f'（{when} 設定）' if when else ''}\n模式：{mode}"
+        return f"下單開關：{state}{f'（{when} 設定）' if when else ''}\n模式：{mode}\n進場風控：{entry_risk_text(user)}"
     if command not in ('停止下單', '恢復下單'):
         return '目前沒有開放下單。'
     stop = command == '停止下單'
@@ -213,12 +214,96 @@ def _stamp_text(stamp):
     return datetime.fromtimestamp(stamp / 1000, ZoneInfo('Asia/Taipei')).strftime('%m/%d %H:%M:%S')
 
 
+def entry_risk_text(owner):
+    """One line for 「交易狀態」: whether the entry-risk rules pause new buys right now."""
+    import os
+    from app.db import get
+    from app.services.freshness import local_now as now
+    from app.trading import live_entry_gate as eg
+    from app.trading import live_ledger as ledger
+    try:
+        problem, intents, orders = ledger.snapshot()
+        if problem:
+            raise RuntimeError(problem)
+        verdict = eg.decide(list(intents.values()), orders, owner, now().date(),
+                            eg.read_reset(get(eg.RESET_KEY, None), os.getenv('TRADE_SIGNING_KEY', '')))
+    except Exception:
+        return '讀不到（系統讀不到時不送新買單）'
+    if not verdict['blocked']:
+        return '正常'
+    why = '、'.join(eg.TEXT.get(r, r) for r in verdict['reasons'])
+    return f"暫停新買單（{why}）" + ('，傳「恢復買進」可恢復' if set(verdict['reasons']) <= eg.RESETTABLE else '')
+
+
+def entry_reset_command(user, sent_at=None):
+    """Owner-only 「恢復買進」: lift an entry-risk pause (drawdown / losing run) by storing a
+    signed reset record. Never lifts a pause caused by an unreadable or anomalous ledger, or
+    by unsettled orders: those clear by themselves once the books are whole."""
+    import os
+    import time
+    if not _is_owner(user):
+        return '目前沒有開放下單。'
+    if not (type(sent_at) is int and sent_at > 0):
+        # Without LINE's event time a delayed copy could undo a newer command.
+        return '無法確認這個指令的送出時間，沒有恢復。請再傳一次「恢復買進」。'
+    from app.db import get, update_locked
+    from app.services.freshness import local_now as now
+    from app.trading import live_entry_gate as eg
+    from app.trading import live_ledger as ledger
+    key = os.getenv('TRADE_SIGNING_KEY', '')
+    owner = user
+    today = now().date()
+
+    def verdict():
+        problem, intents, orders = ledger.snapshot()
+        if problem:
+            return {'blocked': True, 'reasons': ['unavailable']}
+        return eg.decide(list(intents.values()), orders, owner, today, eg.read_reset(get(eg.RESET_KEY, None), key))
+    try:
+        if len(key) < 32:
+            raise RuntimeError('no key')
+        before = verdict()
+    except Exception:
+        return '讀不到下單紀錄，沒有恢復。請稍後再試，或傳「交易狀態」確認。'
+    if not before['blocked']:
+        return '目前沒有被進場風控暫停，不需要恢復。'
+    stuck = [r for r in before['reasons'] if r not in eg.RESETTABLE]
+    if stuck:
+        why = '、'.join(eg.TEXT.get(r, r) for r in stuck)
+        return (f'沒有恢復：目前暫停的原因包含「{why}」，這種情況不能用 LINE 恢復，'
+                '帳務恢復正常後會自動解除。請到元大 App 確認並通知維護。')
+    through = before.get('reset_through')
+    if through is None or through > today.isoformat():
+        return '無法確定要從哪一天重新計算，沒有恢復。請通知維護。'
+    record = eg.sign_reset(key, through, sent_at, now().strftime('%Y-%m-%d %H:%M'))
+
+    def decide(last):
+        last_ts = last.get('line_ts') if isinstance(last, dict) else None
+        if eg.read_reset(last, key) not in (None, '') and type(last_ts) is int and last_ts >= sent_at:
+            return None, 'older'  # A newer (or this same) 「恢復買進」 is already stored.
+        return {eg.RESET_KEY: record}, 'written'
+    try:
+        if update_locked(eg.RESET_KEY, decide, timeout_seconds=eg.RESET_WRITE_SECONDS) == 'older':
+            return '這個指令比已記錄的「恢復買進」還早或相同，已忽略。'
+        after = verdict()
+    except Exception:
+        return '無法確認是否已恢復買進。請傳「交易狀態」確認。'
+    if after['blocked']:
+        why = '、'.join(eg.TEXT.get(r, r) for r in after['reasons'])
+        return f'已記錄恢復，但目前仍然暫停：{why}。'
+    return (f'已恢復買進（{_stamp_text(sent_at)} 的指令）：{through} 以前的已實現損益不再計入回撤與連虧。'
+            '被暫停的買單如果買進規則還允許，下一輪就可能送出；不要的話請傳「取消 編號」。')
+
+
 def kill_replay(user, text, sent_at, response):
     """A stored stop/resume reply that is sent again later (LINE reply retry): if a newer
     command has changed the switch since, say so instead of repeating a stale success."""
     command, _ = parse(text or '')
     if command == '交易狀態' and _is_owner(user) and isinstance(response, dict):
         return {**response, 'text': kill_command(user, '交易狀態')}  # A status is read again, never replayed.
+    if (command == '恢復買進' and _is_owner(user) and isinstance(response, dict)
+            and str(response.get('text', '')).startswith('已恢復買進')):
+        return {**response, 'text': '這是先前「恢復買進」指令的回覆，之後狀態可能已變更，請傳「交易狀態」確認進場風控。'}
     if (command not in ('停止下單', '恢復下單') or not _is_owner(user) or not isinstance(response, dict)
             or not str(response.get('text', '')).startswith(('已停止下單', '已恢復下單'))):
         return response  # Only a stored success can go stale; other replies stay as they were.
@@ -270,6 +355,8 @@ def handle(user,text):
         return order_command(user,command,arg)
     if command in ('停止下單','恢復下單','交易狀態'):
         return kill_command(user,command)
+    if command=='恢復買進':
+        return entry_reset_command(user)
     personal=can_use_personal(user)
     if command in PRIVATE and not personal:return login_help()
     if command in ('綁定','個人設定','修改密碼','歷史資料'):
@@ -388,6 +475,8 @@ def respond(user,text,sent_at=None):
     if command=='功能選單':return menu()
     if command in ('停止下單','恢復下單'):  # Needs the event time to keep commands in order.
         return {'type':'text','text':kill_command(user,command,sent_at,require_stamp=True),'quickReply':quick_reply()}
+    if command=='恢復買進':
+        return {'type':'text','text':entry_reset_command(user,sent_at),'quickReply':quick_reply()}
     try:result=handle(user,text)
     except ValueError as e:result=str(e)
     return {'type':'text','text':result[:4900],'quickReply':quick_reply()}

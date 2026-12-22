@@ -214,6 +214,9 @@ def run(env=None, *, session_factory=ys.SparkSession, clock=time.time, sleep=tim
                                                if held else {'status': 'unavailable', 'reason': 'no_lease'})
             except Exception:
                 result['entry_risk_shadow'] = {'status': 'unavailable', 'reason': 'error'}
+        if executor is not None:
+            # Enforced entry-risk gate (codes only): not_evaluated when no buy came up this run.
+            result['entry_risk'] = dict(getattr(executor, 'entry_risk', None) or {'status': 'not_evaluated'})
         if executor is not None and hasattr(executor, 'release'):
             try:
                 executor.release()
