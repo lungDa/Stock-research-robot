@@ -169,7 +169,7 @@ GitHub 高頻排程常被延遲或丟棄，所以每次觸發都盡量多跑幾�
 
 ### 分支與正式密鑰
 
-會寫正式資料庫的一般工作，在分支上手動執行時預設拿不到 `DATABASE_URL`，必須勾選 `allow_production_db`；LINE 推播權杖只在 `main` 提供。`FINMIND_TOKEN`、`SEC_USER_AGENT`、`USER_TOKENS_JSON` 沒有這層限制，用到它們的工作在分支上執行也拿得到。下單與元大相關工作只能在 `main` 執行。拿密鑰的 job 第一步會精確比對分支名稱，擋下 `Main` 這類大小寫變體。
+正式資料庫 `DATABASE_URL` 與 LINE 推播權杖只在 `main` 提供，分支上手動執行一律拿不到（分支 run 會直接停止，不會退回 SQLite）。資料類修正要合併後在 `main` 上確認。`FINMIND_TOKEN`、`SEC_USER_AGENT`、`USER_TOKENS_JSON` 沒有這層限制，用到它們的工作在分支上執行也拿得到。下單與元大相關工作只能在 `main` 執行。拿密鑰的 job 第一步會精確比對分支名稱，擋下 `Main` 這類大小寫變體。
 
 ## 續補健康燈號
 

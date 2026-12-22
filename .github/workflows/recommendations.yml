@@ -19,10 +19,6 @@ on:
     branches: [main]
   workflow_dispatch:
     inputs:
-      allow_production_db:
-        description: 'Branch runs only: use the production database (LINE stays off outside main)'
-        type: boolean
-        default: false
       slot:
         description: 'auto = due reports; morning = previous session close; evening = today close'
         type: choice
@@ -51,9 +47,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 27
     env:
-      DATABASE_URL: ${{ (github.ref == 'refs/heads/main' || inputs.allow_production_db == true) && secrets.DATABASE_URL || '' }}
+      DATABASE_URL: ${{ github.ref == 'refs/heads/main' && secrets.DATABASE_URL || '' }}
       PRODUCTION_DB_REQUIRED: 'true'
-      ALLOW_PRODUCTION_DB: ${{ inputs.allow_production_db == true && 'true' || '' }}
       USER_TOKENS_JSON: ${{ secrets.USER_TOKENS_JSON }}
       LINE_CHANNEL_ACCESS_TOKEN: ${{ github.ref == 'refs/heads/main' && secrets.LINE_CHANNEL_ACCESS_TOKEN || '' }}
       PUBLIC_APP_URL: ${{ vars.PUBLIC_APP_URL || secrets.PUBLIC_APP_URL }}

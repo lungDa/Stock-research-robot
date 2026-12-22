@@ -7,9 +7,9 @@ url=settings.database_url.replace('postgres://','postgresql+psycopg://',1)
 if url.startswith('postgresql://'): url=url.replace('postgresql://','postgresql+psycopg://',1)
 if __import__('os').environ.get('PRODUCTION_DB_REQUIRED') == 'true' and not url.startswith('postgresql'):
     # Set by every workflow that reads the production DATABASE_URL. Outside main that secret is
-    # withheld unless allow_production_db is ticked; stop here instead of silently using SQLite,
+    # withheld; stop here instead of silently using SQLite,
     # which would make a branch run look like a passing check (fixed text only: public logs).
-    raise RuntimeError('production database not provided to this run (branch run without allow_production_db)')
+    raise RuntimeError('production database not provided to this run (production database is main only)')
 if url.startswith('sqlite'):
     # hide_parameters keeps bound values (user ids, message text) out of tracebacks in public CI logs.
     engine = create_engine(url, pool_pre_ping=True, hide_parameters=True, connect_args={'check_same_thread': False})

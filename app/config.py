@@ -10,15 +10,14 @@ def main_only_secrets(env=os.environ):
     GitHub compares expression strings case-insensitively, so the workflows' own
     `github.ref == 'refs/heads/main'` also lets a branch named "Main" through. Jobs that get
     production secrets set PRODUCTION_DB_REQUIRED (or MAIN_ONLY_SECRETS); here GITHUB_REF is
-    compared exactly. The LINE token never survives off main; the database URL only with the
-    explicit allow_production_db input (ALLOW_PRODUCTION_DB), as in the workflows. Without a URL,
-    app.db then stops the run instead of using SQLite."""
+    compared exactly. Neither the LINE token nor the database URL survives off main (2026-12-22
+    BOSS removed the allow_production_db exception). Without a URL, app.db then stops the run
+    instead of using SQLite."""
     guarded = env.get('PRODUCTION_DB_REQUIRED') == 'true' or env.get('MAIN_ONLY_SECRETS') == 'true'
     if not guarded or env.get('GITHUB_ACTIONS') != 'true' or env.get('GITHUB_REF') == 'refs/heads/main':
         return
     env.pop('LINE_CHANNEL_ACCESS_TOKEN', None)
-    if env.get('ALLOW_PRODUCTION_DB') != 'true':
-        env.pop('DATABASE_URL', None)
+    env.pop('DATABASE_URL', None)
 
 
 main_only_secrets()
