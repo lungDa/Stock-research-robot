@@ -1455,7 +1455,7 @@ def test_cancel_goes_out_even_when_this_executor_does_not_know_the_rule(monkeypa
     ex = make(broker, notices=notices)
     run(ex, at(DAY1, 9, 0, 5))
     assert ledger.request_cancel('i' * 20, OWNER) == 'cancel_requested'
-    monkeypatch.setattr(lx, 'BUY_RULES', frozenset())  # e.g. rolled back to a version without this rule
+    monkeypatch.setattr('app.trading.live_calculations.BUY_RULES', frozenset())  # e.g. rolled back to a version without this rule
     run(ex, at(DAY1, 9, 10), mono=at(DAY1, 9, 10).timestamp() + 100)
     assert broker.sent[-1].action == 'cancel'
     close(ex, DAY1)
