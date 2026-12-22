@@ -1766,6 +1766,7 @@ def test_report_matching_moved_unchanged():
     assert lx.ODD_APCODES is lm.ODD_APCODES
     tree = ast.parse(Path(lm.__file__).read_text(encoding='utf-8'))
     imported = {n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)}
+    imported |= {a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
     assert imported == {'decimal', 'app.trading.live_calculations'}   # No ledger, SDK or I/O.
     order = SimpleNamespace(symbol='2330', side='buy', board='odd', price='50.00', shares=10)
     item = {'CompanyNo': '2330', 'MarketNo': '5', 'Account': 'A1', 'OrderType': '0', 'BS': 'B',
