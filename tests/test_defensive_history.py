@@ -151,9 +151,14 @@ def test_repeated_contract_failure_backs_off_and_names_the_check(monkeypatch, st
 
 def test_network_failure_keeps_the_hourly_retry(monkeypatch, stored_calendar):
     import requests
+    import time
     monkeypatch.setenv('FINMIND_TOKEN', 'fixture')
     monkeypatch.setattr(history, 'local_now', lambda: datetime(2025, 1, 6, 19, tzinfo=TAIPEI))
     monkeypatch.setattr(history, 'fetch_json', Mock(side_effect=requests.Timeout()))
+    key = history.STAGING + '1213.TW:' + history.DATASET
+    put(key, {'contract_failures': 2})
     row = history.run(['1213.TW'])['symbols']['1213.TW']
-    state = get(history.STAGING + '1213.TW:' + history.DATASET)
-    assert row['error_code'] == 'timeout' and 'repeats' not in row and state['contract_failures'] == 0
+    state = get(key)
+    assert row['error_code'] == 'timeout' and 'repeats' not in row
+    assert state['contract_failures'] == 2  # Kept: a later contract failure still waits 24 h.
+    assert round((state['next_attempt'] - time.time()) / 3600) == 1

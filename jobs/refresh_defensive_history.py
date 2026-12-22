@@ -257,15 +257,17 @@ def run(symbols):
                     # A response that fails the same check again will keep failing: back off
                     # 1 h, 6 h, 24 h, then 72 h so one symbol does not spend the daily FinMind
                     # slots every run. Network/HTTP errors keep the hourly retry.
-                    repeats = int(state.get('contract_failures', 0) or 0) + 1 if detail['error_code'] == 'contract' else 0
-                    wait = (3600, 6 * 3600, 24 * 3600, 72 * 3600)[min(repeats, 4) - 1] if repeats else 3600
+                    # The count survives network errors in between and resets only on success.
+                    contract = detail['error_code'] == 'contract'
+                    repeats = int(state.get('contract_failures', 0) or 0) + (1 if contract else 0)
+                    wait = (3600, 6 * 3600, 24 * 3600, 72 * 3600)[min(repeats, 4) - 1] if contract else 3600
                     put(keys[feed], {**state,'next_attempt':stamp+wait,'last_failure':detail,
                                      'contract_failures':repeats,
                                      **({'catalog_contract':CATALOG_CONTRACT} if feed in CATALOG_FEEDS else {})})
                     if detail['error_code'] in ('http_401', 'http_403', 'http_429'):
                         put('annual:source:finmind', {'next_attempt':stamp+86400})
                     results[symbol] = {'state':'failed','feed':feed,**detail,
-                                       **({'repeats':repeats} if repeats else {})}
+                                       **({'repeats':repeats} if contract else {})}
                     continue
             try:
                 history = assemble(symbol, start, end, states, read)
