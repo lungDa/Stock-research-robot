@@ -131,7 +131,7 @@ def _close_slippage_bps(side, close, avg):
     return diff / close * 10000
 
 
-def build_live_performance(intents, orders, *, owner, sectors=None, closes=None):
+def build_live_performance(intents, orders, *, owner, sectors=None, closes=None, events_after=None):
     """intents: rows with id, owner, payload (JSON), state; orders: rows of live_orders.
 
     Every intent is validated and its book rebuilt first; only a fully valid intent
@@ -139,7 +139,10 @@ def build_live_performance(intents, orders, *, owner, sectors=None, closes=None)
     of the report still stands.
 
     closes: {(market, "YYYY-MM-DD"): {code: Decimal close}} official session closes, used
-    only to pair each settled fill with its session close (see _close_slippage_bps)."""
+    only to pair each settled fill with its session close (see _close_slippage_bps).
+
+    events_after: "YYYY-MM-DD" or None. realized_events then counts only sessions after that
+    day (the owner's entry-risk reset); every other figure is unchanged."""
     sectors = sectors or {}
     closes = closes or {}
     mine = {}
@@ -195,7 +198,8 @@ def build_live_performance(intents, orders, *, owner, sectors=None, closes=None)
                 else:
                     unpaired[o.side] += 1
         stamp_events = [RealizedEvent(_session_close(day), pnl, intent_id) for day, pnl in book["events"]]
-        realized.extend(stamp_events)
+        realized.extend(e for e, (day, _) in zip(stamp_events, book["events"])
+                        if events_after is None or day > events_after)
         open_orders = [o for o in rows if o.state in OPEN_STATES]
         if open_orders or row.state == "frozen":
             unsettled.append(intent_id[:8])

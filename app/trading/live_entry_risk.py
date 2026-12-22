@@ -36,6 +36,7 @@ def evaluate(report, policy=EntryRiskPolicy()):
         reasons.append("losing_sessions")
     # Intents with ledger anomalies are left out of the figures: say the verdict is partial.
     return {"status": "partial" if report["anomalies"] else "ok", "mode": "shadow",
+            "basis": "all_history_current_values",  # The enforced gate: worst point since the last reset.
             "would_block_buys": bool(reasons), "reasons": reasons, "anomalies": len(report["anomalies"])}
 
 

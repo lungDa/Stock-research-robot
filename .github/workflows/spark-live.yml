@@ -67,6 +67,9 @@ jobs:
           SPARK_MAX_SELL_NOTIONAL_PER_ORDER: ${{ vars.SPARK_MAX_SELL_NOTIONAL_PER_ORDER }}
           SPARK_MAX_SELL_ORDERS_PER_DAY: ${{ vars.SPARK_MAX_SELL_ORDERS_PER_DAY }}
           SPARK_MAX_SELL_NOTIONAL_PER_DAY: ${{ vars.SPARK_MAX_SELL_NOTIONAL_PER_DAY }}
+          # Entry-risk gate for new buys: unset/empty = enforced; set the variable to false only
+          # as an emergency off switch (the shadow verdict is still recorded).
+          TRADE_ENTRY_RISK_ENFORCE: ${{ vars.TRADE_ENTRY_RISK_ENFORCE }}
         run: python -m jobs.spark_live
   next-wake:
     # Separate job without Yuanta credentials: hand over to trade-wake.yml, which
