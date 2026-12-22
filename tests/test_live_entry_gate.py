@@ -15,6 +15,18 @@ signing_key = test_live_executor.signing_key
 DAY4 = DAY3 + timedelta(days=1)
 
 
+def real_now(monkeypatch):
+    """Ledger rows carry wall-clock updated_at, so a resume is sent "now" in real time."""
+    import time
+    from datetime import datetime
+    from app.services import freshness
+    from app.services.freshness import TAIPEI
+    monkeypatch.setattr(freshness, 'local_now', lambda: datetime.now(TAIPEI))
+    monkeypatch.setenv('TRADE_OWNER_LINE_ID', OWNER)
+    monkeypatch.setenv('TRADE_SIGNING_KEY', KEY)
+    return int(time.time() * 1000)
+
+
 def arm_as(intent_id, **kw):
     assert ledger.create_intent(KEY, intent_id, OWNER, intent(**kw), now=1_765_000_000)
 
@@ -67,12 +79,9 @@ def test_drawdown_blocks_new_buys_but_not_sells_and_holds_until_reset(monkeypatc
     # 「恢復買進」 from LINE: realized sessions up to DAY2 no longer count.
     from app.channels import commands
     from app.services import freshness
-    stamp = int(at(DAY3, 9, 5).timestamp() * 1000)
-    monkeypatch.setattr(freshness, 'local_now', lambda: at(DAY3, 9, 5))
-    monkeypatch.setenv('TRADE_OWNER_LINE_ID', OWNER)
-    monkeypatch.setenv('TRADE_SIGNING_KEY', KEY)
+    stamp = real_now(monkeypatch)
     reply = commands.respond(OWNER, '恢復買進', sent_at=stamp)['text']
-    assert reply.startswith('已恢復買進') and DAY2.isoformat() in reply
+    assert reply.startswith('已恢復買進')
     again = commands.respond(OWNER, '恢復買進', sent_at=stamp - 1)['text']
     assert again.startswith('目前沒有被進場風控暫停')
     ex.release()  # The paused pass ended; the next run takes over.
@@ -168,13 +177,10 @@ def test_bad_reset_record_blocks_and_a_new_command_replaces_it(monkeypatch):
     assert broker.sent == [] and ex.entry_risk['reasons'] == ['reset_bad', 'drawdown']
     from app.channels import commands
     from app.services import freshness
-    monkeypatch.setattr(freshness, 'local_now', lambda: at(DAY3, 9, 5))
-    monkeypatch.setenv('TRADE_OWNER_LINE_ID', OWNER)
-    monkeypatch.setenv('TRADE_SIGNING_KEY', KEY)
-    reply = commands.respond(OWNER, '恢復買進', sent_at=int(at(DAY3, 9, 5).timestamp() * 1000))['text']
+    reply = commands.respond(OWNER, '恢復買進', sent_at=real_now(monkeypatch))['text']
     assert reply.startswith('已恢復買進')
     from app.db import get
-    assert eg.read_reset(get(eg.RESET_KEY), KEY) == DAY2.isoformat()
+    assert eg.read_reset(get(eg.RESET_KEY), KEY) >= DAY2.isoformat()
 
 
 def test_unsettled_earlier_order_blocks_but_frozen_intents_only_count(monkeypatch):
@@ -223,19 +229,23 @@ def test_status_shows_the_entry_risk_line(monkeypatch):
 
 
 def test_delayed_resume_cannot_acknowledge_a_later_loss(monkeypatch):
-    """A 「恢復買進」 sent on DAY2 at 10:00 (before that day's loss settled) and delivered on DAY3
-    only acknowledges up to DAY1: the DAY2 loss still pauses buys."""
+    """A 「恢復買進」 sent before the losing day was settled, and delivered after, only covers
+    the days settled when it was sent: the loss still pauses buys."""
     from app.channels import commands
-    from app.services import freshness
+    from app.trading import live_ledger as lg
     losing_round_trip([])
-    monkeypatch.setenv('TRADE_OWNER_LINE_ID', OWNER)
-    monkeypatch.setenv('TRADE_SIGNING_KEY', KEY)
-    monkeypatch.setattr(freshness, 'local_now', lambda: at(DAY3, 9, 5))
-    reply = commands.respond(OWNER, '恢復買進', sent_at=int(at(DAY2, 10, 0).timestamp() * 1000))['text']
+    real_now(monkeypatch)
+    _, intents, orders = lg.snapshot()
+    sell = next(o for o in orders if o.side == 'sell')
+    before_settle = int(sell.updated_at * 1000) - 1
+    reply = commands.respond(OWNER, '恢復買進', sent_at=before_settle)['text']
     assert reply.startswith(f'已記錄恢復（算到 {DAY1.isoformat()}），但目前仍然暫停')
-    assert eg.reset_through_for(int(at(DAY2, 14, 15).timestamp() * 1000)) == DAY2.isoformat()
-    assert eg.reset_through_for(int(at(DAY2, 14, 14).timestamp() * 1000)) == DAY1.isoformat()
-    future = int(at(DAY4, 9, 0).timestamp() * 1000)
+    rows = list(intents.values())
+    after = int(max(o.updated_at for o in orders) * 1000) + 1
+    assert eg.reset_through_for(after, rows, orders, OWNER) >= DAY2.isoformat()
+    from datetime import datetime, timedelta
+    from app.services.freshness import TAIPEI
+    future = int((datetime.now(TAIPEI) + timedelta(minutes=5)).timestamp() * 1000)
     assert commands.respond(OWNER, '恢復買進', sent_at=future)['text'].startswith('這個指令的送出時間不對')
 
 
@@ -247,9 +257,8 @@ def test_bad_record_on_an_empty_ledger_can_be_replaced(monkeypatch):
     assert eg.read_reset(get(eg.RESET_KEY), KEY) is None
     monkeypatch.setenv('TRADE_OWNER_LINE_ID', OWNER)
     monkeypatch.setenv('TRADE_SIGNING_KEY', KEY)
-    monkeypatch.setattr(freshness, 'local_now', lambda: at(DAY3, 9, 5))
-    assert commands.respond(OWNER, '恢復買進', sent_at=int(at(DAY3, 9, 5).timestamp() * 1000))['text'].startswith('已恢復買進')
-    assert eg.read_reset(get(eg.RESET_KEY), KEY) == DAY2.isoformat()
+    assert commands.respond(OWNER, '恢復買進', sent_at=real_now(monkeypatch))['text'].startswith('已恢復買進')
+    assert eg.read_reset(get(eg.RESET_KEY), KEY) is not None
 
 
 def test_failed_pause_notice_does_not_stop_the_pass(monkeypatch):

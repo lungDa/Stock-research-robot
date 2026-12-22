@@ -136,7 +136,8 @@ class Executor:
         from app.trading.live_entry_gate import enforce_setting
         self.entry_enforced, self.entry_setting_valid = enforce_setting(env)
         self._entry_gate = None                 # This pass's verdict, decided at the first buy.
-        self.entry_risk = {"status": "not_evaluated"}  # Last verdict, codes only (spark-live result).
+        self.entry_risk = {"status": "not_evaluated", "enforced": self.entry_enforced,  # Codes only
+                           "setting_valid": self.entry_setting_valid}                # (spark-live result).
 
     # -- helpers ---------------------------------------------------------
     def hold_lease(self):

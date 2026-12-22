@@ -30,7 +30,6 @@ RESET_KEY = "trade:entry_reset"
 OPEN_STATES = ("submitting", "accepted", "unknown")
 ISO_DAY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 HEX64 = re.compile(r"[0-9a-f]{64}")
-SETTLED_BY = (14, 15)  # A session's fills are settled by 14:15 Taipei (live_executor.SETTLE_BY).
 RESETTABLE = frozenset({"drawdown", "losing_sessions", "reset_bad"})
 RESET_WRITE_SECONDS = 10
 
@@ -102,14 +101,24 @@ def decide(intents, orders, owner, today, reset, policy=EntryRiskPolicy()):
             "frozen_open_orders": sum(1 for o in earlier_open if state[o.intent_id] == "frozen")}
 
 
-def reset_through_for(sent_at_ms):
-    """The last session a 「恢復買進」 sent at this LINE time can acknowledge: that day once its
-    settlement is over (14:15 Taipei), else the day before. A delayed copy of the command can
-    therefore never acknowledge a loss settled after it was sent."""
-    from datetime import datetime, time as dt_time, timedelta
+def reset_through_for(sent_at_ms, intents, orders, owner):
+    """The last session a 「恢復買進」 sent at this LINE time may acknowledge: the day it was
+    sent, moved back before any session that had an order still open, or settled (closed)
+    only after the command was sent. A delayed copy of the command can therefore never
+    acknowledge a loss that was settled after it was sent. Orders of frozen intents are left
+    out, as in decide()."""
+    from datetime import date, datetime, timedelta
     from app.services.freshness import TAIPEI
-    sent = datetime.fromtimestamp(sent_at_ms / 1000, TAIPEI)
-    day = sent.date() if sent.time() >= dt_time(*SETTLED_BY) else sent.date() - timedelta(days=1)
+    day = datetime.fromtimestamp(sent_at_ms / 1000, TAIPEI).date()
+    state = {row.id: row.state for row in intents if row.owner == owner}
+    for o in orders:
+        if o.intent_id not in state or state[o.intent_id] == "frozen" or not isinstance(o.trade_date, str) \
+                or not ISO_DAY.fullmatch(o.trade_date) or o.state == "rejected":
+            continue
+        traded = date.fromisoformat(o.trade_date)
+        late = o.state != "closed" or not isinstance(o.updated_at, (int, float)) or o.updated_at * 1000 > sent_at_ms
+        if traded <= day and late:
+            day = traded - timedelta(days=1)
     return day.isoformat()
 
 
