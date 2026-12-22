@@ -58,7 +58,6 @@ ORDER_NO = re.compile(r"[0-9A-Za-z]{5,6}")  # Same rule as the provider's reply 
 LEASE_KEY = "trade:executor"
 LEASE_SECONDS = 120
 CONFIRMED = frozenset({"regular_qty_unit_lots"})  # Yuanta sample: APCode 0 OrderQty in lots.
-ODD_APCODES = (4, 99)          # 盤中零股 is reported as 4 or 99
 DAY_LIMIT_CODES = ("over_orders_per_day", "over_notional_per_day")  # Tomorrow is a new day.
 TERMINAL_STATUS = (10, 24, 25, 30)  # failed, expired, price-stabilisation expired, cancelled
 FINAL = frozenset(ledger.FINAL_STATES)
@@ -83,6 +82,8 @@ class Halt(Exception):
     """This executor must stop sending (lease lost)."""
 
 
+from app.trading import live_matching
+from app.trading.live_matching import ODD_APCODES  # noqa: F401  (re-exported: old import path)
 from app.trading.live_calculations import (  # noqa: F401  (re-exported: old import paths)
     _dec,
     _int,
@@ -919,39 +920,11 @@ class Executor:
     @staticmethod
     def trade_mismatch(order, trade, account, market=""):
         """A trade row that does not belong to this order exactly (any field) stops settlement."""
-        price = _dec(trade.get("OPrice"))
-        return (str(trade.get("CompanyNo") or "").strip() != order.symbol
-                or not market_ok(trade.get("MarketNo"), market)
-                or str(trade.get("Account") or "").strip().upper() != account
-                or str(trade.get("BS") or "").strip() != ("B" if order.side == "buy" else "S")
-                or _int(trade.get("OrderType")) != 0
-                or price is None or abs(price - Decimal(order.price)) > Decimal("0.0001"))
+        return live_matching.trade_mismatch(order, trade, account, market)
 
     @staticmethod
     def mismatch(order, item, account="", market=""):
-        if str(item.get("CompanyNo") or "").strip() != order.symbol:
-            return "symbol"
-        if not market_ok(item.get("MarketNo"), market):
-            return "market"
-        if str(item.get("Account") or "").strip().upper() != account:
-            return "account"
-        if _int(item.get("OrderType")) != 0:  # 0 = 現貨 (cash), never margin
-            return "order_type"
-        if str(item.get("BS") or "").strip() != ("B" if order.side == "buy" else "S"):
-            return "side"
-        apcode = _int(item.get("APCode"))
-        if (order.board == "regular" and apcode != 0) or (order.board == "odd" and apcode not in ODD_APCODES):
-            return "board"
-        price = _dec(item.get("Price"))
-        if price is None or abs(price - Decimal(order.price)) > Decimal("0.0001"):
-            return "price"
-        # Reports count shares (Yuanta: 5 lots reported as 5000). Anything else stops here.
-        if _int(item.get("OR_QTY")) != order.shares:
-            return "quantity"
-        filled = _int(item.get("OkQty"))
-        if filled is None or filled < 0 or filled > order.shares:
-            return "overfill"
-        return ""
+        return live_matching.mismatch(order, item, account, market)
 
     def close_day(self, today, late=False):
         """Settle today once final reports cover every order. Safe to run any number of times.
