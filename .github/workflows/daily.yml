@@ -80,8 +80,12 @@ jobs:
         # Best-effort backfill: a source timeout must not skip the scan or LINE digest.
         continue-on-error: true
         env:
+          # 2026-12-21: 20 symbol-months pending but only 3 fetched per run (24 s budget, ~8 s each).
+          # Fetch budget 45 s + rebuilds 45 s stays inside the 2-minute step (and the lease).
+          HISTORY_SECONDS: '45'
+          HISTORY_MAX_REQUESTS: '8'
           # Moving-average rebuilds read only the database; 2026-12-21 left 4-6 pending for days.
-          HISTORY_REBUILD_EXTRA: '60'
+          HISTORY_REBUILD_EXTRA: '45'
         run: |
           python -m jobs.maintenance_guard
           python -m jobs.refresh_history

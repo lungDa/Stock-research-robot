@@ -126,7 +126,8 @@ def run():
     init_db()
     started=time.monotonic()   # The whole run, reads included, shares one budget.
     def late(extra=0):return time.monotonic()-started>SECONDS+extra
-    with leased('history:worker',90) as owned:
+    # Longer than the whole run (reads, fetches, rebuilds), so a second worker cannot overlap it.
+    with leased('history:worker',max(90,int(SECONDS+REBUILD_EXTRA)+30)) as owned:
         if not owned:return {'state':'busy'}
         from app.services.data_queue import requested
         from app.services.accounts import member_users

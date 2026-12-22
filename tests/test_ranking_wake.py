@@ -35,6 +35,8 @@ class Fake:
         self.run_done = False      # What GitHub says about a dispatched run.
         self.daily_ran = True      # What GitHub says about today's daily.yml runs (True/False/None).
         self.daily_asked = []
+        self.intraday_ran = True
+        self.intraday_asked = []
 
     def clock(self):
         return self.t
@@ -91,7 +93,12 @@ class Fake:
     def run(self):
         return rw.run({}, clock=self.clock, sleep=self.sleep, session=self.session, read=self.read,
                       write=self.write, send=self.send, finished_run=self.finished_run, reserve=self.reserve,
-                      used=self.used, claim=self.claim, daily_since=self.daily_since)
+                      used=self.used, claim=self.claim, daily_since=self.daily_since,
+                      intraday_since=self.intraday_since)
+
+    def intraday_since(self, since, env):
+        self.intraday_asked.append((self.now().strftime('%H:%M:%S'), since))
+        return self.intraday_ran
 
     def daily_since(self, since, env):
         self.daily_asked.append((self.now().strftime('%H:%M:%S'), since))
@@ -532,3 +539,49 @@ def test_daily_dispatch_failure_does_not_touch_the_ranking():
     assert fake.workers() == [('19:30:00', 'evening')]
     assert runs[-1]['state'] == 'done_for_today'
     assert any(r.get('daily') == 'dispatch_error' for r in runs)
+
+
+def test_starts_spark_intraday_at_1350_when_its_cron_has_not_run():
+    fake = Fake(at(12, 10))
+    fake.on_send = succeed
+    fake.intraday_ran = False
+    morning_done(fake)
+    runs = fake.chain()
+    sent = [s for s in fake.sent if s[1] == 'spark-intraday.yml']
+    assert sent == [('13:50:00', 'spark-intraday.yml', None)]
+    assert fake.intraday_asked[0] == ('13:50:00', at(13, 45).timestamp())
+    assert any(r.get('intraday') == 'dispatched' for r in runs)
+
+
+@pytest.mark.parametrize('ran,outcome', [(True, 'already'), (None, 'unknown')])
+def test_leaves_spark_intraday_alone_when_it_ran_or_github_is_unreadable(ran, outcome):
+    fake = Fake(at(12, 10))
+    fake.on_send = succeed
+    fake.intraday_ran = ran
+    morning_done(fake)
+    runs = fake.chain()
+    assert not [s for s in fake.sent if s[1] == 'spark-intraday.yml']
+    assert any(r.get('intraday') == outcome for r in runs)
+
+
+def test_spark_intraday_check_never_from_1430():
+    fake = Fake(at(14, 41))
+    fake.on_send = succeed
+    fake.intraday_ran = False
+    morning_done(fake)
+    fake.chain()
+    assert fake.intraday_asked == [] and not [s for s in fake.sent if s[1] == 'spark-intraday.yml']
+
+
+def test_spark_intraday_not_started_when_the_github_read_ends_after_1430():
+    fake = Fake(at(14, 29, 50))
+    fake.on_send = succeed
+    morning_done(fake)
+
+    def slow(since, env):
+        fake.t += 30          # The read itself takes 30 s and ends at 14:30:20.
+        return False
+    fake.intraday_since = slow
+    runs = fake.chain()
+    assert not [s for s in fake.sent if s[1] == 'spark-intraday.yml']
+    assert any(r.get('intraday') == 'too_late' for r in runs)

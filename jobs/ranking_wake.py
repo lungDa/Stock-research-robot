@@ -59,6 +59,13 @@ DAILY = 'daily.yml'
 DAILY_SINCE = clock_time(18, 0)
 DAILY_AT = clock_time(18, 20)
 DAILY_LAST = clock_time(19, 5)
+# spark-intraday.yml's 13:50 cron fired 8+ hours late (2026-12-18..22), so the same session's
+# 1-minute bars were fetched at night or not at all. Same pattern as Daily: once at INTRADAY_AT on
+# session days, unless a run since INTRADAY_SINCE already got past its skip condition.
+INTRADAY = 'spark-intraday.yml'
+INTRADAY_SINCE = clock_time(13, 45)
+INTRADAY_AT = clock_time(13, 50)
+INTRADAY_LAST = clock_time(14, 30)
 OK_STATES = frozenset({'too_early', 'too_late', 'closed', 'done_for_today', 'relayed'})
 
 
@@ -122,22 +129,33 @@ def run_finished(run_id, env):  # pragma: no cover - calls GitHub
 def daily_ran_since(since, env):  # pragma: no cover - calls GitHub
     """True when daily.yml has a run created at or after ``since`` (epoch seconds) that was not
     cancelled, False when it has none, None when GitHub cannot be read."""
+    return workflow_ran_since(DAILY, since, env, ignore=('cancelled',))
+
+
+def intraday_ran_since(since, env):  # pragma: no cover - calls GitHub
+    """Like daily_ran_since for spark-intraday.yml. Its workflow_run wake-ups from unscheduled runs
+    end as skipped and fetch nothing, so those do not count either."""
+    return workflow_ran_since(INTRADAY, since, env, ignore=('cancelled', 'skipped'))
+
+
+def workflow_ran_since(workflow, since, env, ignore):  # pragma: no cover - calls GitHub
     import requests
     try:
         repo, headers = _github(env)
         stamp = datetime.fromtimestamp(since, TAIPEI).astimezone(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
-        reply = requests.get(f'https://api.github.com/repos/{repo}/actions/workflows/{DAILY}/runs',
+        reply = requests.get(f'https://api.github.com/repos/{repo}/actions/workflows/{workflow}/runs',
                              params={'created': '>=' + stamp, 'per_page': 20}, timeout=(5, 15), headers=headers)
         if reply.status_code != 200:
             return None
         runs = reply.json().get('workflow_runs') or []
-        return any(r.get('conclusion') != 'cancelled' for r in runs)
+        return any(r.get('conclusion') not in ignore for r in runs)
     except Exception:
         return None
 
 
 def run(env=None, *, clock=time.time, sleep=time.sleep, session=None, read=None, write=None, send=dispatch,
-        finished_run=run_finished, reserve=None, used=None, claim=None, daily_since=daily_ran_since):
+        finished_run=run_finished, reserve=None, used=None, claim=None, daily_since=daily_ran_since,
+        intraday_since=intraday_ran_since):
     env = os.environ if env is None else env
 
     def now():
@@ -159,7 +177,7 @@ def run(env=None, *, clock=time.time, sleep=time.sleep, session=None, read=None,
     from app.services.ranking_diagnostics import github_completed_key, github_latest_key, slot_complete
 
     started = clock()
-    state = {'relay_failed': False, 'daily': None}
+    state = {'relay_failed': False, 'daily': None, 'intraday': None}
     dispatched, errors = {}, {}
     iso = today.isoformat()
 
@@ -275,24 +293,31 @@ def run(env=None, *, clock=time.time, sleep=time.sleep, session=None, read=None,
         return mark + (RESULT_WAIT if running else RETRY_EVERY)
 
     def result(name, **extra):
-        daily = {'daily': state['daily']} if state['daily'] else {}
+        daily = {k: state[k] for k in ('daily', 'intraday') if state[k]}
         return {'state': name, 'dispatched': dispatched, 'dispatch_errors': errors, **daily, **extra}
 
     daily_at, daily_last = at(DAILY_AT), at(DAILY_LAST)
+    # name -> (workflow, start, last, "ran since" reader, since)
+    kicks = {'daily': (DAILY, daily_at, daily_last, daily_since, at(DAILY_SINCE)),
+             'intraday': (INTRADAY, at(INTRADAY_AT), at(INTRADAY_LAST), intraday_since, at(INTRADAY_SINCE))}
 
-    def start_daily():
-        """Once per run, inside [DAILY_AT, DAILY_LAST): no database access."""
-        ran = daily_since(at(DAILY_SINCE), env)
+    def start_kick(name):
+        """Once per run, inside [start, last): no database access."""
+        workflow, _, last, ran_since, since = kicks[name]
+        ran = ran_since(since, env)
+        if ran is False and clock() >= last:
+            state[name] = 'too_late'   # The read took us past the window: do not start it now.
+            return
         if ran is None:
-            state['daily'] = 'unknown'   # Cannot tell: a second Daily would only cost minutes, but stay quiet.
+            state[name] = 'unknown'   # Cannot tell: a second run would only cost minutes, but stay quiet.
         elif ran:
-            state['daily'] = 'already'
+            state[name] = 'already'
         else:
             try:
-                send(DAILY, None, env)
-                state['daily'] = 'dispatched'
+                send(workflow, None, env)
+                state[name] = 'dispatched'
             except Exception:
-                state['daily'] = 'dispatch_error'
+                state[name] = 'dispatch_error'
 
     def finish():
         begun = [s for s, _ in SLOTS if clock() >= start_of[s] and not closed_today()]
@@ -350,9 +375,6 @@ def run(env=None, *, clock=time.time, sleep=time.sleep, session=None, read=None,
         moment = clock()
         if moment >= day_end:
             return finish()
-        if state['daily'] is None and daily_at <= moment < daily_last:
-            start_daily()
-            continue
         # Evening before morning, like recommend.py's auto mode after 19:30.
         due = [s for s, _ in reversed(SLOTS) if moment >= start_of[s] and not complete(s)]
         open_slots = [s for s in due if moment < retry_until and spent(s) < RETRY_CAP]
@@ -389,9 +411,16 @@ def run(env=None, *, clock=time.time, sleep=time.sleep, session=None, read=None,
             wake.append(min(moment + TICK, day_end))
         if not open_slots and not upcoming and not watching:
             return finish()
+        # Side dispatches (Daily, intraday bars) only once no ranking dispatch is due right now.
+        kick = next((k for k, (_, begin, last, _, _) in kicks.items()
+                     if state[k] is None and begin <= moment < last), None)
+        if kick:
+            start_kick(kick)
+            continue
         target = min(wake + upcoming + [moment + TICK]) if wake or not upcoming else upcoming[0]
-        if state['daily'] is None and moment < daily_at:
-            target = min(target, daily_at)
+        for k, (_, begin, _, _, _) in kicks.items():
+            if state[k] is None and moment < begin:
+                target = min(target, begin)
         handover = None
         if upcoming and upcoming[0] > deadline:
             # A slot this run cannot reach: hand over in time, whatever else is going on.
