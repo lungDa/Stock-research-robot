@@ -889,7 +889,17 @@ Input adapter (added 2026-12-23, before the cohort):
 - Collector dependencies are pinned exactly in `requirements-forward.txt` (Python 3.13,
   installed with `--no-deps`, then `pip check`). A version may change only to restore a broken collection, with the
   same tests passing, and the change is recorded here.
-- Adapter commit: recorded in the next line once committed.
+- Adapter frozen on 2026-12-23 at branch commit `eb8b415e52275139acdafaa6dccf20c43b86589d` (Codex review rounds 1-4,
+  last LGTM; reviews/2026-12-23-daytrader-adapter-r*.log in the project files). A squash merge
+  changes the commit id, so the frozen files are also pinned by content, and
+  `tests/test_forward_registration.py` fails if any of them changes:
+
+  | Frozen file | SHA-256 |
+  | --- | --- |
+  | `scripts/collect_forward_bars.py` | `17f21b9c9d0e3959f34dab49c452236092bd952779fe65d0605c5d2dc9e02ae6` |
+  | `scripts/forward_evidence_inputs.py` | `524054351813814709751da00df4db2ee79f2b83f218c67f5120fa09120227d5` |
+  | `scripts/report_forward_evidence.py` | `e6a747b30997a9604258065256dfbef864c5914d2362473deb2be8fc19960de8` |
+  | `requirements-forward.txt` | `13bc2359df72779a3214b22c6f140820ccd3d13db59c59e5b5c6e616a9b6804f` |
 
 Reading rules (same as v2): `input_blocked` / `evaluation_blocked` = no conclusion;
 `insufficient_oos_coverage` = stop, no extension; `descriptive_report_ready` = compare each stock's
