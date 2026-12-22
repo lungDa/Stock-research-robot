@@ -196,3 +196,35 @@ def test_endless_429s_stop_inside_the_budget(monkeypatch):
     with pytest.raises(health.HealthCheckFailed):
         health.check(health.DEFAULT_URL, sleep=clock.sleep)
     assert clock.t <= health.BUDGET_SECONDS and request.call_count <= health.MAX_ATTEMPTS
+
+
+def test_result_line_is_fixed_json_and_failures_keep_exit_code(monkeypatch, capsys):
+    import json as _json
+    line = health.result_line(True, {'attempts': 3}, 18.42, 'ok')
+    assert _json.loads(line) == {'schema': 1, 'ok': True, 'attempts': 3, 'elapsed_ms': 18420, 'reason': 'ok'}
+    assert health._reason(health.HealthCheckFailed('Render health failed (HTTP 429) after 4 attempt(s)')) == 'http_429'
+    assert health._reason(health.HealthCheckFailed('Render health budget used up')) == 'budget'
+    assert health._reason(health.HealthCheckFailed('Render health failed (timeout or connection error) after 2')) == 'timeout'
+
+
+def test_stats_parse_new_and_old_logs_and_summarize():
+    from scripts import render_health_stats as stats
+    new = 'x\nRENDER_HEALTH_RESULT {"attempts": 4, "elapsed_ms": 95000, "ok": true, "reason": "ok", "schema": 1}\n'
+    old_ok = 'Confirmed Render /health: HTTP 200 and status=ok.\nRender health response time: 1.2s.'
+    old_retry = 'Confirmed Render /health\nresponse time: 40s after 3 attempts.'
+    old_fail = '2026-12-22T02:24:20Z ##[error]Render health failed (HTTP 429) after 4 attempt(s)'
+    assert stats.parse('urllib.error.HTTPError: HTTP Error 429: Too Many Requests')['ok'] is False
+    records = [stats.parse(t) for t in (new, old_ok, old_retry, old_fail, 'nothing here')]
+    assert records[0] == {'ok': True, 'attempts': 4, 'elapsed_ms': 95000, 'reason': 'ok', 'source': 'json'}
+    assert records[1]['attempts'] == 1 and records[2]['attempts'] == 3 and records[3]['ok'] is False
+    assert records[4] is None
+    out = stats.summarize(records, 5)
+    assert out['with_result'] == 4 and out['unknown'] == 1 and out['success_rate'] == 0.75
+    assert out['first_try_success_rate'] == 0.25 and out['retried_runs'] == 3
+    assert out['recovered_after_retries'] == round(2 / 3, 4) and out['failures_by_reason'] == {'legacy': 1}
+    assert stats.summarize([], 0)['success_rate'] is None
+
+
+def test_stats_count_old_traceback_timeouts_as_failures():
+    from scripts import render_health_stats as stats
+    assert stats.parse('2026-12-20T11:48:07Z TimeoutError: The read operation timed out')['ok'] is False
