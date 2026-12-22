@@ -274,8 +274,9 @@ def test_order_symbols_puts_live_orders_first_and_skips_bad_rows():
     from types import SimpleNamespace as Row
     from jobs import spark_intraday as job
     orders = [Row(symbol='6488', intent_id='a'), Row(symbol='2330', intent_id='b'),
-              Row(symbol='bad;', intent_id='c'), Row(symbol='2330', intent_id='b'), Row(symbol='1101', intent_id='x')]
-    payloads = {'a': json.dumps({'market': 'TWO'}), 'b': json.dumps({}), 'c': '{}'}
+              Row(symbol='bad;', intent_id='c'), Row(symbol='2330', intent_id='b'), Row(symbol='1101', intent_id='x'),
+              Row(symbol='2603', intent_id='n')]
+    payloads = {'a': json.dumps({'market': 'TWO'}), 'b': json.dumps({}), 'c': '{}', 'n': 'null'}
 
     def read_intent(i):
         if i not in payloads:

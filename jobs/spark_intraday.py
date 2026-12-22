@@ -84,6 +84,8 @@ def order_symbols(day_iso, read_orders=None, read_intent=None):
             payload = json.loads(read_intent(o.intent_id).payload)
         except Exception:
             continue
+        if not isinstance(payload, dict):
+            continue
         market = 'TWO' if payload.get('market') == 'TWO' else 'TW'
         out.append(f'{code}.{market}')
     return list(dict.fromkeys(out))
