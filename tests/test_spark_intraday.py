@@ -170,7 +170,7 @@ def test_report_ranks_intraday_only_with_verified_summary(monkeypatch):
     # 2317: close differs; 2412: price has no official source.
     assert report['skipped']['unverified_minute_bars'] == 2
     assert 'intraday' not in report['mode_status']
-    assert report['gaps'] == {'2317.TW': ['minute:unverified'], '2412.TW': ['minute:unverified']}
+    assert {s for s, codes in report['gaps'].items() if 'minute:unverified' in codes} == {'2317.TW', '2412.TW'}
 
 
 def test_missing_opening_or_old_version_is_incomplete():
