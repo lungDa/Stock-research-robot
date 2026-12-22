@@ -29,6 +29,8 @@ from app.trading.live_entry_risk import EntryRiskPolicy
 RESET_KEY = "trade:entry_reset"
 OPEN_STATES = ("submitting", "accepted", "unknown")
 ISO_DAY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+HEX64 = re.compile(r"[0-9a-f]{64}")
+SETTLED_BY = (14, 15)  # A session's fills are settled by 14:15 Taipei (live_executor.SETTLE_BY).
 RESETTABLE = frozenset({"drawdown", "losing_sessions", "reset_bad"})
 RESET_WRITE_SECONDS = 10
 
@@ -61,7 +63,7 @@ def read_reset(record, key):
         return None
     body = {k: record.get(k) for k in ("reset_through", "line_ts", "at")}
     mac = record.get("mac")
-    if not isinstance(mac, str) or not hmac.compare_digest(mac, _mac(key, body)):
+    if not (isinstance(mac, str) and HEX64.fullmatch(mac)) or not hmac.compare_digest(mac, _mac(key, body)):
         return None
     through = body["reset_through"]
     if not (isinstance(through, str) and ISO_DAY.fullmatch(through)) or type(body["line_ts"]) is not int:
@@ -72,8 +74,7 @@ def read_reset(record, key):
 def decide(intents, orders, owner, today, reset, policy=EntryRiskPolicy()):
     """Verdict from one verified ledger snapshot: codes and counts only (safe for public logs).
 
-    intents: rows; orders: rows; today: date; reset: read_reset() result.
-    reset_through in the result is what a reset now would record (latest realized session)."""
+    intents: rows; orders: rows; today: date; reset: read_reset() result."""
     from decimal import Decimal
     from app.trading.live_performance import build_live_performance
     reasons = []
@@ -97,11 +98,19 @@ def decide(intents, orders, owner, today, reset, policy=EntryRiskPolicy()):
         reasons.append("drawdown")
     if (events["max_consecutive_losing_exits"] or 0) >= policy.max_losing_sessions:
         reasons.append("losing_sessions")
-    settled = [o.trade_date for o in orders if o.intent_id in state and o.state == "closed"
-               and o.filled and isinstance(o.trade_date, str) and o.trade_date <= day]
     return {"blocked": bool(reasons), "reasons": reasons,
-            "frozen_open_orders": sum(1 for o in earlier_open if state[o.intent_id] == "frozen"),
-            "reset_through": max(settled + ([reset] if reset else []), default=None)}
+            "frozen_open_orders": sum(1 for o in earlier_open if state[o.intent_id] == "frozen")}
+
+
+def reset_through_for(sent_at_ms):
+    """The last session a 「恢復買進」 sent at this LINE time can acknowledge: that day once its
+    settlement is over (14:15 Taipei), else the day before. A delayed copy of the command can
+    therefore never acknowledge a loss settled after it was sent."""
+    from datetime import datetime, time as dt_time, timedelta
+    from app.services.freshness import TAIPEI
+    sent = datetime.fromtimestamp(sent_at_ms / 1000, TAIPEI)
+    day = sent.date() if sent.time() >= dt_time(*SETTLED_BY) else sent.date() - timedelta(days=1)
+    return day.isoformat()
 
 
 def gate(snapshot_rows, owner, today, key):

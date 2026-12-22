@@ -240,7 +240,6 @@ def entry_reset_command(user, sent_at=None):
     signed reset record. Never lifts a pause caused by an unreadable or anomalous ledger, or
     by unsettled orders: those clear by themselves once the books are whole."""
     import os
-    import time
     if not _is_owner(user):
         return '目前沒有開放下單。'
     if not (type(sent_at) is int and sent_at > 0):
@@ -272,9 +271,12 @@ def entry_reset_command(user, sent_at=None):
         why = '、'.join(eg.TEXT.get(r, r) for r in stuck)
         return (f'沒有恢復：目前暫停的原因包含「{why}」，這種情況不能用 LINE 恢復，'
                 '帳務恢復正常後會自動解除。請到元大 App 確認並通知維護。')
-    through = before.get('reset_through')
-    if through is None or through > today.isoformat():
-        return '無法確定要從哪一天重新計算，沒有恢復。請通知維護。'
+    if sent_at > (now().timestamp() + 60) * 1000:
+        return '這個指令的送出時間不對，沒有恢復。請再傳一次「恢復買進」。'
+    through = eg.reset_through_for(sent_at)
+    previous = eg.read_reset(get(eg.RESET_KEY, None), key)
+    if previous and previous > through:
+        through = previous  # Never move the reset back.
     record = eg.sign_reset(key, through, sent_at, now().strftime('%Y-%m-%d %H:%M'))
 
     def decide(last):
@@ -290,7 +292,8 @@ def entry_reset_command(user, sent_at=None):
         return '無法確認是否已恢復買進。請傳「交易狀態」確認。'
     if after['blocked']:
         why = '、'.join(eg.TEXT.get(r, r) for r in after['reasons'])
-        return f'已記錄恢復，但目前仍然暫停：{why}。'
+        return (f'已記錄恢復（算到 {through}），但目前仍然暫停：{why}。'
+                '當天的損益要等 14:15 結算完才能一起恢復，請在那之後再傳一次「恢復買進」。')
     return (f'已恢復買進（{_stamp_text(sent_at)} 的指令）：{through} 以前的已實現損益不再計入回撤與連虧。'
             '被暫停的買單如果買進規則還允許，下一輪就可能送出；不要的話請傳「取消 編號」。')
 

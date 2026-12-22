@@ -220,3 +220,51 @@ def test_status_shows_the_entry_risk_line(monkeypatch):
     losing_round_trip([])
     status = commands.handle(OWNER, '交易狀態')
     assert '進場風控：暫停新買單（已實現損益從高點回落 1 萬元以上' in status and '恢復買進' in status
+
+
+def test_delayed_resume_cannot_acknowledge_a_later_loss(monkeypatch):
+    """A 「恢復買進」 sent on DAY2 at 10:00 (before that day's loss settled) and delivered on DAY3
+    only acknowledges up to DAY1: the DAY2 loss still pauses buys."""
+    from app.channels import commands
+    from app.services import freshness
+    losing_round_trip([])
+    monkeypatch.setenv('TRADE_OWNER_LINE_ID', OWNER)
+    monkeypatch.setenv('TRADE_SIGNING_KEY', KEY)
+    monkeypatch.setattr(freshness, 'local_now', lambda: at(DAY3, 9, 5))
+    reply = commands.respond(OWNER, '恢復買進', sent_at=int(at(DAY2, 10, 0).timestamp() * 1000))['text']
+    assert reply.startswith(f'已記錄恢復（算到 {DAY1.isoformat()}），但目前仍然暫停')
+    assert eg.reset_through_for(int(at(DAY2, 14, 15).timestamp() * 1000)) == DAY2.isoformat()
+    assert eg.reset_through_for(int(at(DAY2, 14, 14).timestamp() * 1000)) == DAY1.isoformat()
+    future = int(at(DAY4, 9, 0).timestamp() * 1000)
+    assert commands.respond(OWNER, '恢復買進', sent_at=future)['text'].startswith('這個指令的送出時間不對')
+
+
+def test_bad_record_on_an_empty_ledger_can_be_replaced(monkeypatch):
+    from app.db import get, put
+    from app.channels import commands
+    from app.services import freshness
+    put(eg.RESET_KEY, {'reset_through': '2026-12-16', 'line_ts': 1, 'at': 'x', 'mac': '壞' * 64})  # Non-ASCII.
+    assert eg.read_reset(get(eg.RESET_KEY), KEY) is None
+    monkeypatch.setenv('TRADE_OWNER_LINE_ID', OWNER)
+    monkeypatch.setenv('TRADE_SIGNING_KEY', KEY)
+    monkeypatch.setattr(freshness, 'local_now', lambda: at(DAY3, 9, 5))
+    assert commands.respond(OWNER, '恢復買進', sent_at=int(at(DAY3, 9, 5).timestamp() * 1000))['text'].startswith('已恢復買進')
+    assert eg.read_reset(get(eg.RESET_KEY), KEY) == DAY2.isoformat()
+
+
+def test_failed_pause_notice_does_not_stop_the_pass(monkeypatch):
+    arm_as('h' * 20)
+    broker = Broker()
+    ex = make(broker)
+    run(ex, at(DAY1, 9, 0, 5))
+    broker.fill(broker.sent[0], 2000, 940.0)
+    close(ex, DAY1)
+    monkeypatch.setattr(eg, 'decide', lambda *a, **k: {'blocked': True, 'reasons': ['drawdown']})
+    real = ledger.notify
+    monkeypatch.setattr(ledger, 'notify', lambda event, owner, text: (_ for _ in ()).throw(RuntimeError('db'))
+                        if event.startswith('entry_risk:') else real(event, owner, text))
+    new_day(broker, DAY2)
+    broker.store['StkStoreList'][0]['TradingQty'] = 2000
+    ex = make(broker)
+    run(ex, at(DAY2, 9, 0, 5))
+    assert [(r.side, r.shares) for r in broker.sent[2:]] == [('sell', 2000)]
