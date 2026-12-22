@@ -117,3 +117,20 @@ def test_real_order_paths_never_use_default_limits():
              if isinstance(call.func, ast.Attribute) and call.func.attr == 'from_env'
              and isinstance(call.func.value, (ast.Name, ast.Attribute)) and name_of(call.func.value) == 'OrderLimits'}
     assert found == set()
+
+
+def test_order_secrets_stay_in_main_only_workflows_with_the_spark_environment():
+    """Item 01 without a GitHub production environment (BOSS kept repo-level secrets, 2026-12-22):
+    any workflow that reads an order secret must run only on main and inside YUANTA_SPARK."""
+    import re
+    order_secrets = re.compile(r'secrets\.(TRADE_SIGNING_KEY|YUANTA_SPARK_\w+)')
+    holders = []
+    for path in sorted((ROOT / '.github' / 'workflows').glob('*.yml')):
+        text = path.read_text(encoding='utf-8')
+        if not order_secrets.search(text):
+            continue
+        holders.append(path.name)
+        assert 'environment: YUANTA_SPARK' in text, path.name
+        assert "github.ref == 'refs/heads/main'" in text, path.name
+        assert 'pull_request' not in text and '\n  push:' not in text, path.name
+    assert {'spark-live.yml', 'ledger-check.yml'} <= set(holders)
