@@ -103,13 +103,17 @@ def decide(intents, orders, owner, today, reset, policy=EntryRiskPolicy()):
 
 def reset_through_for(sent_at_ms, intents, orders, owner):
     """The last session a 「恢復買進」 sent at this LINE time may acknowledge: the day it was
-    sent, moved back before any session that had an order still open, or settled (closed)
-    only after the command was sent. A delayed copy of the command can therefore never
+    sent if sent after the last send time (else the day before), moved back before any
+    session that had an order still open, or settled (closed) only after the command was sent. A delayed copy of the command can therefore never
     acknowledge a loss that was settled after it was sent. Orders of frozen intents are left
     out, as in decide()."""
     from datetime import date, datetime, timedelta
     from app.services.freshness import TAIPEI
-    day = datetime.fromtimestamp(sent_at_ms / 1000, TAIPEI).date()
+    from app.trading.live_executor import LAST_SEND
+    sent = datetime.fromtimestamp(sent_at_ms / 1000, TAIPEI)
+    # Before the last send time a session can still get new orders (and later losses) after
+    # the command runs: it is covered only from LAST_SEND on.
+    day = sent.date() if sent.time() >= LAST_SEND else sent.date() - timedelta(days=1)
     state = {row.id: row.state for row in intents if row.owner == owner}
     for o in orders:
         if o.intent_id not in state or state[o.intent_id] == "frozen" or not isinstance(o.trade_date, str) \

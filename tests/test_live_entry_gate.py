@@ -277,3 +277,10 @@ def test_failed_pause_notice_does_not_stop_the_pass(monkeypatch):
     ex = make(broker)
     run(ex, at(DAY2, 9, 0, 5))
     assert [(r.side, r.shares) for r in broker.sent[2:]] == [('sell', 2000)]
+
+
+def test_resume_before_the_last_send_time_does_not_cover_that_day():
+    """Sent at 08:30 with no order yet today: today's later sells (and losses) still count."""
+    assert eg.reset_through_for(int(at(DAY3, 8, 30).timestamp() * 1000), [], [], OWNER) == DAY2.isoformat()
+    assert eg.reset_through_for(int(at(DAY3, 13, 19).timestamp() * 1000), [], [], OWNER) == DAY2.isoformat()
+    assert eg.reset_through_for(int(at(DAY3, 13, 20).timestamp() * 1000), [], [], OWNER) == DAY3.isoformat()
