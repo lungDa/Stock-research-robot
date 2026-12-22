@@ -15,6 +15,7 @@ def months(today):
 
 MAX_REQUESTS=int(os.getenv('HISTORY_MAX_REQUESTS','6'))   # TWSE/TPEx: one request per host every 3 s
 SECONDS=float(os.getenv('HISTORY_SECONDS','24'))
+REBUILD_EXTRA=float(os.getenv('HISTORY_REBUILD_EXTRA','15'))   # quote rebuilds may run this much past SECONDS
 
 
 def last_closed_session(now, read):
@@ -223,7 +224,7 @@ def run():
             put('history:cursor',{'cursor':(cursor+position+1)%len(symbols)})
         rebuilt=0;outcomes={}
         for symbol in sorted(rebuild,key=lambda s:(s not in watched,s)):
-            if late(15):break   # the persisted flag lets the next run resume
+            if late(REBUILD_EXTRA):break   # the persisted flag lets the next run resume
             outcome=_rebuild(symbol);outcomes[outcome]=outcomes.get(outcome,0)+1
             if outcome=='rebuilt':rebuilt+=1
             if outcome in ('rebuilt','up_to_date','quote_behind','no_quote',None):

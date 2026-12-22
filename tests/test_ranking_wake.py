@@ -33,6 +33,8 @@ class Fake:
         self.session_value = session
         self.on_send = None
         self.run_done = False      # What GitHub says about a dispatched run.
+        self.daily_ran = True      # What GitHub says about today's daily.yml runs (True/False/None).
+        self.daily_asked = []
 
     def clock(self):
         return self.t
@@ -89,7 +91,11 @@ class Fake:
     def run(self):
         return rw.run({}, clock=self.clock, sleep=self.sleep, session=self.session, read=self.read,
                       write=self.write, send=self.send, finished_run=self.finished_run, reserve=self.reserve,
-                      used=self.used, claim=self.claim)
+                      used=self.used, claim=self.claim, daily_since=self.daily_since)
+
+    def daily_since(self, since, env):
+        self.daily_asked.append((self.now().strftime('%H:%M:%S'), since))
+        return self.daily_ran
 
     def workers(self):
         return [(s[0], s[2]['slot']) for s in self.sent if s[1] == 'recommendations.yml']
@@ -475,3 +481,54 @@ def test_real_lead_keeps_evening_first_and_the_same_last_dispatch(monkeypatch):
     assert fake.workers()[:3] == [('18:58:00', 'morning'), ('19:18:00', 'evening'), ('19:18:00', 'morning')]
     late = [t for t, wf, _ in fake.sent if wf == 'recommendations.yml']
     assert max(late) < '23:30:00'
+
+
+def test_starts_daily_at_1820_when_its_cron_has_not_run():
+    fake = Fake(at(14, 41))
+    fake.on_send = succeed
+    fake.daily_ran = False
+    morning_done(fake)
+    runs = fake.chain()
+    daily = [s for s in fake.sent if s[1] == 'daily.yml']
+    assert daily == [('18:20:00', 'daily.yml', None)]
+    assert fake.daily_asked[0] == ('18:20:00', at(18, 0).timestamp())
+    assert fake.workers() == [('19:30:00', 'evening')]
+    assert any(r.get('daily') == 'dispatched' for r in runs)
+    # Nothing is read from the database just for the Daily check.
+    assert at(18, 20).timestamp() not in fake.reads
+
+
+@pytest.mark.parametrize('ran, outcome', [(True, 'already'), (None, 'unknown')])
+def test_leaves_daily_alone_when_it_ran_or_github_is_unreadable(ran, outcome):
+    fake = Fake(at(18, 0))
+    fake.on_send = succeed
+    fake.daily_ran = ran
+    morning_done(fake)
+    runs = fake.chain()
+    assert not [s for s in fake.sent if s[1] == 'daily.yml']
+    assert runs[-1].get('daily') == outcome
+
+
+def test_daily_check_never_from_1905():
+    fake = Fake(at(19, 5))
+    fake.daily_ran = False
+    morning_done(fake)
+    fake.store[f'jobs:github_ranking_completed:{DAY}:evening'] = {'at': 0}
+    fake.chain()
+    assert fake.daily_asked == [] and not [s for s in fake.sent if s[1] == 'daily.yml']
+
+
+def test_daily_dispatch_failure_does_not_touch_the_ranking():
+    fake = Fake(at(18, 0))
+    fake.daily_ran = False
+    morning_done(fake)
+
+    def flaky(f, wf, inputs):
+        if wf == 'daily.yml':
+            raise RuntimeError('http_500')
+        succeed(f, wf, inputs)
+    fake.on_send = flaky
+    runs = fake.chain()
+    assert fake.workers() == [('19:30:00', 'evening')]
+    assert runs[-1]['state'] == 'done_for_today'
+    assert any(r.get('daily') == 'dispatch_error' for r in runs)

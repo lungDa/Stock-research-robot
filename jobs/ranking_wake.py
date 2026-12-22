@@ -31,7 +31,7 @@ Usage: python -m jobs.ranking_wake
 import json
 import os
 import time
-from datetime import datetime, timedelta, time as clock_time
+from datetime import datetime, timedelta, timezone, time as clock_time
 
 from app.services.freshness import TAIPEI
 
@@ -50,6 +50,15 @@ REFRESH = 10 * 60                  # Longest gap between database checks of a du
 TICK = 60                          # Longest sleep between GitHub run-status checks.
 SELF = 'ranking-wake.yml'
 WORKER = 'recommendations.yml'
+# daily.yml's own cron (18:17) ran hours late or not at all (2026-12-18..21): the 19:00 watch report
+# and the 19:30 four-mode list then used quotes and corporate-action checks days old. Start it here
+# once at DAILY_AT on session days unless a run since DAILY_SINCE already exists (a GitHub read, no
+# database). From DAILY_LAST on it is left to the cron: too late for the 19:00 report, and the
+# GitHub calls must not delay the 19:18 ranking dispatch.
+DAILY = 'daily.yml'
+DAILY_SINCE = clock_time(18, 0)
+DAILY_AT = clock_time(18, 20)
+DAILY_LAST = clock_time(19, 5)
 OK_STATES = frozenset({'too_early', 'too_late', 'closed', 'done_for_today', 'relayed'})
 
 
@@ -110,8 +119,25 @@ def run_finished(run_id, env):  # pragma: no cover - calls GitHub
         return None
 
 
+def daily_ran_since(since, env):  # pragma: no cover - calls GitHub
+    """True when daily.yml has a run created at or after ``since`` (epoch seconds) that was not
+    cancelled, False when it has none, None when GitHub cannot be read."""
+    import requests
+    try:
+        repo, headers = _github(env)
+        stamp = datetime.fromtimestamp(since, TAIPEI).astimezone(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+        reply = requests.get(f'https://api.github.com/repos/{repo}/actions/workflows/{DAILY}/runs',
+                             params={'created': '>=' + stamp, 'per_page': 20}, timeout=(5, 15), headers=headers)
+        if reply.status_code != 200:
+            return None
+        runs = reply.json().get('workflow_runs') or []
+        return any(r.get('conclusion') != 'cancelled' for r in runs)
+    except Exception:
+        return None
+
+
 def run(env=None, *, clock=time.time, sleep=time.sleep, session=None, read=None, write=None, send=dispatch,
-        finished_run=run_finished, reserve=None, used=None, claim=None):
+        finished_run=run_finished, reserve=None, used=None, claim=None, daily_since=daily_ran_since):
     env = os.environ if env is None else env
 
     def now():
@@ -133,7 +159,7 @@ def run(env=None, *, clock=time.time, sleep=time.sleep, session=None, read=None,
     from app.services.ranking_diagnostics import github_completed_key, github_latest_key, slot_complete
 
     started = clock()
-    state = {'relay_failed': False}
+    state = {'relay_failed': False, 'daily': None}
     dispatched, errors = {}, {}
     iso = today.isoformat()
 
@@ -249,7 +275,24 @@ def run(env=None, *, clock=time.time, sleep=time.sleep, session=None, read=None,
         return mark + (RESULT_WAIT if running else RETRY_EVERY)
 
     def result(name, **extra):
-        return {'state': name, 'dispatched': dispatched, 'dispatch_errors': errors, **extra}
+        daily = {'daily': state['daily']} if state['daily'] else {}
+        return {'state': name, 'dispatched': dispatched, 'dispatch_errors': errors, **daily, **extra}
+
+    daily_at, daily_last = at(DAILY_AT), at(DAILY_LAST)
+
+    def start_daily():
+        """Once per run, inside [DAILY_AT, DAILY_LAST): no database access."""
+        ran = daily_since(at(DAILY_SINCE), env)
+        if ran is None:
+            state['daily'] = 'unknown'   # Cannot tell: a second Daily would only cost minutes, but stay quiet.
+        elif ran:
+            state['daily'] = 'already'
+        else:
+            try:
+                send(DAILY, None, env)
+                state['daily'] = 'dispatched'
+            except Exception:
+                state['daily'] = 'dispatch_error'
 
     def finish():
         begun = [s for s, _ in SLOTS if clock() >= start_of[s] and not closed_today()]
@@ -307,6 +350,9 @@ def run(env=None, *, clock=time.time, sleep=time.sleep, session=None, read=None,
         moment = clock()
         if moment >= day_end:
             return finish()
+        if state['daily'] is None and daily_at <= moment < daily_last:
+            start_daily()
+            continue
         # Evening before morning, like recommend.py's auto mode after 19:30.
         due = [s for s, _ in reversed(SLOTS) if moment >= start_of[s] and not complete(s)]
         open_slots = [s for s in due if moment < retry_until and spent(s) < RETRY_CAP]
@@ -344,6 +390,8 @@ def run(env=None, *, clock=time.time, sleep=time.sleep, session=None, read=None,
         if not open_slots and not upcoming and not watching:
             return finish()
         target = min(wake + upcoming + [moment + TICK]) if wake or not upcoming else upcoming[0]
+        if state['daily'] is None and moment < daily_at:
+            target = min(target, daily_at)
         handover = None
         if upcoming and upcoming[0] > deadline:
             # A slot this run cannot reach: hand over in time, whatever else is going on.

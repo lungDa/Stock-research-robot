@@ -65,9 +65,12 @@ jobs:
           python -m jobs.maintenance_guard
           python -m jobs.refresh_etf_expense
       - name: Continue official historical prices (two months maximum)
-        timeout-minutes: 1
+        timeout-minutes: 2
         # Best-effort backfill: a source timeout must not skip the scan or LINE digest.
         continue-on-error: true
+        env:
+          # Moving-average rebuilds read only the database; 2026-12-21 left 4-6 pending for days.
+          HISTORY_REBUILD_EXTRA: '60'
         run: |
           python -m jobs.maintenance_guard
           python -m jobs.refresh_history
