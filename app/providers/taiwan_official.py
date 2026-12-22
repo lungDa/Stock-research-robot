@@ -258,39 +258,78 @@ def catalog(market):
 
 def parse_month(payload, market):
     """用欄名比對；櫃買的成交仟股明確乘1000，不靠固定位置猜欄位。"""
+    return parse_month_detail(payload, market)[0]
+
+
+# Why an official month came back with no usable row (stored beside the month cache):
+# source_no_data = the exchange says it has nothing (e.g. suspended, delisted, not yet listed);
+# no_trade = the month's sessions are listed but none traded (close '--', volume 0);
+# empty_table = the table is there with no rows at all.
+EMPTY_MONTH_REASONS = ('source_no_data', 'no_trade', 'empty_table')
+
+
+def _no_trade(close_text, volume):
+    text = re.sub(r'\s+', '', str(close_text if close_text is not None else ''))
+    return text in ('', '--', '---', '0', '0.00') and (volume is None or volume == 0)
+
+
+def parse_month_detail(payload, market):
+    """(rows, reason): reason is one of EMPTY_MONTH_REASONS when rows is empty, else None.
+    A month whose rows all fail to read although they traded raises, never 'empty'."""
     tables = payload.get('tables', [payload]) if isinstance(payload, dict) else []
     out = []
+    listed = no_trade = broken = recognised = unknown_schema = 0
     for table in tables:
         fields = [re.sub(r'\s+', '', str(x)) for x in table.get('fields', [])]
         close_col = next((x for x in ('收盤價', '收盤') if x in fields), None)
         volume_col = next((x for x in ('成交股數', '成交仟股', '成交千股') if x in fields), None)
         if '日期' not in fields or close_col is None or volume_col is None:
+            if '日期' in fields and close_col is not None and table.get('data'):
+                unknown_schema += 1   # Rows we cannot read: never "no trade".
             continue
+        recognised += 1
         scale = 1000 if volume_col in ('成交仟股', '成交千股') else 1
         for raw in table.get('data', []):
+            listed += 1
             row = dict(zip(fields, raw))
             close = numeric(row.get(close_col))
             volume = numeric(row.get(volume_col))
             if close is None or close <= 0:
+                if _no_trade(row.get(close_col), volume):
+                    no_trade += 1
+                else:
+                    broken += 1
                 continue
             try:
                 day = trading_date(row['日期'])
             except (ValueError, TypeError):
+                broken += 1
                 continue
             out.append({'date': day, 'close': close,
                         'volume': volume * scale if volume is not None and volume >= 0 else None})
-    if not out:
-        stat = str(payload.get('stat', '')) if isinstance(payload, dict) else ''
-        if any(term in stat for term in ('沒有', '無資料', '很抱歉')):
-            return []
-        if isinstance(payload, dict) and any(t.get('fields') for t in tables):
-            # 已識別的空表表示休市/新掛牌無交易；未知欄名則顯示格式異常。
-            known = any('日期' in [re.sub(r'\s+', '', str(x)) for x in t.get('fields', [])] and
-                        any('收盤' in str(x) for x in t.get('fields', [])) for t in tables)
-            if known:
-                return []
+    if out:
+        return out, None
+    stat = str(payload.get('stat', '')) if isinstance(payload, dict) else ''
+    if any(term in stat for term in ('沒有', '無資料', '很抱歉')):
+        return [], 'source_no_data'
+    if broken:
+        raise ValueError('官方歷史資料數值無法辨識')
+    if unknown_schema:
         raise ValueError('官方歷史資料欄位無法辨識')
-    return out
+    if recognised:
+        # 欄名完整可辨識的空表：休市/停牌期間或新掛牌無交易。
+        return [], ('no_trade' if no_trade and no_trade == listed else 'empty_table')
+    if isinstance(payload, dict) and any(t.get('fields') for t in tables):
+        # 舊行為：有日期與收盤欄但沒有資料列（無成交量欄）的空表仍視為空月。
+        known = any('日期' in [re.sub(r'\s+', '', str(x)) for x in t.get('fields', [])] and
+                    any('收盤' in str(x) for x in t.get('fields', [])) for t in tables)
+        if known:
+            return [], 'empty_table'
+    raise ValueError('官方歷史資料欄位無法辨識')
+
+
+def empty_month_key(market, code, first):
+    return f'official:month_empty:{market}:{code}:{first:%Y%m}'
 
 
 def month(code, market, first, today, min_fetched_at=None, report=None):
@@ -301,9 +340,17 @@ def month(code, market, first, today, min_fetched_at=None, report=None):
         else:
             payload = _request('https://www.tpex.org.tw/www/zh-tw/afterTrading/tradingStock',
                                {'response': 'json', 'date': first.strftime('%Y/%m/%d'), 'code': code})
-        rows = parse_month(payload, market)
+        rows, reason = parse_month_detail(payload, market)
         if any(not r['date'].startswith(first.strftime('%Y-%m')) for r in rows):
             raise ValueError('官方回傳月份不符')
+        if reason:
+            # Only empty months get this small record: it tells a suspended stock apart
+            # from one that did not trade and from a broken cache (no record = unknown).
+            try:
+                from app.db import put
+                put(empty_month_key(market, code, first), {'reason': reason, 'at': time.time()})
+            except Exception:
+                logging.getLogger(__name__).warning('empty month reason not stored')
         return rows
     ttl = 3600 if first.year == today.year and first.month == today.month else 7 * 86400
     return cached(f'month:{market}:{code}:{first:%Y%m}', ttl, load, min_fetched_at, report)
