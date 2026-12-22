@@ -601,6 +601,9 @@ def run(seconds=1200, max_requests=60, db=None, fetch=None, now=None, today=None
                 state[label] = {**state.get(label, {}), 'status': 'failed', 'last_attempt': now,
                                 'next_attempt': now + 6 * 3600, 'error': 'rejected_page'}
                 continue
+            if report == 'tifrs':
+                # Dividends paid are parsed for the dry-run audit but not stored or written yet.
+                data = {k: v for k, v in data.items() if k != 'dividends'}
             db['put'](key, {'schema': SCHEMA, 'at': now, 'as_of': str(today), 'data': data})
             count = len(snapshot_codes(report, data)) if report in ('tifrs', 'close') else (
                 len(data['final']) if report == 't05st09sub' else len(data))

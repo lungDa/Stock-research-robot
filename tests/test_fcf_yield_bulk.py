@@ -386,3 +386,39 @@ def test_archive_counts_dividend_concepts_for_the_dry_run(tmp_path):
     assert set(pairs) == {'2330', '1101'}
     assert stats['dividend_concepts'] == {paid: 2}
     assert 'dividend_concepts' not in pairs['2330']
+
+
+DIV_FIN = 'ifrs-full:DividendsPaidClassifiedAsFinancingActivities'
+DIV_OPS = 'ifrs-full:DividendsPaidClassifiedAsOperatingActivities'
+
+
+@pytest.mark.parametrize('facts,expected', [
+    ([fact(DIV_FIN, '5')], {'dividends_paid': 5000, 'dividends_concept': 'DividendsPaidClassifiedAsFinancingActivities'}),
+    ([fact(DIV_OPS, '5')], {'dividends_paid': 5000, 'dividends_concept': 'DividendsPaidClassifiedAsOperatingActivities'}),
+    ([fact(DIV_FIN, '5'), fact(DIV_OPS, '5')], {'dividends_paid': 5000}),            # Same amount twice.
+    ([fact(DIV_FIN, '0', sign=None)], {'dividends_paid': 0}),                         # Explicit zero kept.
+    ([fact(DIV_FIN, '5', sign=None)], {'dividends_rejected': 'inflow_signed_dividends'}),
+    ([fact(DIV_FIN, '5'), fact(DIV_OPS, '7')], {'dividends_rejected': 'both_concepts'}),
+    ([fact(DIV_FIN, '5'), fact(DIV_FIN, '6')], {'dividends_rejected': 'unreadable_or_conflicting'}),
+    ([fact(DIV_FIN, '5', unit='USD')], {}),
+])
+def test_dividends_paid_extraction(facts, expected):
+    out = mx.parse_report(report(facts=facts), 2025, '2330')
+    assert {k: out[k] for k in expected if k in out} == expected
+    if not expected:
+        assert 'dividends_paid' not in out and 'dividends_rejected' not in out
+
+
+def test_archive_dividends_are_independent_of_fcf_and_consolidated_only(tmp_path):
+    members = {
+        'tifrs-fr1-m1-ci-cr-2330-2025Q4.html': report(facts=[fact(DIV_FIN, '5')]),            # No FCF pair.
+        'tifrs-fr1-m1-ci-ir-1101-2025Q4.html': report('1101', facts=[fact(OCF, '9', sign=None), fact(PPE, '1'),
+                                                                      fact(DIV_FIN, '2')]),
+        'tifrs-fr1-m1-ci-cr-2303-2025Q4.html': report('2303', facts=[fact(DIV_FIN, '2', sign=None)]),
+    }
+    pairs, stats, dividends = mx.parse_archive(archive(tmp_path, members), 2025, with_dividends=True)
+    assert set(pairs) == {'1101'} and set(dividends) == {'2330'}
+    assert dividends['2330']['paid'] == 5000 and dividends['2330']['signed'] == -5000
+    assert stats['dividends'] == 1 and stats['dividends_individual_skipped'] == 1
+    assert stats['dividends_rejected'] == {'inflow_signed_dividends': 1}
+    assert len(mx.parse_archive(archive(tmp_path, members), 2025)) == 2   # Old callers unchanged.

@@ -29,6 +29,10 @@ CAPEX = ('ifrs-full:PurchaseOfPropertyPlantAndEquipmentClassifiedAsInvestingActi
 # Consolidated report first, then the individual report of a company without
 # subsidiaries; any other report type is not used.
 REPORT_RANK = {'cr': 0, 'ir': 1}
+# Cash dividends paid (cash-flow statement): Financing first; Operating only when Financing is
+# absent (about 25 filings a year). Read from consolidated reports only.
+DIVIDENDS = ('ifrs-full:DividendsPaidClassifiedAsFinancingActivities',
+             'ifrs-full:DividendsPaidClassifiedAsOperatingActivities')
 MEMBER = re.compile(r'^tifrs-fr\d-m\d-([a-z]+)-([a-z]{2})-(\d{4})-(\d{4})Q4\.html$')
 FACT = re.compile(r'<ix:nonFraction\b([^>]*)>([^<]*)</ix:nonFraction>', re.S)
 ATTR = re.compile(r'([A-Za-z:_-]+)="([^"]*)"')
@@ -137,6 +141,27 @@ def _twd_units(html):
             if re.fullmatch(r'\s*<xbrli:measure>\s*iso4217:TWD\s*</xbrli:measure>\s*', body)}
 
 
+def _dividends(found, bad, used_context):
+    """Cash dividends paid as a non-negative TWD amount, or a rejection reason.
+
+    An outflow is reported with sign="-"; a non-zero value without it would be an inflow and is
+    rejected, never flipped. Both concepts with different non-zero amounts is ambiguous."""
+    financing, operating = DIVIDENDS
+    if financing in bad or (financing not in found and operating in bad):
+        return {'dividends_rejected': 'unreadable_or_conflicting'}
+    if financing in found and operating in found and found[financing] and found[operating] \
+            and found[financing] != found[operating]:
+        return {'dividends_rejected': 'both_concepts'}
+    name = financing if financing in found else operating if operating in found else None
+    if name is None:
+        return {}
+    value = found[name]
+    if value > 0:
+        return {'dividends_rejected': 'inflow_signed_dividends'}
+    return {'dividends_paid': int(-value), 'dividends_concept': name.split(':', 1)[1],
+            'dividends_context': used_context[name], 'dividends_signed': int(value)}
+
+
 def parse_report(html, year, code):
     """Return {'ocf', 'capex' (>= 0), 'capex_concept', 'context'} in TWD for fiscal year ``year``.
 
@@ -154,7 +179,7 @@ def parse_report(html, year, code):
         if name and 'dividend' in name.lower() and attrs.get('contextRef') in contexts \
                 and attrs.get('unitRef') in units:
             seen_dividends.add(name)   # Diagnostic only: which concept carries dividends paid.
-        if name != OCF and name not in CAPEX:
+        if name != OCF and name not in CAPEX and name not in DIVIDENDS:
             continue
         if attrs.get('contextRef') not in contexts or attrs.get('unitRef') not in units:
             continue
@@ -165,6 +190,9 @@ def parse_report(html, year, code):
         found[name] = value
         used_context[name] = attrs['contextRef']
     out = {'dividend_concepts': sorted(seen_dividends)} if seen_dividends else {}
+    out.update(_dividends(found, bad, used_context))
+    dividend_keys = {k: out[k] for k in ('dividend_concepts', 'dividends_paid', 'dividends_concept',
+                                         'dividends_context', 'dividends_signed', 'dividends_rejected') if k in out}
     if OCF in found and OCF not in bad:
         out['ocf'] = int(found[OCF])
     for name in CAPEX:
@@ -181,7 +209,7 @@ def parse_report(html, year, code):
             break
     if 'ocf' in out and 'capex' in out:
         if used_context[OCF] != used_context[CAPEX[0]]:
-            return {'pair_rejected': 'different_contexts'}
+            return {'pair_rejected': 'different_contexts', **dividend_keys}
         out['context'] = used_context[OCF]
     return out
 
@@ -191,7 +219,7 @@ MAX_TOTAL_BYTES = 4 * 1024 * 1024 * 1024
 PARSE_SECONDS = 240
 
 
-def parse_archive(path, year, *, clock=time.monotonic):
+def parse_archive(path, year, *, clock=time.monotonic, with_dividends=False):
     """Map four-digit company code -> facts of its chosen annual report.
 
     Returns (companies, stats). A company's report is chosen by type first
@@ -199,7 +227,9 @@ def parse_archive(path, year, *, clock=time.monotonic):
     falls back to another report, and two reports of the same type are ambiguous."""
     started = clock()
     stats = {'members': 0, 'reports': 0, 'codes': 0, 'pairs': 0, 'rejected': {}, 'uncompressed_bytes': 0,
-             'dividend_concepts': {}}
+             'dividend_concepts': {}, 'dividends': 0, 'dividends_zero': 0, 'dividends_operating': 0,
+             'dividends_rejected': {}, 'dividends_individual_skipped': 0}
+    dividends = {}
     chosen = {}
     with zipfile.ZipFile(path) as archive:
         infos = archive.infolist()
@@ -245,6 +275,20 @@ def parse_archive(path, year, *, clock=time.monotonic):
         stats['codes'] += 1
         for name in facts.get('dividend_concepts', ()):
             stats['dividend_concepts'][name] = stats['dividend_concepts'].get(name, 0) + 1
+        # Dividends stand on their own: a filing without a usable FCF pair still counts.
+        if 'dividends_paid' in facts or 'dividends_rejected' in facts:
+            if rank != 0:
+                stats['dividends_individual_skipped'] += 1
+            elif 'dividends_rejected' in facts:
+                why = facts['dividends_rejected']
+                stats['dividends_rejected'][why] = stats['dividends_rejected'].get(why, 0) + 1
+            else:
+                stats['dividends'] += 1
+                stats['dividends_zero'] += facts['dividends_paid'] == 0
+                stats['dividends_operating'] += facts['dividends_concept'].endswith('OperatingActivities')
+                dividends[code] = {'paid': facts['dividends_paid'], 'signed': facts['dividends_signed'],
+                                   'concept': facts['dividends_concept'], 'context': facts['dividends_context'],
+                                   'filing': os.path.basename(filename), 'industry': industry}
         reason = facts.get('pair_rejected') or facts.get('capex_rejected') or (
             None if 'ocf' in facts and 'capex' in facts else
             'missing_ocf' if 'capex' in facts else 'missing_capex' if 'ocf' in facts else 'missing_both')
@@ -256,17 +300,18 @@ def parse_archive(path, year, *, clock=time.monotonic):
                      'filing': os.path.basename(filename), 'scope': 'cr' if rank == 0 else 'ir',
                      'industry': industry}
     stats['parse_seconds'] = round(clock() - started, 1)
-    return out, stats
+    return (out, stats, dividends) if with_dividends else (out, stats)
 
 
 def fetch(year, *, session=None):
-    """Download and parse one year. Returns {'pairs': {...}, 'stats': {...}}."""
+    """Download and parse one year. Returns {'pairs': {...}, 'stats': {...}, 'dividends': {...}}."""
     started = time.monotonic()
     path = download(year, session=session)
     try:
         download_seconds = round(time.monotonic() - started, 1)
-        pairs, stats = parse_archive(path, year)
+        pairs, stats, dividends = parse_archive(path, year, with_dividends=True)
         stats.update(zip_bytes=os.path.getsize(path), download_seconds=download_seconds)
-        return {'pairs': pairs, 'stats': stats}
+        # 'dividends' is not written anywhere yet: it is checked by the dry run first.
+        return {'pairs': pairs, 'stats': stats, 'dividends': dividends}
     finally:
         os.unlink(path)
