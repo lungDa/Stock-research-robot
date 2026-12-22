@@ -1,6 +1,6 @@
 # 股海燈塔（Stock Research Robot）
 
-台股／美股研究助理。FastAPI 後端跑在 Render，GitHub Actions 負責排程續補與盤後掃描，兩者直接共用同一個 PostgreSQL；Streamlit 網站經由 Render API 讀寫。使用者透過 LINE 官方帳號查詢與收推播。
+台股／美股研究助理。FastAPI 後端跑在 Render，GitHub Actions 負責排程續補與盤後掃描，兩者直接共用同一個 PostgreSQL；Streamlit 網站經由 Render API 讀寫。使用者透過 LINE 官方帳號查詢與收推播；擁有者另可用 LINE 下單卡片，由 GitHub Actions 上的執行器送到元大 SPARK。
 
 ## 系統架構
 
@@ -21,7 +21,8 @@ flowchart TB
         direction LR
         SCAN["盤後掃描<br/>LINE 摘要"]
         FILL["資料續補<br/>財務、股利、MOPS 彙總"]
-        TOP["Top 10 推播"]
+        TOP["排名推播<br/>Top 10、四模式"]
+        LIVE["元大 SPARK<br/>行情、分鐘線、下單執行器"]
     end
 
     SRC[["外部資料來源<br/>MOPS、TWSE、TPEx、FinMind、SEC"]]:::ext
@@ -31,7 +32,9 @@ flowchart TB
     WEB -- API_BASE_URL --> API
     API <--> DB
     DB <--> GHA
+    API -. 啟動下單執行器 .-> LIVE
     GHA --> SRC
+    LIVE <--> YT[["元大證券 SPARK API"]]:::ext
     GHA -. 推播 .-> LINE
 
     classDef user fill:#fff4d6,stroke:#d9a400
@@ -63,16 +66,61 @@ sequenceDiagram
     Note over A,D: 重送的事件不重複執行<br/>重啟時與其後 60 秒補回覆，收件超過 50 秒就丟棄
 ```
 
-Render 免費實例閒置 15 分鐘會休眠，GitHub 排程又常被延遲。建議另用 cron-job.org 在台北 07～24 時每 10 分鐘喚醒一次，做法見 [LINE 回覆可用性](docs/LINE_AVAILABILITY.md)。這一步需要你自己建立帳號，目前尚未設定。
+Render 免費實例閒置 15 分鐘會休眠，GitHub 排程又常被延遲。目前只靠 GitHub 排程喚醒，沒有外部喚醒服務，所以休眠後的第一則訊息可能收不到回覆，稍後再傳一次即可。補強做法見 [LINE 回覆可用性](docs/LINE_AVAILABILITY.md)。
+
+## LINE 常用指令
+
+| 類別 | 指令 |
+| --- | --- |
+| 查詢 | `2330`、`財報 2330`、`重大訊息 2330`、`內部人 2330`、`存股選股`、`波段選股` |
+| 追蹤 | `追蹤2330`、`取消追蹤2330`、`我的清單`、`我的分級`、`今日重點` |
+| 通知 | `通知設定`、`通知開啟`、`通知關閉`、`排名通知開啟`、`排名通知關閉` |
+| 狀態 | `資料狀態`：掃描更新時間與行情日；已綁定者另列出自己追蹤股票的日線、分鐘線缺口 |
+| 下單（限擁有者） | `下單`、`查單`、`取消 編號`、`績效`、`交易狀態`、`停止下單`、`恢復下單`、`恢復買進` |
+
+傳「功能選單」可看一般功能的按鈕。股價提醒可先儲存條件，但即時行情尚未接通，目前不會推播。下單類指令不在選單上，非擁有者傳送只會收到「目前沒有開放下單」。
+
+## 排名推播
+
+排名通知預定在交易日 11:30（前一交易日收盤）與 19:30（當日收盤）送出，內容是個人 Top 10 與四模式排行，兩者分開訂閱：Top 10 用 LINE 指令「排名通知開啟」，四模式在網站開啟。
+
+- **提前計算**：`ranking-wake` 在時段前 12 分鐘啟動 `recommendations.yml`，先算好 Top 10，等到整點才送，再算並送四模式。沒送完會重試，同一則訊息沿用固定的重送鍵，降低重複發送。
+- **補觸發**：同一支程式在交易日 13:50 補啟動分鐘行情、18:20 補啟動 Daily，已經跑過就不重複啟動。等待期間不碰資料庫，讓 Neon 可以休眠。
+- **限制**：`ranking-wake` 本身仍要靠 GitHub 較早的排程叫醒，準點效果還在驗收中，不保證準時。
+
+四模式只排個人追蹤的台股，權重為暫定值：綜合（基本面 50%／技術面 50%）、長期（85%／15%）、波段（40%／60%）、當沖（10%／90%）。當沖的技術分數來自元大 1 分 K，須與官方收盤價核對通過才列入。
+
+所有排行僅供研究。文件中的當沖突破策略歷史回放，扣除手續費與稅後多為虧損，見 [Day Trader 整合與驗收](docs/DAY_TRADER_INTEGRATION.md)。
+
+## LINE 下單（元大 SPARK）
+
+程式預設只儲存條件、不送單。Render 的 `TRADE_LIVE_ORDERS` 與 GitHub 的 `YUANTA_SPARK_ALLOW_PROD_ORDERS` 都設為 `true`，且簽章金鑰、額度等設定齊全時，才會送出真實委託。
+
+1. 擁有者在 LINE 傳「下單」開啟卡片，填股票、股數、買價、賣價，輸入下單 PIN 確認。後端簽章後存入資料庫。
+2. `trade-wake` 等到交易日 08:40 啟動 `spark-live`，由執行器登入元大。
+3. 09:00～13:20 送出限價買單，沒買滿就每個交易日續掛，直到買滿或取消。買到的股數從下一個交易日起掛賣，同樣每日續掛到賣完或取消。
+4. 13:40 起用元大回報對帳結算；14:15 仍對不上就凍結該筆並用 LINE 通知，不自行猜測。
+
+| 保護 | 行為 |
+| --- | --- |
+| 買單額度 | 四個 `SPARK_MAX_*` 上限缺一或格式錯誤就不送新買單 |
+| 賣單額度 | 預設以該筆買進後尚未賣出的股數為限；也可用 `SPARK_MAX_SELL_*` 另設，四個要一起設 |
+| 進場風控 | 已實現損益從高點回落達 1 萬元，或連續 3 個虧損日，就擋下新買單，直到傳「恢復買進」。帳本異常、讀不到或前一日未結算也會擋，須先排除原因。賣單、撤單、對帳不受影響 |
+| 停止下單 | 擋下之後的新買單與賣單，撤單照常。已在元大的委託不會自動刪除，要到元大 App 處理或傳「取消 編號」 |
+| 帳本防竄改 | 每筆紀錄都有簽章，被改動或缺少就停止自動下單並通知；`ledger-check` 每天再驗一次 |
+
+「績效」只計入系統送出且已結算的委託，手續費與稅以標準費率估算，不含在元大 App 自行交易的部分。執行器主程式是 `app/trading/live_executor.py`；計算、回報比對、對帳與結算分別在 `live_calculations`、`live_matching`、`live_reconciliation`、`live_settlement`。
 
 ## 資料續補流程
 
 ```mermaid
 flowchart LR
-    subgraph Bulk["MOPS 全市場彙總報表（一次一整年、一個市場）"]
+    subgraph Bulk["全市場彙總（一次一整年）"]
         B1["t163sb04 綜合損益表<br/>EPS、營收"]
         B2["t51sb02 財務分析<br/>ROE、年度綁定"]
         B3["t05st09sub 股利分派<br/>已決議現金股利"]
+        B4["XBRL 年度壓縮檔<br/>自由現金流"]
+        B5["交易所年底收盤價<br/>年度殖利率"]
     end
 
     subgraph Per["逐檔續補（有額度上限）"]
@@ -85,7 +133,7 @@ flowchart LR
     DOC[("年度財務資料<br/>financial:official:&lt;代號&gt; 等")]
     COV["六因子覆蓋率診斷<br/>每日最多記一筆"]
 
-    B1 & B2 & B3 --> SNAP
+    B1 & B2 & B3 & B4 & B5 --> SNAP
     SNAP -- "不覆蓋其他來源，持有 annual:worker 租約" --> DOC
     P1 & P2 & P3 --> DOC
     DOC --> COV
@@ -97,17 +145,28 @@ MOPS 彙總報表會補空欄、修訂或撤回自己寫過的值，不動其他
 
 | 工作流程 | 時間 | 內容 |
 | --- | --- | --- |
-| Daily scan and digest | 週一至五 18:17 | 盤後掃描、續補步驟、LINE 每日摘要 |
+| LINE ranking wake-up | 週一至五 08:41～10:41 每小時；14:41、16:41、18:41 | 等到時段前啟動排名推播，並補觸發分鐘行情與 Daily；其他 main 排程跑完也會叫醒它 |
+| Personal market top 10 | 週一至五 11:30、19:30 | 排名推播與每日追蹤報告（18:17 後）；12:07～23:37 每 30 分鐘補檢查，已送出就略過 |
+| Daily scan and digest | 週一至五 18:17 | 盤後掃描、續補步驟、LINE 每日摘要；18:20 有補觸發 |
+| LINE order wake-up | 週一至五 08:05 備援 | 平時由下單卡片或前一次執行器啟動，等到 08:40 再開 `spark-live` |
+| Yuanta SPARK live quotes | 由上一項或下單卡片啟動 | 盤中報價與下單執行器 |
+| Yuanta SPARK intraday bars | 週一至五 13:50、14:20、15:20、17:20、18:50 | 當日 1 分 K，資料齊全就不登入；13:50 有補觸發 |
+| Live order ledger check | 每天 20:10 | 下單紀錄簽章檢查與風控狀態 |
+| Material news and insider filings | 每小時 :07、:37 | 單次執行約 5 小時、每 15 分鐘查一次重大訊息與內部人申報，結束後自行接力 |
 | Replenish data | 每天 06:11、12:11、18:11、23:11 | 獨立續補與清理過期資料 |
-| MOPS all-market annual backfill | 每天 06:50、14:50、22:50 | 彙總報表續補，每輪預設最多請求 16 份 |
+| MOPS all-market annual backfill | 每天 06:50、14:50、22:50 | 全市場彙總續補，每輪預設最多請求 16 份 |
+| MOPS quarterly income summaries | 每天 07:20、21:20 | 最近 13 季損益彙總，供「財報」指令使用 |
 | V2.6 財務背景續補 | 每小時 :03、:33 | 財務、現金股利、年度資料；迴圈預算 10 分鐘。若 24 小時內已驗證的全母體覆蓋率達 95%，台北 00:00～07:59 該次略過 |
 | V2.6.4 已發股利續補 | 每小時 :15、:45 | 全市場已發股利；迴圈預算 7 分鐘。游標跨次延續，名單變動從下一檔接續 |
-| Personal market top 10 | 週一至五 11:30、19:30 | Top 10 推播；12:07～23:37 每 30 分鐘補檢查；Daily、Replenish、兩個背景續補、Render 與 Streamlit 檢查在 main 排程跑完後也會觸發；已送出就略過 |
-| Render 健康檢查 | 目標每 10 分鐘 | 只打 `/health`，盡力而為 |
+| Render 健康檢查 | 目標每 10 分鐘 | 只打 `/health`，喚醒中的 429／5xx／逾時會在 150 秒內重試 |
 | Streamlit 檢查 | 每 4 小時 | 網站與後端可用性 |
 | 防禦策略 | 歷史每 2 小時 :43；風險每小時 :25 | 風險檢查需開 `DEFENSIVE_RISK_ENABLED` |
 
 GitHub 高頻排程常被延遲或丟棄，所以每次觸發都盡量多跑幾批補償。Daily、Replenish、兩個背景續補與手動的年度、股利工作共用 `lighthouse-scan` 群組並設 `queue: max`，依序執行不互相擠掉；MOPS 彙總用獨立群組。
+
+### 正式密鑰只給 main
+
+會寫正式資料庫的一般工作，在分支上手動執行時預設拿不到 `DATABASE_URL`，必須勾選 `allow_production_db`；LINE 推播權杖只在 `main` 提供。下單與元大相關工作只能在 `main` 執行。拿密鑰的 job 第一步會精確比對分支名稱，擋下 `Main` 這類大小寫變體。
 
 ## 續補健康燈號
 
@@ -119,7 +178,7 @@ GitHub 高頻排程常被延遲或丟棄，所以每次觸發都盡量多跑幾�
 | degraded | 每個失敗都有暫時性原因：逾時、連線、忙碌、403／408／429／5xx、冷卻、額度上限、FinMind 402 或合法空資料；單一步驟逾時一次 | Actions 警告，流程成功 |
 | broken | 程式崩潰、格式（contract／json）失敗、未知或缺少錯誤原因、同一步跨兩輪連續逾時 | 紅燈，exit 1 |
 
-Daily 的 11 個續補步驟允許失敗；摘要 job 只依賴掃描 job 成功。
+Daily 的 13 個續補步驟允許失敗；摘要 job 只依賴掃描 job 成功。
 
 ## 必要設定
 
@@ -140,6 +199,25 @@ Render 與 GitHub Actions 必須指向同一個 PostgreSQL `DATABASE_URL`。
 | `RENDER_HEALTH_URL` | GitHub Variables，選用 | 健康檢查網址，預設 `https://stock-research-robot.onrender.com/health` |
 
 MOPS、TWSE、TPEx 官方來源不需要 token。
+
+### 下單與元大設定
+
+不用下單功能就不需要設定。元大帳密與憑證只放 GitHub Environment `YUANTA_SPARK`，步驟見 [元大 SPARK](docs/YUANTA_SPARK_ONBOARDING.md)。
+
+| 設定 | 放在哪裡 | 用途 |
+| --- | --- | --- |
+| `YUANTA_SPARK_ACCOUNT`、`YUANTA_SPARK_PASSWORD`、`YUANTA_SPARK_PFX_B64`、`YUANTA_SPARK_PFX_PASSWORD` | GitHub Environment Secrets | 元大登入與憑證 |
+| `YUANTA_SPARK_ENV` | GitHub Variables，選用 | `PROD`（預設）或 `UAT`；`UAT` 只看行情，不執行下單 |
+| `TRADE_OWNER_LINE_ID` | Render + GitHub Secrets | 唯一可下單的 LINE userId |
+| `TRADE_SIGNING_KEY` | Render + GitHub Secrets | 委託與帳本簽章，至少 32 字元，兩邊必須相同 |
+| `LIFF_ID`、`TRADE_PIN_HASH` | Render | 下單卡片與下單 PIN 的雜湊值 |
+| `GITHUB_DISPATCH_TOKEN` | Render | 啟動 `spark-live` 與 `trade-wake` |
+| `TRADE_LIVE_ORDERS` | Render | `true` 才把卡片存成待送的真實委託 |
+| `YUANTA_SPARK_ALLOW_PROD_ORDERS` | GitHub Variables | `true` 才允許執行器送單 |
+| `SPARK_MAX_SHARES_PER_ORDER`、`SPARK_MAX_NOTIONAL_PER_ORDER` | Render + GitHub Variables | 每筆委託的股數、金額上限，買單必填 |
+| `SPARK_MAX_ORDERS_PER_DAY`、`SPARK_MAX_NOTIONAL_PER_DAY` | GitHub Variables | 每日買單筆數、金額上限，買單必填 |
+| `SPARK_MAX_SELL_SHARES_PER_ORDER`、`SPARK_MAX_SELL_NOTIONAL_PER_ORDER`、`SPARK_MAX_SELL_ORDERS_PER_DAY`、`SPARK_MAX_SELL_NOTIONAL_PER_DAY` | GitHub Variables，選用 | 賣單額度，四個全設或全不設 |
+| `TRADE_ENTRY_RISK_ENFORCE` | GitHub Variables，選用 | 未設定即啟用進場風控；只有 `false` 會關閉 |
 
 ### 進階選用設定
 
@@ -168,11 +246,12 @@ MOPS、TWSE、TPEx 官方來源不需要 token。
 | TTM EPS | 明確 12 個月報告值，或以同基準加權股數核算；沒有可信資料留白 |
 | TTM ROE | 台股：四個連續單季合併淨利／期初期末權益平均；美股：SEC 年度或年初至今重建；缺值不算 |
 | 台股近 365 天已發殖利率 | 有完整發放日、幣別與股價時才算；有拆股／配股風險時留白 |
-| FCF、年度殖利率 | MOPS 彙總續補未提供（缺資本支出、年底股價），仍靠逐檔來源 |
+| FCF、年度殖利率 | FCF 由 MOPS XBRL 年度壓縮檔的營業現金流與資本支出補缺；殖利率用已決議年度股利除以交易所年底未還原收盤價 |
+| 分鐘行情 | 元大 SPARK 1 分 K，只抓有開四模式推播者的追蹤股票與當日有委託的股票；成交分鐘太少的另存標明，不列入當沖 |
 | 美股已發配息日期 | 目前只有 AAPL |
 | ETF 總費用率 | 投信投顧公會「各項費用比率」最近完整年度合計（含交易直接成本），以基金統編對應上市 ETF；年度開始後才成立、期貨信託與上櫃 ETF 留白，不以管理費代替 |
 
-[PR #75](https://github.com/lungDa/Stock-research-robot/pull/75) 的 GitHub Actions 實網 dry run 共涵蓋 1,992 檔；其中 2024 年 EPS 1,986 檔、ROE 1,970、營收 1,947、已決議股利 1,951。依覆蓋率診斷的分母推算，只補這四項時六因子覆蓋率上限約 67.7%（FCF 與殖利率仍缺）；實際提升以合併後的診斷為準。
+六因子覆蓋率的 95% 目標只計上市後年度，上市前沒有公開資料的年度不列入分母；全部年度的比例仍保留供對照。這個數字用來觀察進度，不影響排程開關。
 
 ## 文件
 
