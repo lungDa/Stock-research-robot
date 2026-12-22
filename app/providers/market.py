@@ -2,9 +2,22 @@
 import math, re, time
 import logging
 from threading import Lock
-from yfinance.exceptions import YFRateLimitError
-import pandas as pd
-import yfinance as yf
+
+# yfinance (and pandas through it) are imported on first use: on Render's free plan they were
+# about 40% of the web server's import time, which every cold start pays before /health answers.
+def __getattr__(name):
+    if name == 'yf':
+        import yfinance
+        return yfinance
+    if name == 'pd':
+        import pandas
+        return pandas
+    raise AttributeError(name)
+
+
+def _rate_limit_error():
+    from yfinance.exceptions import YFRateLimitError
+    return YFRateLimitError
 
 def normalize(value):
     value=value.strip().upper()
@@ -21,6 +34,7 @@ def number(value):
 
 def dividend_yield(dividends,price,now=None):
     if not price or dividends.empty: return None
+    import pandas as pd
     now=pd.Timestamp(now or pd.Timestamp.now(tz='UTC'))
     if now.tzinfo is None: now=now.tz_localize('UTC')
     idx=pd.to_datetime(dividends.index,utc=True)
@@ -41,6 +55,7 @@ def _pause(endpoint,seconds):
 def _optional_info(ticker):
     if _cooling('info'):
         return {}, ['Yahoo基本資料冷卻中；本次僅使用日線，存股資料尚不完整。']
+    YFRateLimitError=_rate_limit_error()
     try:
         info=ticker.info or {}
         if not isinstance(info,dict) or not info:
@@ -58,6 +73,8 @@ def _optional_info(ticker):
 def _history(symbol):
     if _cooling('history'):
         raise RuntimeError('Yahoo行情仍在限流冷卻中，請稍後再試')
+    import yfinance as yf
+    YFRateLimitError=_rate_limit_error()
     last=None
     for attempt in range(3):
         try:
@@ -81,6 +98,7 @@ def fetch(symbol):
     if symbol.endswith(('.TW', '.TWO')):
         from app.providers.taiwan_official import fetch as fetch_official
         return fetch_official(symbol)
+    import pandas as pd
     ticker,hist=_history(symbol)
     # 技術分析採還原收盤價，避免拆股/除息直接扭曲均線。
     close=hist['Adj Close'] if 'Adj Close' in hist else hist['Close']
