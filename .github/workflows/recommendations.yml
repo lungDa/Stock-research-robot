@@ -32,6 +32,10 @@ on:
         description: 'morning/evening only: still send until midnight (used by ranking-wake.yml)'
         type: boolean
         default: false
+      early:
+        description: 'with catch_up: may start 12 min before the slot, pushes wait for 11:30/19:30 (used by ranking-wake.yml)'
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -51,6 +55,7 @@ jobs:
       RANKING_SLOT: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_run') && 'auto' || inputs.slot || 'evening' }}
       SEND_RANKING: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_run' || inputs.send }}
       RANKING_CATCH_UP: ${{ github.event_name == 'workflow_dispatch' && inputs.catch_up }}
+      RANKING_EARLY: ${{ github.event_name == 'workflow_dispatch' && inputs.early }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -74,5 +79,6 @@ jobs:
           args=(--slot "$RANKING_SLOT")
           if [ "$SEND_RANKING" = "true" ]; then args+=(--send); fi
           if [ "$RANKING_CATCH_UP" = "true" ] && [ "$RANKING_SLOT" != "auto" ]; then args+=(--catch-up); fi
+          if [ "$RANKING_CATCH_UP" = "true" ] && [ "$RANKING_EARLY" = "true" ] && [ "$RANKING_SLOT" != "auto" ]; then args+=(--early); fi
           python -m jobs.maintenance_guard
           python -m jobs.recommend "${args[@]}"
