@@ -34,4 +34,6 @@ jobs:
           TRADE_SIGNING_KEY: ${{ secrets.TRADE_SIGNING_KEY }}
           TRADE_OWNER_LINE_ID: ${{ secrets.TRADE_OWNER_LINE_ID }}
           LINE_CHANNEL_ACCESS_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
+          # Same switch as spark-live.yml, read only to report whether the entry-risk gate is on.
+          TRADE_ENTRY_RISK_ENFORCE: ${{ vars.TRADE_ENTRY_RISK_ENFORCE }}
         run: python -m jobs.ledger_check

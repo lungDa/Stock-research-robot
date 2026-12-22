@@ -93,6 +93,7 @@ def test_run_stores_only_complete_summaries_and_prints_no_symbols(monkeypatch):
     assert stored['spark:intraday:failed:2026-12-15'] == {'symbols': ['6488.TWO']}
     assert reserved == [('spark:intraday:login:2026-12-15', 2), ('spark:account:login:2026-12-15', 7)]
     assert result['last_bar_times'] == {'13:30': 1, '10:40': 1}
+    assert result['incomplete_reasons'] == {'few_bars': 1}
     assert 'TW' not in str({k: v for k, v in result.items() if k != 'session'})
 
 
@@ -250,3 +251,19 @@ def test_budget_used_reads_without_reserving():
     assert budget_used('spark:test:x') == 0
     assert reserve_budget('spark:test:x', 2)
     assert budget_used('spark:test:x') == 1 and budget_used('spark:test:x') == 1
+
+
+def test_incomplete_reason_codes_name_the_failed_check():
+    day = '2026-12-15'
+    assert minute.summarize_why(bars(), day)[1] == ''
+    assert minute.summarize_why(bars(count=200), day) == (None, 'few_bars')
+    assert minute.summarize_why(bars()[:-1], day) == (None, 'no_close_bar')
+    late = bars(count=275)[5:]   # Enough bars, but the first one is 09:06.
+    assert minute.summarize_why(late, day) == (None, 'late_first_bar')
+    gap = [b for b in bars() if not b['time'].startswith(day + 'T13:00')]
+    assert minute.summarize_why(gap, day) == (None, 'no_1300_bar')
+    dup = bars() + [bars()[3]]
+    assert minute.summarize_why(dup, day) == (None, 'duplicate_time')
+    bad = bars(); bad[5] = {**bad[5], 'volume_raw': -1}
+    assert minute.summarize_why(bad, day) == (None, 'bad_value')
+    assert minute.summarize_why([{'time': 'x'}], day) == (None, 'bad_row')

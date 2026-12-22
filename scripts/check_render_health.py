@@ -2,6 +2,9 @@
 
 A free Render instance that is waking up answers HTTP 429 (or 502/503/504), or a
 timeout / connection error (2026-12-20/21: 13 of the last 100 runs failed this way).
+The edge 429 comes back at once, so the time budget, not a small attempt count, must
+bound the retries: 2026-12-22 10:23 four instant 429s used only 30 s of a cold start
+that took 90 s (request 02:23:50Z, server up 02:25:20Z).
 /health retries those; /ready (which queries the database) retries only an edge 429.
 At most MAX_ATTEMPTS requests inside BUDGET_SECONDS, enforced by a hard timer when
 run as a script; anything else fails at once with fixed text.
@@ -20,7 +23,7 @@ MAX_BYTES = 16 * 1024
 BUDGET_SECONDS = 150          # All attempts together; the workflow step allows 3 minutes.
 FIRST_TIMEOUT = 65            # A cold start usually answers within a minute.
 MIN_ATTEMPT_SECONDS = 10      # Not worth another request with less time than this left.
-MAX_ATTEMPTS = 4
+MAX_ATTEMPTS = 12            # Safety cap; BUDGET_SECONDS is the real bound (5+10+15x... s waits).
 RETRY_STATUSES = frozenset({429, 502, 503, 504})
 MIN_WAIT, MAX_WAIT = 2, 15    # Bounds on Retry-After / back-off between attempts.
 

@@ -11,7 +11,9 @@ def test_needs_key():
 
 def test_clean_ledger_sends_nothing():
     sent = []
-    assert lc.run(KEY, snapshot=lambda: ('', {}, []), send=lambda *a: sent.append(a)) == {'state': 'ok'}
+    result = lc.run(KEY, snapshot=lambda: ('', {}, []), send=lambda *a: sent.append(a))
+    assert result['state'] == 'ok'
+    assert result['entry_risk'] == {'enforced': True, 'setting_valid': True, 'would_block': False, 'reasons': []}
     assert sent == []
 
 
@@ -36,3 +38,9 @@ def test_field_edit_with_old_mac_is_caught(monkeypatch):
         s.get(ledger.LiveIntent, 'z' * 20).state = 'done'
     assert ledger.unkeyed_problem() == ''          # Invisible without the key...
     assert lc.run(KEY)['problem'] == 'row_changed'  # ...caught with it.
+
+
+def test_entry_risk_reports_codes_and_the_switch():
+    verdict = lc.entry_risk({**KEY, 'TRADE_ENTRY_RISK_ENFORCE': 'false'}, {}, [], date(2026, 12, 22),
+                            gate=lambda rows, owner, day, key: {'blocked': True, 'reasons': ['drawdown']})
+    assert verdict == {'enforced': False, 'setting_valid': True, 'would_block': True, 'reasons': ['drawdown']}
