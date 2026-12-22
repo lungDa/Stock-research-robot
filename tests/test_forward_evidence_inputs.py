@@ -246,16 +246,26 @@ def run_at(root, when, *, sessions=(), reports=()):
 def test_entries_from_runs_started_at_or_after_the_cutoff_never_count(tmp_path, branch):
     revised = april_report('2330').replace('測試'.encode(), b'late')
     cutoff = datetime(2024, 5, 11, tzinfo=TAIPEI)
-    run_at(branch, cutoff - timedelta(seconds=1), reports=[('2002', revised.replace(b'2330', b'2002'))])
+    run_at(branch, cutoff - timedelta(seconds=1), sessions=[('2303', 5)],
+           reports=[('2002', revised.replace(b'2330', b'2002'))])
     run_at(branch, cutoff, sessions=[('2330', 5)], reports=[('2330', revised)])
     record = fi.build(branch, tmp_path / 'w', '2024-04', '2024-04', SYMBOLS)
     assert record['cutoff'] == cutoff.isoformat()
     assert record['reports']['2330-2024-04'] == hashlib.sha256(april_report('2330')).hexdigest()
     assert record['reports']['2002-2024-04'] == hashlib.sha256(revised.replace(b'2330', b'2002')).hexdigest()
     assert record['archives']['2330']['sessions'] == 4      # 04-05 was stored at the cutoff.
+    assert record['archives']['2303']['sessions'] == 5      # ...and one second before it.
     assert not fi.snapshot_final(record)
     run_at(branch, cutoff + timedelta(days=1), reports=[('2002', april_report('2002'))])
     assert fi.snapshot_final(fi.build(branch, tmp_path / 'w2', '2024-04', '2024-04', SYMBOLS))
+
+
+def test_a_damaged_file_after_the_cutoff_still_blocks(tmp_path, branch):
+    run_at(branch, datetime(2024, 5, 20, tzinfo=TAIPEI), sessions=[('2330', 5)])
+    path = branch / 'bars' / '2330' / '2024-04-05.csv'
+    path.write_bytes(path.read_bytes() + b'x')
+    with pytest.raises(fi.ForwardDataError, match='does not match'):
+        fi.build(branch, tmp_path / 'w', '2024-04', '2024-04', SYMBOLS)
 
 
 def test_registered_run_refuses_a_snapshot_without_a_run_after_the_cutoff(tmp_path, monkeypatch, capsys):

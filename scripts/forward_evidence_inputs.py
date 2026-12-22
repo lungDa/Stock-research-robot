@@ -145,13 +145,12 @@ def canonical_sessions(root, entries, cutoff):
         raise ForwardDataError('session files and manifest entries differ')
     sessions = {}
     for key, (when, entry) in first.items():
-        if when >= cutoff:
-            continue   # Stored after the cutoff: never part of this evaluation.
         data = files[key].read_bytes()
         if sha256(data) != entry['sha256']:
             raise ForwardDataError(f'{key[0]} {key[1]} does not match its manifest entry')
         check_session(*key, data, entry['rows'])
-        sessions[key] = data
+        if when < cutoff:   # Stored at or after the cutoff: checked, never evaluated.
+            sessions[key] = data
     return sessions
 
 
