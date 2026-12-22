@@ -66,6 +66,13 @@ INTRADAY = 'spark-intraday.yml'
 INTRADAY_SINCE = clock_time(13, 45)
 INTRADAY_AT = clock_time(13, 50)
 INTRADAY_LAST = clock_time(14, 30)
+# ledger-check.yml (20:10 cron, signed ledger + entry-risk check) also ran hours late, so a bad
+# ledger could go unseen until the next morning. After the evening push this run stays (sleeping,
+# no database) until LEDGER_AT on session days and starts it once unless one ran since LEDGER_SINCE.
+LEDGER = 'ledger-check.yml'
+LEDGER_SINCE = clock_time(20, 0)
+LEDGER_AT = clock_time(20, 10)
+LEDGER_LAST = clock_time(21, 0)
 OK_STATES = frozenset({'too_early', 'too_late', 'closed', 'done_for_today', 'relayed'})
 
 
@@ -138,6 +145,10 @@ def intraday_ran_since(since, env):  # pragma: no cover - calls GitHub
     return workflow_ran_since(INTRADAY, since, env, ignore=('cancelled', 'skipped'))
 
 
+def ledger_ran_since(since, env):  # pragma: no cover - calls GitHub
+    return workflow_ran_since(LEDGER, since, env, ignore=('cancelled',))
+
+
 def workflow_ran_since(workflow, since, env, ignore):  # pragma: no cover - calls GitHub
     import requests
     try:
@@ -155,7 +166,7 @@ def workflow_ran_since(workflow, since, env, ignore):  # pragma: no cover - call
 
 def run(env=None, *, clock=time.time, sleep=time.sleep, session=None, read=None, write=None, send=dispatch,
         finished_run=run_finished, reserve=None, used=None, claim=None, daily_since=daily_ran_since,
-        intraday_since=intraday_ran_since):
+        intraday_since=intraday_ran_since, ledger_since=ledger_ran_since):
     env = os.environ if env is None else env
 
     def now():
@@ -177,7 +188,7 @@ def run(env=None, *, clock=time.time, sleep=time.sleep, session=None, read=None,
     from app.services.ranking_diagnostics import github_completed_key, github_latest_key, slot_complete
 
     started = clock()
-    state = {'relay_failed': False, 'daily': None, 'intraday': None}
+    state = {'relay_failed': False, 'daily': None, 'intraday': None, 'ledger': None}
     dispatched, errors = {}, {}
     iso = today.isoformat()
 
@@ -293,13 +304,14 @@ def run(env=None, *, clock=time.time, sleep=time.sleep, session=None, read=None,
         return mark + (RESULT_WAIT if running else RETRY_EVERY)
 
     def result(name, **extra):
-        daily = {k: state[k] for k in ('daily', 'intraday') if state[k]}
+        daily = {k: state[k] for k in ('daily', 'intraday', 'ledger') if state[k]}
         return {'state': name, 'dispatched': dispatched, 'dispatch_errors': errors, **daily, **extra}
 
     daily_at, daily_last = at(DAILY_AT), at(DAILY_LAST)
     # name -> (workflow, start, last, "ran since" reader, since)
     kicks = {'daily': (DAILY, daily_at, daily_last, daily_since, at(DAILY_SINCE)),
-             'intraday': (INTRADAY, at(INTRADAY_AT), at(INTRADAY_LAST), intraday_since, at(INTRADAY_SINCE))}
+             'intraday': (INTRADAY, at(INTRADAY_AT), at(INTRADAY_LAST), intraday_since, at(INTRADAY_SINCE)),
+             'ledger': (LEDGER, at(LEDGER_AT), at(LEDGER_LAST), ledger_since, at(LEDGER_SINCE))}
 
     def start_kick(name):
         """Once per run, inside [start, last): no database access."""
@@ -409,7 +421,9 @@ def run(env=None, *, clock=time.time, sleep=time.sleep, session=None, read=None,
         watching = any((last_run(s) or (0, False))[1] for s in due if s not in open_slots)
         if watching:
             wake.append(min(moment + TICK, day_end))
-        if not open_slots and not upcoming and not watching:
+        # A side dispatch still ahead today keeps this run (asleep) until its time.
+        kick_ahead = any(state[k] is None and moment < last for k, (_, _, last, _, _) in kicks.items())
+        if not open_slots and not upcoming and not watching and not kick_ahead:
             return finish()
         # Side dispatches (Daily, intraday bars) only once no ranking dispatch is due right now.
         kick = next((k for k, (_, begin, last, _, _) in kicks.items()
@@ -417,7 +431,12 @@ def run(env=None, *, clock=time.time, sleep=time.sleep, session=None, read=None,
         if kick:
             start_kick(kick)
             continue
-        target = min(wake + upcoming + [moment + TICK]) if wake or not upcoming else upcoming[0]
+        if wake or (not upcoming and (open_slots or watching)):
+            target = min(wake + upcoming + [moment + TICK])
+        elif upcoming:
+            target = upcoming[0]
+        else:
+            target = day_end   # Only a side dispatch is ahead: sleep straight to it (below).
         for k, (_, begin, _, _, _) in kicks.items():
             if state[k] is None and moment < begin:
                 target = min(target, begin)
