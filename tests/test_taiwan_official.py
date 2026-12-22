@@ -148,3 +148,39 @@ def test_background_snapshot_refetches_a_cut_short_cached_file(monkeypatch):
     assert calls==[]
     assert '7402' in official.snapshot('TWO',background=True)   # background: fetch again
     assert len(calls)==1
+
+
+def test_empty_month_reason_tells_no_data_no_trade_and_broken_apart():
+    detail=official.parse_month_detail
+    assert detail({'stat':'很抱歉，沒有符合條件的資料!'},'TW')==([],'source_no_data')
+    assert detail({'fields':['日期','成交股數','收盤價'],'data':[['115/10/01','0','--'],['115/10/02','0','--']]},'TW')==([],'no_trade')
+    assert detail({'tables':[{'fields':['日 期','成交仟股','收盤'],'data':[]}]},'TWO')==([],'empty_table')
+    with pytest.raises(ValueError):   # Traded but unreadable is a source problem, never "empty".
+        detail({'fields':['日期','成交股數','收盤價'],'data':[['115/10/01','5,000','abc']]},'TW')
+    rows,reason=detail({'fields':['日期','成交股數','收盤價'],'data':[['115/10/01','1,000','10.00'],['115/10/02','0','--']]},'TW')
+    assert len(rows)==1 and reason is None
+
+
+def test_four_mode_gap_names_why_every_month_is_empty(monkeypatch):
+    from datetime import date
+    from app.db import put
+    from app.day_trader import reporting
+    from jobs.refresh_history import months
+    day=date(2026,12,14)
+    keys=[f'official:month:TW:1213:{first:%Y%m}' for first in months(day)]
+    for key in keys:put(key,{'at':1,'data':[]})
+    data={'symbol':'1213.TW','price':10.0}
+    assert reporting._repair_month_history(data,'2026-12-14')[1]=='all_cached_months_empty'  # No reasons yet.
+    for first in months(day):put(official.empty_month_key('TW','1213',first),{'reason':'source_no_data'})
+    assert reporting._repair_month_history(data,'2026-12-14')[1]=='months_source_no_data'
+    for first in months(day):put(official.empty_month_key('TW','1213',first),{'reason':'no_trade'})
+    assert reporting._repair_month_history(data,'2026-12-14')[1]=='months_no_trade'
+
+
+def test_month_fetch_stores_the_empty_reason(monkeypatch):
+    from datetime import date
+    from app.db import get
+    monkeypatch.setattr(official,'_request',lambda *a,**k:{'stat':'很抱歉，沒有符合條件的資料!'})
+    first=date(2026,11,1)
+    assert official.month('1213','TW',first,date(2026,12,14))==[]
+    assert get(official.empty_month_key('TW','1213',first))['reason']=='source_no_data'

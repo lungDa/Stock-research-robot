@@ -24,6 +24,7 @@ STAGING = 'defensive:free_history:'
 CATALOG_CONTRACT = 'whole_catalog_v1'
 CATALOG_PREFIX = 'defensive:action_catalog:'
 PREFIX = 'defensive:adjusted:'
+SYMBOL_SECONDS = 60   # Time per symbol in one call (lease is 180 s for at most two symbols).
 
 
 def price_rows(payload, symbol, start, end, read):
@@ -41,12 +42,25 @@ def price_rows(payload, symbol, start, end, read):
             raise ValueError('adjusted history date is outside verified sessions')
         opening, close = (finite(raw.get(field)) for field in ('open', 'close'))
         if opening is None or close is None or min(opening, close) <= 0:
+            if no_trade_row(raw):
+                continue   # A session with no trade (FinMind gives 0 prices and 0 volume): no row.
             raise ValueError('invalid adjusted price')
         row = {'date': str(day), 'open': opening, 'close': close}
         if day in rows and rows[day] != row:
             raise ValueError('conflicting adjusted history rows')
         rows[day] = row
     return rows
+
+
+def no_trade_row(raw):
+    """FinMind lists a session a thin stock did not trade (e.g. 1213 大飲) with every price 0 and
+    Trading_Volume 0. Only that exact shape is a no-trade day: a 0 price with volume, or with the
+    volume missing, is still a bad row."""
+    volume = finite(raw.get('Trading_Volume'))
+    money = raw.get('Trading_money')
+    prices = [finite(raw.get(field)) for field in ('open', 'close')]
+    return (volume == 0 and (money is None or finite(money) == 0)
+            and all(price is not None and price == 0 for price in prices))
 
 
 def parse(payload, symbol, start, end, read):
@@ -178,6 +192,7 @@ def run(symbols):
             if not valid_calendar(read(f'recommendations:calendar:{year}', {}), year):
                 return fill_calendar(year)
         results = {}
+        call_started = time.monotonic()
         for symbol in symbols:
             key = PREFIX + symbol
             previous = get(key, {})
@@ -190,16 +205,23 @@ def run(symbols):
             for catalog_feed in CATALOG_FEEDS:
                 if states[catalog_feed].get('catalog_contract') != CATALOG_CONTRACT:
                     states[catalog_feed] = {}
-            missing = [(feed, next_window(state, start, end, 366 if feed == DATASET else 1830))
-                       for feed, state in states.items()]
-            missing = [(feed, window) for feed, window in missing if window is not None]
-            if missing:
-                # Each symbol advances one verified source window per call.
+            # Each new session extends all five sources by a day. One window per call could
+            # never keep up with that (1210.TW cycled 1->3->1 of 5 feeds for days), so a call keeps
+            # going until the symbol is complete, a source fails, or the call's time is used.
+            outcome, stop_all, feed = None, False, None
+            for _ in range(2 * len(states)):
+                if time.monotonic() - call_started > SYMBOL_SECONDS * (len(results) + 1):
+                    break
+                missing = [(feed, next_window(state, start, end, 366 if feed == DATASET else 1830))
+                           for feed, state in states.items()]
+                missing = [(feed, window) for feed, window in missing if window is not None]
+                if not missing:
+                    break
                 available = [(feed, window) for feed, window in missing
                              if stamp >= states[feed].get('next_attempt', 0)]
                 if not available:
-                    results[symbol] = {'state':'cooldown'}
-                    continue
+                    outcome = {'state':'cooldown'} if feed is None else None
+                    break
                 feed, window = available[0]
                 state = states[feed]
                 catalog = get(CATALOG_PREFIX + feed, {}) if feed in CATALOG_FEEDS else {}
@@ -210,10 +232,10 @@ def run(symbols):
                         payload = {'status':200,'data':catalog['records']}
                     else:
                         if stamp < get('annual:source:finmind', {}).get('next_attempt', 0):
-                            results[symbol] = {'state':'cooldown'}
-                            continue
+                            outcome = {'state':'cooldown'}
+                            break
                         if not source_slot('defensive_history', 24) or not source_slot('finmind', 100):
-                            results[symbol] = {'state':'budget'}
+                            outcome, stop_all = {'state':'budget'}, True
                             break
                         payload = fetch_json(FINMIND, request_parameters(feed, symbol, window['start'], window['end']),
                                              headers={'Authorization':'Bearer ' + token},
@@ -246,12 +268,12 @@ def run(symbols):
                 except ResourceLimitError as exc:
                     if feed in CATALOG_FEEDS:
                         put(keys[feed], {**state,'catalog_contract':CATALOG_CONTRACT,'next_attempt':stamp+3600})
-                        results[symbol] = {'state':'failed','feed':feed,'reason':'catalog_exceeded_budget'}
-                        continue
+                        outcome = {'state':'failed','feed':feed,'reason':'catalog_exceeded_budget'}
+                        break
                     days = (date.fromisoformat(window['end']) - date.fromisoformat(window['start'])).days + 1
                     put(keys[feed], {**state,'window_days':max(1, days//2),'next_attempt':stamp+60 if days>1 else stamp+3600})
-                    results[symbol] = {'state':'backfilling','feed':feed,'reason':'window_split' if days>1 else 'window_limit'}
-                    continue
+                    outcome = {'state':'backfilling','feed':feed,'reason':'window_split' if days>1 else 'window_limit'}
+                    break
                 except Exception as exc:
                     detail = describe(exc, '台股原始行情／公司行動')
                     # A response that fails the same check again will keep failing: back off
@@ -266,9 +288,14 @@ def run(symbols):
                                      **({'catalog_contract':CATALOG_CONTRACT} if feed in CATALOG_FEEDS else {})})
                     if detail['error_code'] in ('http_401', 'http_403', 'http_429'):
                         put('annual:source:finmind', {'next_attempt':stamp+86400})
-                    results[symbol] = {'state':'failed','feed':feed,**detail,
+                    outcome = {'state':'failed','feed':feed,**detail,
                                        **({'repeats':repeats} if contract else {})}
-                    continue
+                    break
+            if outcome is not None:
+                results[symbol] = outcome
+                if stop_all:
+                    break
+                continue
             try:
                 history = assemble(symbol, start, end, states, read)
             except (ValueError, TypeError, KeyError, OverflowError) as exc:
