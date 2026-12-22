@@ -35,6 +35,24 @@ def _equal_weight_scores(train):
     return scores
 
 
+def _trade_bps(row):
+    case = row["tick_costs_by_slippage_bps"][RANKING_BPS]
+    return 10000 * Decimal(case["net_twd"]) / (Decimal(case["buy_price"]) * SHARES)
+
+
+def _pooled_scores(train):
+    """v2: mean net bps over every peer training trade (each trade weighted
+    equally); a peer with no trades contributes none."""
+    scores = {}
+    for strategy in next(iter(train.values())):
+        ratios = [_trade_bps(row) for rows_by_strategy in train.values() for row in rows_by_strategy[strategy]]
+        scores[strategy] = sum(ratios) / len(ratios)
+    return scores
+
+
+PEER_RULES = ("each", "pooled")
+
+
 def minimum_bar_volume(max_participation_bps):
     if max_participation_bps is None:
         return None
@@ -63,8 +81,16 @@ def _apply_volume_stress(cohort, rows, bars, min_volume):
 
 def cross_symbol_walk_forward(sessions_by_symbol, *, train_sessions=DEFAULT_TRAIN_SESSIONS,
                               test_sessions=DEFAULT_TEST_SESSIONS,
-                              min_train_trades=DEFAULT_MIN_TRAIN_TRADES, max_participation_bps=None):
-    """Pick exits on other stocks' prior sessions and test one fully held-out stock."""
+                              min_train_trades=DEFAULT_MIN_TRAIN_TRADES, max_participation_bps=None,
+                              peer_rule="each"):
+    """Pick exits on other stocks' prior sessions and test one fully held-out stock.
+
+    peer_rule "each" (v1): every peer needs min_train_trades baseline trades;
+    stock-equal ranking. "pooled" (v2, pre-registered 2026-12-21): the peers'
+    trades summed need min_train_trades x number of peers; trade-weighted
+    ranking. The test gate is the caller's and is the same for both."""
+    if peer_rule not in PEER_RULES:
+        raise ValueError("peer_rule must be 'each' or 'pooled'")
     min_volume = minimum_bar_volume(max_participation_bps)
     _validate_windows(train_sessions, test_sessions, min_train_trades)
     symbols = sorted(sessions_by_symbol)
@@ -95,17 +121,27 @@ def cross_symbol_walk_forward(sessions_by_symbol, *, train_sessions=DEFAULT_TRAI
         for holdout in symbols:
             sources = {symbol: rows for symbol, rows in train.items() if symbol != holdout}
             counts = {symbol: len(rows[BASELINE]) for symbol, rows in sources.items()}
-            shortages = [symbol for symbol, n in counts.items() if n < min_train_trades]
             result = {
                 "train_trades_by_symbol": counts,
-                "below_minimum_train_symbols": shortages,
                 "test_matched_trades": sum(cohorts[holdout][day]["matched_signals"] for day in test_days),
                 "selected_strategy": None,
             }
-            if shortages:
+            if peer_rule == "each":
+                shortages = [symbol for symbol, n in counts.items() if n < min_train_trades]
+                result["below_minimum_train_symbols"] = shortages
+                insufficient = bool(shortages)
+            else:
+                # Denominator: every named peer, including ones with no trades.
+                total = sum(counts.values())
+                result.update(total_peer_train_trades=total,
+                              active_peer_count=sum(1 for n in counts.values() if n),
+                              largest_peer_trade_share=(format((Decimal(max(counts.values())) / total).quantize(
+                                  Decimal("0.0001"), rounding=ROUND_HALF_UP), "f") if total else None))
+                insufficient = total < min_train_trades * len(counts)
+            if insufficient:
                 result["status"] = "insufficient_peer_training_trades"
             else:
-                scores = _equal_weight_scores(sources)
+                scores = (_equal_weight_scores if peer_rule == "each" else _pooled_scores)(sources)
                 chosen = min(scores, key=lambda name: (-scores[name], name != BASELINE, name))
                 result["selected_strategy"] = chosen
                 result["peer_training_score_bps"] = format(
@@ -140,10 +176,12 @@ def cross_symbol_walk_forward(sessions_by_symbol, *, train_sessions=DEFAULT_TRAI
         "symbols": symbols,
         "baseline": BASELINE,
         "ranking_slippage_bps_per_side": int(RANKING_BPS),
-        "ranking_method": "equal_weight_peer_mean_net_bps",
+        **({"ranking_method": "equal_weight_peer_mean_net_bps", "min_train_trades_per_peer": min_train_trades}
+           if peer_rule == "each" else
+           {"peer_rule": "pooled", "ranking_method": "pooled_mean_net_bps",
+            "min_total_peer_train_trades": min_train_trades * (len(symbols) - 1)}),
         "train_sessions": train_sessions,
         "test_sessions": test_sessions,
-        "min_train_trades_per_peer": min_train_trades,
         "common_dates_taipei": [day.isoformat() for day in common_days],
         "coverage_by_symbol": {
             symbol: {

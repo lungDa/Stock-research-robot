@@ -727,3 +727,79 @@ chosen without looking at signal counts) or a separately pre-registered v2
 design reported on its own. Lowering any threshold, or choosing stocks by
 signal count, is not allowed.
 
+
+### v2 pre-registration: pooled peer training (registered 2026-12-21, before any v2 run)
+
+Chosen by BOSS after v1 stayed `insufficient_oos_coverage`. This section is
+committed before the code that runs it and before any v2 result exists.
+
+| Item | v2 (`v2_pooled`) |
+| --- | --- |
+| `peer_rule` | `pooled` (v1 = `each`, unchanged default) |
+| Stocks | 2002, 2303, 2330 |
+| Months | 2024-02 to 2026-03 (26 months, same as v1 maximal); custom months refused |
+| Train / test | 20 / 5 common sessions |
+| `min_train_trades` | 5 |
+| Abstain rule | peers' baseline training trades **summed** < 5 × number of peers (10 for 2 peers); a peer with 0 trades no longer forces abstention by itself |
+| Ranking | `pooled_mean_net_bps`: every peer training trade weighted equally (v1 averages within each stock, then across stocks) |
+| Signal, exit candidates, costs, slippage, fills | unchanged from v1 |
+| Gate | unchanged: every stock needs 3 valid folds **and** 20 matched trades; no pooling across stocks |
+| `tradable` | False |
+
+Disclosed per fold (diagnostics only, never part of the gate): total peer
+training trades, active peers and the largest single peer's share.
+
+Expected regression property: with the same inputs, every fold v1 evaluated
+is also evaluated by v2, so matched trades cannot fall below v1 maximal's
+13 / 16 / 19. A drop means a data or implementation error.
+
+Reading rules, fixed now:
+
+- `input_blocked` / `evaluation_blocked`: no research conclusion.
+- `insufficient_oos_coverage`: v2 also lacks evidence; this research line stops.
+- `descriptive_report_ready`: descriptive performance may be shown. Main
+  metric: each stock's `net_delta_twd_by_slippage_bps` at the existing
+  ranking slippage (selected exit minus baseline). All three > 0: consistent
+  descriptive improvement worth an independent test; mixed: no cross-stock
+  evidence; all ≤ 0: no improvement observed. Absolute net P&L and the other
+  slippage cases are always shown; no case is picked afterwards.
+- Not allowed after seeing v2: another month window, a 5-trade pooled
+  threshold, another ranking, or choosing the better of v1 and v2 as
+  confirmation. A technical failure may be re-run with the same spec.
+
+Disclosure: the pooled threshold and trade-weighted ranking were proposed
+after seeing v1's peer shortages and abstentions. The months are the same as
+v1 maximal, so the data already informed the rule design. Folds still train
+before they test, but the result is exploratory and descriptive only: not an
+independent out-of-sample confirmation, not proof the strategy works, and not
+a basis for live trading.
+
+### v2 result (2026-12-21)
+
+Run 50707155704 (commit 867feb9, evidence ID begins `1a4aff4419e8`): 450
+common sessions, status `descriptive_report_ready`. GitHub artifacts cannot be
+downloaded from the development sandbox, so the same spec was run again only to
+print the registered reading in the job log (runs 50708066880 and 50708959423,
+same evidence ID, same coverage).
+
+| Held-out stock | Valid folds / matched trades | Folds with one active peer |
+| --- | ---: | ---: |
+| 2002 | 19 / 39 | 0 |
+| 2303 | 24 / 43 | 0 |
+| 2330 | 25 / 49 | 2 |
+
+Net TWD, selected exit vs baseline (1,000 shares, modeled TW costs):
+
+| Stock | Slippage bps per side | Selected | Baseline | Delta |
+| --- | ---: | ---: | ---: | ---: |
+| 2002 | 0 / 5 / **10** | -4,872 / -8,462 / **-8,512** | -4,522 / -8,410 / **-8,410** | -350 / -52 / **-102** |
+| 2303 | 0 / 5 / **10** | -13,329 / -19,874 / **-20,023** | -13,730 / -20,522 / **-20,522** | +401 / +648 / **+499** |
+| 2330 | 0 / 5 / **10** | -315,098 / -532,842 / **-536,826** | -266,315 / -507,954 / **-507,954** | -48,783 / -24,888 / **-28,872** |
+
+Registered reading: **mixed** (only 2303 improves at the primary 10 bps), so
+there is no cross-stock evidence that choosing exits on peers improves on
+the baseline. Every stock and slippage case loses money in absolute terms for
+both the selected exit and the baseline. The 20-bar breakout entry, as
+modeled, did not make money on these three stocks over 2024-02 to 2026-03.
+Per the stopping rules this research line ends here; this result is
+exploratory and is not a basis for live trading.

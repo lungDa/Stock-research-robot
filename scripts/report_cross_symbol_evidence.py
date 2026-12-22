@@ -6,7 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import urlencode
 
-from app.day_trader.cross_symbol_walk_forward import minimum_bar_volume
+from app.day_trader.cross_symbol_walk_forward import PEER_RULES, minimum_bar_volume
 from app.day_trader.walk_forward import (
     DEFAULT_MIN_TRAIN_TRADES, DEFAULT_TEST_SESSIONS, DEFAULT_TRAIN_SESSIONS,
 )
@@ -23,6 +23,27 @@ EXIT_CODES = {
     "insufficient_oos_coverage": 3,
     "evaluation_blocked": 4,
 }
+
+
+# The registered v2 run (docs/DAY_TRADER_INTEGRATION.md, 2026-12-21): with the
+# same inputs every fold v1 maximal evaluated is evaluated by v2 too, so its
+# matched trades cannot fall below v1 maximal's. A drop is a data or code
+# error, reported as evaluation_blocked rather than read as a result.
+V2_REGISTERED = {"symbols": ["2002", "2303", "2330"],
+                 "months": [f"{y}-{m:02d}" for y, m in
+                            [(2024, m) for m in range(2, 13)] + [(2025, m) for m in range(1, 13)]
+                            + [(2026, m) for m in range(1, 4)]]}
+V1_MAXIMAL_TRADES = {"2002.TW": 13, "2303.TW": 16, "2330.TW": 19}
+
+
+def _peer_training_by_fold(out):
+    """v2 diagnostics without performance: per fold and held-out stock."""
+    keep = ("status", "train_trades_by_symbol", "total_peer_train_trades",
+            "active_peer_count", "largest_peer_trade_share", "test_matched_trades")
+    return [{"test_dates_taipei": fold["test_dates_taipei"],
+             "held_out": {symbol: {k: row[k] for k in keep if k in row}
+                          for symbol, row in fold["held_out_results"].items()}}
+            for fold in out["folds"]]
 
 
 def _validate_request(symbols, months, limits):
@@ -111,13 +132,19 @@ def _test_coverage(result):
             # because a peer had too few training trades.
             "matched_test_trades_upper_bound": sum(fold["test_matched_trades"] for fold in held),
         }
+        if result.get("peer_rule") == "pooled":
+            # v2 diagnostics only: how concentrated the peers' training was.
+            summaries[symbol]["evaluated_folds_single_active_peer"] = sum(
+                1 for fold in completed if fold.get("active_peer_count") == 1)
     return summaries
 
 
 def report(inputs, symbols, months, *, train_sessions=DEFAULT_TRAIN_SESSIONS,
            test_sessions=DEFAULT_TEST_SESSIONS, min_train_trades=DEFAULT_MIN_TRAIN_TRADES,
            min_test_folds=DEFAULT_MIN_TEST_FOLDS, min_test_trades=DEFAULT_MIN_TEST_TRADES,
-           raw_manifest=None, max_participation_bps=None):
+           raw_manifest=None, max_participation_bps=None, peer_rule="each"):
+    if peer_rule not in PEER_RULES:
+        raise ValueError("peer_rule must be 'each' or 'pooled'")
     limits = {"train_sessions": train_sessions, "test_sessions": test_sessions,
               "min_train_trades": min_train_trades, "min_test_folds": min_test_folds,
               "min_test_trades": min_test_trades}
@@ -125,7 +152,9 @@ def report(inputs, symbols, months, *, train_sessions=DEFAULT_TRAIN_SESSIONS,
     symbols = sorted(symbols)
     minimum_bar_volume(max_participation_bps)
     stress_args = {} if max_participation_bps is None else {"max_participation_bps": max_participation_bps}
-    recipe = {"symbols": symbols, "months": list(months), **limits, **stress_args}
+    # v1 ("each") keeps its recipe and evidence ID unchanged.
+    peer_args = {} if peer_rule == "each" else {"peer_rule": peer_rule}
+    recipe = {"symbols": symbols, "months": list(months), **limits, **stress_args, **peer_args}
     with TemporaryDirectory(prefix="cross-symbol-evidence-") as work:
         frozen = Path(work)
         hashes, snapshot_errors = _freeze(inputs, frozen, symbols, months)
@@ -154,7 +183,11 @@ def report(inputs, symbols, months, *, train_sessions=DEFAULT_TRAIN_SESSIONS,
                     "reference_requests": _reference_requests(checked, symbols, months)}
         try:
             out = evaluate(frozen, symbols, months, train_sessions=train_sessions,
-                           test_sessions=test_sessions, min_train_trades=min_train_trades, **stress_args)
+                           test_sessions=test_sessions, min_train_trades=min_train_trades,
+                           **stress_args, **peer_args)
+            expected_ranking = "equal_weight_peer_mean_net_bps" if peer_rule == "each" else "pooled_mean_net_bps"
+            if out["ranking_method"] != expected_ranking:
+                raise ValueError("evaluator used a different peer rule")
             if (out["tradable"] is not False or out["symbols"] != [f"{symbol}.TW" for symbol in symbols]
                     or out["common_dates_taipei"] != checked["common_dates_taipei"]):
                 raise ValueError("preflight and evaluator disagree on research scope or common dates")
@@ -162,6 +195,18 @@ def report(inputs, symbols, months, *, train_sessions=DEFAULT_TRAIN_SESSIONS,
         except (OSError, ValueError, KeyError, TypeError, ArithmeticError):
             return {**result, "status": "evaluation_blocked", "reason": "inconsistent_or_unusable_replay_result"}
 
+    if peer_rule == "pooled":
+        result["peer_training_by_fold"] = _peer_training_by_fold(out)
+        defaults = (train_sessions, test_sessions, min_train_trades, min_test_folds, min_test_trades) == (
+            DEFAULT_TRAIN_SESSIONS, DEFAULT_TEST_SESSIONS, DEFAULT_MIN_TRAIN_TRADES,
+            DEFAULT_MIN_TEST_FOLDS, DEFAULT_MIN_TEST_TRADES)
+        if (defaults and not stress_args and symbols == V2_REGISTERED["symbols"]
+                and list(months) == V2_REGISTERED["months"]):
+            below = {symbol: summaries[symbol]["matched_test_trades"] for symbol, floor in V1_MAXIMAL_TRADES.items()
+                     if summaries[symbol]["matched_test_trades"] < floor}
+            if below:
+                return {**result, "test_coverage_by_symbol": summaries, "status": "evaluation_blocked",
+                        "reason": "below_v1_maximal_trades", "below_v1_maximal_trades": below}
     shortages = {
         symbol: [field for field, required in (("evaluated_folds", min_test_folds),
                                                ("matched_test_trades", min_test_trades))
@@ -190,12 +235,16 @@ def main(argv=None):
     parser.add_argument("--max-participation-bps", type=int,
                         help="optional 1–10000 bps cap per reported volume bar in the common 60m window")
     parser.add_argument("--raw-manifest", type=Path, help="require and verify originals for every stock/month")
+    parser.add_argument("--peer-rule", choices=PEER_RULES, default="each",
+                        help="each (v1): every peer needs --min-train-trades; pooled (v2): the peers' sum "
+                             "needs --min-train-trades x number of peers")
     args = parser.parse_args(argv)
     try:
         result = report(args.inputs, args.symbols, args.months, train_sessions=args.train_sessions,
                         test_sessions=args.test_sessions, min_train_trades=args.min_train_trades,
                         min_test_folds=args.min_test_folds, min_test_trades=args.min_test_trades,
-                        raw_manifest=args.raw_manifest, max_participation_bps=args.max_participation_bps)
+                        raw_manifest=args.raw_manifest, max_participation_bps=args.max_participation_bps,
+                        peer_rule=args.peer_rule)
     except ValueError as exc:
         parser.error(str(exc))
     print(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False))
