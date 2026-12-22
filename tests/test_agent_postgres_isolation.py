@@ -171,3 +171,38 @@ def test_idle_dead_connection_detected_by_pre_ping(pg):
     with pg.begin() as c:
         assert c.execute(text("SHOW transaction_read_only")).scalar_one()=="off"
         assert c.execute(text("SELECT value FROM agent_probe")).scalar_one()==1
+
+def test_postgres_locked_update_waits_for_the_first_writer(pg):
+    """update_locked on real PostgreSQL: a second caller waits for the first transaction and then
+    sees its write, both when the row is new (insert conflict) and when it exists (FOR UPDATE);
+    a failed decide rolls back every key."""
+    import json,threading,time
+    import app.db as db
+    db.Document.__table__.create(pg,checkfirst=True)
+    with pg.begin() as c:
+        c.execute(text("DELETE FROM documents WHERE key LIKE 'pglock:%'"))
+    for round_,before in ((1,None),(2,{'n':2})):  # Round 1: no row yet. Round 2: row exists.
+        inside=threading.Event()
+        seen={}
+        def first(cur):
+            seen['first']=cur
+            inside.set()
+            time.sleep(0.6)  # Hold the lock while the second caller tries.
+            return {'pglock:k':{'n':(cur or {'n':0})['n']+1},'pglock:other':round_},'first'
+        def second(cur):
+            seen['second']=cur
+            return {'pglock:k':{'n':cur['n']+1}},'second'
+        a=threading.Thread(target=lambda:seen.setdefault('a',db.update_locked('pglock:k',first,timeout_seconds=5)))
+        a.start(); assert inside.wait(5)
+        started=time.monotonic()
+        assert db.update_locked('pglock:k',second,timeout_seconds=5)=='second'
+        a.join()
+        assert seen['first']==before and seen['a']=='first'
+        assert time.monotonic()-started>=0.3 and seen['second']==({'n':1} if round_==1 else {'n':3})
+    def broken(cur):
+        raise RuntimeError('decide failed')
+    with pytest.raises(RuntimeError):
+        db.update_locked('pglock:k',broken,timeout_seconds=5)
+    with pg.connect() as c:
+        rows=dict(c.execute(text("SELECT key,payload FROM documents WHERE key LIKE 'pglock:%'")).all())
+    assert json.loads(rows['pglock:k'])=={'n':4} and json.loads(rows['pglock:other'])==2

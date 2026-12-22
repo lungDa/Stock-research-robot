@@ -337,6 +337,44 @@ def put_many_leased(documents, key, owner, seconds=180):
     return True
 
 
+def update_locked(lock_key, decide, timeout_seconds=None):
+    """Read-decide-write in ONE transaction, serialised on document ``lock_key``.
+
+    The row is created if missing (as JSON null) and locked (PostgreSQL FOR UPDATE; SQLite
+    takes its database write lock first). ``decide(current)`` gets the locked document's value
+    and returns (documents_to_write or None, result); the documents are written in the same
+    transaction and ``result`` is returned. A second caller waits for the first to commit
+    and then sees its write, so no waiting loop or lease is needed."""
+    from sqlalchemy import select, update
+    if engine.dialect.name == 'postgresql':
+        from sqlalchemy.dialects.postgresql import insert
+    else:
+        from sqlalchemy.dialects.sqlite import insert
+    deadline = _deadline(timeout_seconds)
+    with Session.begin() as session:
+        _limit_statements(session, deadline)
+        if engine.dialect.name == 'postgresql':
+            session.execute(insert(Document).values(key=lock_key, payload='null')
+                            .on_conflict_do_nothing(index_elements=[Document.key]))
+            payload = session.execute(select(Document.payload).where(Document.key == lock_key)
+                                      .with_for_update()).scalar_one()
+        else:
+            session.execute(update(Document).where(Document.key == lock_key).values(payload=Document.payload))
+            session.execute(insert(Document).values(key=lock_key, payload='null')
+                            .on_conflict_do_nothing(index_elements=[Document.key]))
+            payload = session.execute(select(Document.payload).where(Document.key == lock_key)).scalar_one()
+        documents, result = decide(json.loads(payload))
+        if documents:
+            _forget(documents)
+            _limit_statements(session, deadline)
+            rows = [{'key': k, 'payload': json.dumps(v, ensure_ascii=False, allow_nan=False)}
+                    for k, v in sorted(documents.items())]
+            statement = insert(Document).values(rows)
+            session.execute(statement.on_conflict_do_update(index_elements=[Document.key],
+                                                            set_={'payload': statement.excluded.payload}))
+    return result
+
+
 def budget_used(key):
     """Read-only: how much of a reserve_budget() key is used (0 when absent)."""
     from sqlalchemy import select

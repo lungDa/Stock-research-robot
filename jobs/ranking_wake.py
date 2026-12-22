@@ -4,8 +4,11 @@ GitHub's cron runs hours late or not at all around 11:30 and 19:30 Taipei
 (2026-12-15..17: pushes arrived at 12:58-14:42 and 21:56-23:30, and one evening
 push was never sent). This job is started by any earlier trigger of the day;
 the workflow's concurrency group lets only one copy run at a time (others wait,
-then start and exit in seconds). It sleeps until the slot, then
-dispatches ``recommendations.yml`` for that one slot (catch_up=true, send=true).
+then start and exit in seconds). It sleeps until EARLY_LEAD_MINUTES
+before the slot, then dispatches ``recommendations.yml`` for that one slot
+(catch_up=true, send=true, early=true): the run builds Top 10 first, holds it
+until 11:30 / 19:30, sends it, then builds and sends four-mode (2026-12-21:
+building took 459 s, so a dispatch at the slot reached LINE at 11:38).
 It follows that run and dispatches again every RETRY_EVERY until the slot is
 complete, its retry cap is used, or RETRY_UNTIL passes. Work is for the day the
 run started; a run never carries over into the next day. One run lasts at most
@@ -137,7 +140,9 @@ def run(env=None, *, clock=time.time, sleep=time.sleep, session=None, read=None,
     def at(t):
         return datetime.combine(today, t, TAIPEI).timestamp()
 
-    start_of = {slot: at(t) for slot, t in SLOTS}
+    from app.services.ranking_diagnostics import EARLY_LEAD_MINUTES
+    # Dispatch time; the run itself never sends before the slot time.
+    start_of = {slot: at(t) - EARLY_LEAD_MINUTES * 60 for slot, t in SLOTS}
     retry_until = at(RETRY_UNTIL)
     day_end = datetime.combine(today + timedelta(days=1), clock_time(0), TAIPEI).timestamp()
     deadline = started + RUN_MAX - SPARE
@@ -269,7 +274,7 @@ def run(env=None, *, clock=time.time, sleep=time.sleep, session=None, read=None,
             return None  # The reservation itself took us past the last dispatch time.
         mark, run_id = clock(), None
         try:
-            run_id = send(WORKER, {'slot': slot, 'catch_up': 'true', 'send': 'true'}, env)
+            run_id = send(WORKER, {'slot': slot, 'catch_up': 'true', 'send': 'true', 'early': 'true'}, env)
             accepted = True
         except PermanentDispatchError:
             errors[slot] = errors.get(slot, 0) + 1
