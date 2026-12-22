@@ -73,6 +73,7 @@ LEDGER = 'ledger-check.yml'
 LEDGER_SINCE = clock_time(20, 0)
 LEDGER_AT = clock_time(20, 10)
 LEDGER_LAST = clock_time(21, 0)
+WATCH_QUIET = 20 * 60              # No previous-session check this close to a slot's dispatch.
 OK_STATES = frozenset({'too_early', 'too_late', 'closed', 'done_for_today', 'relayed'})
 
 
@@ -385,10 +386,12 @@ def run(env=None, *, clock=time.time, sleep=time.sleep, session=None, read=None,
     # database reads and one write, only at the start of a run; see jobs/schedule_watch.py).
     if watch is None:
         from jobs.schedule_watch import check_previous as watch
-    try:
-        state['watch'] = watch(today, clock(), session=session, read=read, claim=claim, write=write, env=env)
-    except Exception:
-        state['watch'] = 'error'
+    # Up to a minute of GitHub reads: never in the WATCH_QUIET before a slot's dispatch.
+    if not any(0 <= start_of[s] - clock() < WATCH_QUIET for s, _ in SLOTS):
+        try:
+            state['watch'] = watch(today, clock(), session=session, read=read, claim=claim, write=write, env=env)
+        except Exception:
+            state['watch'] = 'error'
     if closed_today():
         return result('closed')
     while True:

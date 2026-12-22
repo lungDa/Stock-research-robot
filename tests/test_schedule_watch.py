@@ -109,3 +109,25 @@ def test_record_holds_codes_and_numbers_only():
     record = sw.evaluate(DAY, {'daily.yml': [run(21, 5)]}, {}, NEXT_MORNING)
     text = json.dumps(record)
     assert set(record) == {'day', 'items', 'problems'} and 'http' not in text and 'token' not in text
+
+
+def test_on_time_failure_fixed_only_by_a_late_retry_is_late_and_a_running_retry_is_not_ok():
+    late = sw.evaluate(DAY, {'daily.yml': [run(18, 20, 'failure'), run(19, 35)],
+                             'spark-intraday.yml': [run(13, 50)], 'ledger-check.yml': [run(20, 10)]},
+                       {'morning': marker(11, 31), 'evening': marker(19, 31)}, NEXT_MORNING)
+    assert late['items']['daily'] == {'state': 'late', 'minutes': 30}
+    going = sw.evaluate(DAY, {'daily.yml': [run(18, 20, 'failure'), run(18, 40, None, 'in_progress')],
+                              'spark-intraday.yml': [run(13, 50)], 'ledger-check.yml': [run(20, 10)]},
+                        {'morning': marker(11, 31), 'evening': marker(19, 31)}, NEXT_MORNING)
+    assert going['items']['daily'] == {'state': 'running'} and 'daily' in going['problems']
+
+
+def test_unknown_calendar_or_unreadable_github_stores_nothing():
+    store = {}
+    def claim(key, value):
+        store[key] = value
+        return True
+    kwargs = dict(read=lambda k, d=None: store.get(k, d), claim=claim, write=store.__setitem__, env={})
+    assert sw.check_previous(DAY, NEXT_MORNING, session=lambda d: None, runs=lambda *a: [], **kwargs) is None
+    assert sw.check_previous(DAY, NEXT_MORNING, session=lambda d: True, runs=lambda *a: None, **kwargs) == 'unknown'
+    assert store == {}

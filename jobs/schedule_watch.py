@@ -43,6 +43,8 @@ def _minutes(late_by):
 
 
 def evaluate_workflow(day, runs, start, deadline, ignore, now):
+    """Judged by the first SUCCESSFUL run: an on-time failure that only a later retry fixed is
+    late, and failures with a retry still going are 'running', never ok."""
     begin = datetime.combine(day, start, TAIPEI).timestamp()
     due = datetime.combine(day, deadline, TAIPEI).timestamp()
     if now < due:
@@ -51,14 +53,14 @@ def evaluate_workflow(day, runs, start, deadline, ignore, now):
                    and r.get('conclusion') not in ignore), key=lambda r: _stamp(r.get('created_at')))
     if not ours:
         return {'state': 'missing'}
-    first = _stamp(ours[0]['created_at'])
-    done = [r for r in ours if r.get('status') == 'completed']
-    if done and not any(r.get('conclusion') == 'success' for r in done) and len(done) == len(ours):
+    good = [r for r in ours if r.get('status') == 'completed' and r.get('conclusion') == 'success']
+    if not good:
+        if any(r.get('status') != 'completed' for r in ours):
+            return {'state': 'running'}
         return {'state': 'failed', 'runs': len(ours)}
+    first = _stamp(good[0]['created_at'])
     if first > due:
         return {'state': 'late', 'minutes': _minutes(first - due)}
-    if not done:
-        return {'state': 'running'}
     return {'state': 'ok'}
 
 
@@ -102,11 +104,15 @@ def summary_line(record):
 
 
 def previous_session(today, session, limit=10):
+    """The last session before today; None when the calendar cannot say (never guess)."""
     day = today
     for _ in range(limit):
         day -= timedelta(days=1)
-        if session(day) is True:
+        known = session(day)
+        if known is True:
             return day
+        if known is None:
+            return None
     return None
 
 
@@ -119,12 +125,18 @@ def github_runs(workflow, day, env):  # pragma: no cover - calls GitHub
         lo = datetime.combine(day, time(0), TAIPEI).astimezone(timezone.utc)
         hi = lo + timedelta(days=1)
         span = f"{lo:%Y-%m-%dT%H:%M:%SZ}..{hi:%Y-%m-%dT%H:%M:%SZ}"
-        reply = requests.get(f'https://api.github.com/repos/{repo}/actions/workflows/{workflow}/runs',
-                             params={'created': span, 'per_page': 50}, timeout=(5, 15), headers=headers)
-        if reply.status_code != 200:
-            return None
-        return [{k: r.get(k) for k in ('created_at', 'status', 'conclusion')}
-                for r in reply.json().get('workflow_runs') or []]
+        out = []
+        for page in range(1, 4):   # workflow_run wake-ups can add dozens of runs a day.
+            reply = requests.get(f'https://api.github.com/repos/{repo}/actions/workflows/{workflow}/runs',
+                                 params={'created': span, 'per_page': 100, 'page': page},
+                                 timeout=(5, 15), headers=headers)
+            if reply.status_code != 200:
+                return None
+            runs = reply.json().get('workflow_runs') or []
+            out += [{k: r.get(k) for k in ('created_at', 'status', 'conclusion')} for r in runs]
+            if len(runs) < 100:
+                return out
+        return None   # More than 300 runs: cannot be sure the first one is in view.
     except Exception:
         return None
 
@@ -141,6 +153,8 @@ def check_previous(today, now, *, session, read, claim, write, env, runs=github_
     from app.services.ranking_diagnostics import github_completed_key
     markers = {slot: read(github_completed_key(slot, day.isoformat()), None) for slot in SLOT_DEADLINES}
     workflows = {wf: runs(wf, day, env) for wf, *_ in WATCHED.values()}
+    if any(value is None for value in workflows.values()):
+        return 'unknown'   # GitHub unreadable: store nothing, so a later wake tries again.
     record = evaluate(day, workflows, markers, now)
     if claim(key, record):
         write(LATEST, record)
