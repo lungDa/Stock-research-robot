@@ -632,3 +632,18 @@ def test_ledger_check_never_from_2100():
     fake.ledger_ran = False
     fake.chain()
     assert fake.ledger_asked == [] and not [s for s in fake.sent if s[1] == 'ledger-check.yml']
+
+
+def test_capped_unfinished_evening_does_not_poll_the_database_until_the_ledger_kick():
+    """Codex P2: the evening slot used up its retries and never completed; waiting for 20:10 must
+    still be one sleep, not a database look every few minutes."""
+    fake = Fake(at(19, 10))
+    morning_done(fake)
+    fake.ledger_ran = False
+    fake.on_send = lambda f, wf, inputs: None          # Runs never report a result.
+    fake.run_done = True
+    fake.budget[f'ranking:wake:dispatch:{DAY}:evening'] = rw.RETRY_CAP
+    runs = fake.chain()
+    assert [s for s in fake.sent if s[1] == 'ledger-check.yml'] == [('20:10:00', 'ledger-check.yml', None)]
+    assert not [t for t in fake.reads if at(19, 35).timestamp() < t < at(20, 10).timestamp()]
+    assert runs[-1]['state'] == 'unfinished'

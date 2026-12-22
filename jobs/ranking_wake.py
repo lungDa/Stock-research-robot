@@ -431,7 +431,12 @@ def run(env=None, *, clock=time.time, sleep=time.sleep, session=None, read=None,
         if kick:
             start_kick(kick)
             continue
-        target = min(wake + upcoming + [moment + TICK]) if wake or not upcoming else upcoming[0]
+        if wake or (not upcoming and (open_slots or watching)):
+            target = min(wake + upcoming + [moment + TICK])
+        elif upcoming:
+            target = upcoming[0]
+        else:
+            target = day_end   # Only a side dispatch is ahead: sleep straight to it (below).
         for k, (_, begin, _, _, _) in kicks.items():
             if state[k] is None and moment < begin:
                 target = min(target, begin)
