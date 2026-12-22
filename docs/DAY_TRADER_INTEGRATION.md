@@ -834,17 +834,24 @@ Data and verification:
   One source for the whole cohort; no switching.
 - Stored append-only on the branch `data/day-trader-forward`: every download as received, one
   normalized file per completed session (Taipei timestamps), every distinct TWSE `STOCK_DAY`
-  report, and `manifest.jsonl` with SHA-256, retrieval time and collector commit. A stored
+  report, and one new manifest file per run (`manifests/*.jsonl`) with SHA-256, retrieval time
+  and collector commit. The push only ever adds files. A stored
   session is never rewritten; a differing later download is logged as a conflict and the first
   copy is used. The job fails rather than change or delete a stored file.
-- Sessions are verified against the TWSE `STOCK_DAY` closes with the existing preflight rules;
-  rejected sessions are counted and published, never hand-picked.
+- A session is stored only when complete: every 5-minute bar from 09:00 to 13:20 (13:25
+  optional), no duplicates, finite prices. Incomplete downloads are kept as originals and logged
+  as `incomplete`; a later complete download can still become the first copy.
+- Sessions are verified against the TWSE `STOCK_DAY` closes with the existing preflight rules,
+  using for each month the last report retrieved after that month ended (the collector fetches
+  the previous month again during the first 10 days of each month). Rejected sessions are counted
+  and published, never hand-picked.
 - No application database access, secrets, orders or LINE messages.
 - Collection before 2027-01-01 only tests the pipeline and is not part of the cohort.
 - The input adapter that feeds these files to the unchanged evaluator (the current pipeline
   only accepts the pinned archive hashes) must be committed, tested on the historical fixtures
   and its commit recorded here **before 2027-01-01**. If that slips, the cohort start moves to the
-  first month that begins after the adapter commit, and the end moves by the same amount.
+  first month that begins after the adapter commit, and the end moves by the same amount. The
+  same commit freezes the dependency versions and the conflict and verification selection rules.
 
 Reading rules (same as v2): `input_blocked` / `evaluation_blocked` = no conclusion;
 `insufficient_oos_coverage` = stop, no extension; `descriptive_report_ready` = compare each stock's

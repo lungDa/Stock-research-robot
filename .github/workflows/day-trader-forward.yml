@@ -32,28 +32,43 @@ jobs:
           cache-dependency-path: requirements-worker.txt
       - run: pip install --disable-pip-version-check -r requirements-worker.txt
       - name: Check out the data branch (created empty on the first run)
+        env:
+          TOKEN: ${{ github.token }}
         run: |
+          # The token goes in a per-command header, never into a remote URL or saved git config.
+          auth() { git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)" "$@"; }
           git config --global user.name 'github-actions[bot]'
           git config --global user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          if git ls-remote --exit-code --heads origin "$DATA_BRANCH" >/dev/null; then
-            git clone --quiet --single-branch --branch "$DATA_BRANCH" \
-              "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" forward
+          url="https://github.com/${{ github.repository }}.git"
+          if auth ls-remote --exit-code --heads "$url" "$DATA_BRANCH" >/dev/null; then
+            auth clone --quiet --single-branch --branch "$DATA_BRANCH" "$url" forward
           else
-            mkdir forward && cd forward && git init --quiet -b "$DATA_BRANCH"
-            git remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
+            mkdir forward && cd forward && git init --quiet -b "$DATA_BRANCH" && git remote add origin "$url"
             printf 'Append-only data for the Day Trader v2 forward validation.\nSee docs/DAY_TRADER_INTEGRATION.md on main. Never edit or rewrite.\n' > README.md
             git add README.md && git commit --quiet -m "Start forward validation data"
           fi
       - name: Collect
         run: python -m scripts.collect_forward_bars forward
-      - name: Commit and push (append-only)
+      - name: Commit and push (additions only)
+        env:
+          TOKEN: ${{ github.token }}
         run: |
+          auth() { git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)" "$@"; }
           cd forward
           git add -A
           if git diff --cached --quiet; then echo "nothing new"; exit 0; fi
-          if git diff --cached --diff-filter=MD --name-only | grep -q .; then
+          if git diff --cached --diff-filter=a --name-only | grep -q .; then
             echo "::error::a stored file would change or disappear"; exit 1
           fi
           git commit --quiet -m "Forward bars ${GITHUB_RUN_ID}"
-          for i in 1 2 3; do git push --quiet origin "HEAD:$DATA_BRANCH" && exit 0; sleep $((i * 10)); git pull --quiet --rebase origin "$DATA_BRANCH" || true; done
+          for i in 1 2 3; do
+            auth push --quiet origin "HEAD:$DATA_BRANCH" && exit 0
+            sleep $((i * 10))
+            auth fetch --quiet origin "$DATA_BRANCH" || exit 1
+            git rebase --quiet "origin/$DATA_BRANCH" || { git rebase --abort; exit 1; }
+            # After the rebase our commits may still only add files on top of the fetched tip.
+            if git diff --diff-filter=a --name-only "origin/$DATA_BRANCH" HEAD | grep -q .; then
+              echo "::error::rebased commits would change stored files"; exit 1
+            fi
+          done
           exit 1
