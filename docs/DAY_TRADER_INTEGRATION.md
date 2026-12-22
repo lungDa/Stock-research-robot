@@ -853,6 +853,29 @@ Data and verification:
   first month that begins after the adapter commit, and the end moves by the same amount. The
   same commit freezes the dependency versions and the conflict and verification selection rules.
 
+Input adapter (added 2026-12-23, before the cohort):
+
+- `scripts/forward_evidence_inputs.py` rebuilds, from the data branch, exactly the inputs the
+  existing pipeline reads: one `<code>.csv` per stock (cohort sessions only, concatenated in date
+  order, same columns and bar start times as the pinned archive) and, per stock and month, the
+  governing TWSE report with a `batch.json` for the existing `import-batch`.
+- Selection is mechanical: a session counts only if its file matches the first `bars` manifest
+  entry for that stock and date; a file without an entry, or a changed file, stops the build. The
+  governing report is the last retrieval made on or after the first day of the next month; a month
+  without one is left out, so the existing preflight blocks it.
+- `scripts/report_forward_evidence.py` runs build, import, and the unchanged
+  `report_cross_symbol_evidence` with `--peer-rule pooled`, the three stocks, the 18 cohort months
+  and the v2 defaults. It accepts the rebuilt archive hashes through
+  `check_intraday_slippage.use_archive_hashes` (same three stocks only). It refuses to evaluate the
+  cohort before 2028-07-01; `--pipeline-check` works only on months before 2027-01.
+- Equivalence is tested (`tests/test_forward_evidence_inputs.py`): sessions written by the
+  collector and rebuilt by the adapter give the same `out_of_sample` result as the same bars fed
+  through the historical archive path, and tampered or unlisted files block.
+- Collector dependencies are pinned exactly in `requirements-forward.txt` (Python 3.13,
+  installed with `--no-deps`). A version may change only to restore a broken collection, with the
+  same tests passing, and the change is recorded here.
+- Adapter commit: recorded in the next line once committed.
+
 Reading rules (same as v2): `input_blocked` / `evaluation_blocked` = no conclusion;
 `insufficient_oos_coverage` = stop, no extension; `descriptive_report_ready` = compare each stock's
 selected-exit minus baseline net TWD at 10 bps per side: all three > 0 consistent descriptive

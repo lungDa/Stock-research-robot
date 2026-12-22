@@ -20,6 +20,15 @@ ARCHIVE_SHA256 = {
 }
 
 
+def use_archive_hashes(hashes):
+    """Forward validation only (scripts/report_forward_evidence.py): accept the archives that
+    scripts/forward_evidence_inputs.py rebuilt and verified from the data branch instead of the
+    pinned ones. Same three stocks only; the historical pinned checks stay the default."""
+    if set(hashes) != set(ARCHIVE_SHA256) or any(len(str(v)) != 64 for v in hashes.values()):
+        raise ValueError('forward archives must cover exactly the pinned stocks')
+    ARCHIVE_SHA256.update(hashes)
+
+
 SESSION_OPEN = time(9)
 BAR_LENGTH = timedelta(minutes=5)
 REGULAR_BAR_STARTS = frozenset(
