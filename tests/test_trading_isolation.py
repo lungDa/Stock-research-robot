@@ -117,3 +117,47 @@ def test_real_order_paths_never_use_default_limits():
              if isinstance(call.func, ast.Attribute) and call.func.attr == 'from_env'
              and isinstance(call.func.value, (ast.Name, ast.Attribute)) and name_of(call.func.value) == 'OrderLimits'}
     assert found == set()
+
+
+def _jobs(text):
+    """{job name: its text} from a workflow file (jobs are the 2-space keys under ``jobs:``)."""
+    import re
+    if '\njobs:\n' not in text:
+        return {}
+    body = text.split('\njobs:\n', 1)[1]
+    parts = re.split(r'(?m)^  ([A-Za-z0-9_-]+):\s*$', body)
+    return {parts[i]: parts[i + 1] for i in range(1, len(parts) - 1, 2)}
+
+
+def _main_only(job):
+    """True when the job's own ``if:`` (with any deeper-indented continuation lines) requires main."""
+    import re
+    found = re.search(r'(?m)^    if:.*(?:\n      .*)*', job)
+    return bool(found) and "github.ref == 'refs/heads/main'" in found.group(0)
+
+
+def test_order_secrets_stay_in_main_only_workflows_with_the_spark_environment():
+    """Item 01 without a GitHub production environment (BOSS kept repo-level secrets, 2026-12-22):
+    every job that reads an order secret must run only on main and inside YUANTA_SPARK, and the
+    workflow must not start from a push or pull request."""
+    import re
+    order_secrets = re.compile(r'secrets\.(TRADE_SIGNING_KEY|YUANTA_SPARK_\w+)')
+    holders = []
+    folder = ROOT / '.github' / 'workflows'
+    for path in sorted([*folder.glob('*.yml'), *folder.glob('*.yaml')]):
+        text = path.read_text(encoding='utf-8')
+        if not order_secrets.search(text):
+            continue
+        head = text.split('\njobs:\n', 1)[0]
+        assert not re.search(r'(?m)^  (push|pull_request|pull_request_target):', head), path.name
+        jobs = _jobs(text)
+        assert order_secrets.search(''.join(jobs.values())), path.name   # Secrets only inside jobs.
+        for name, job in jobs.items():
+            if not order_secrets.search(job):
+                continue
+            holders.append(f'{path.name}:{name}')
+            assert re.search(r'(?m)^    environment: YUANTA_SPARK\s*$', job), (path.name, name)
+            needs = re.search(r'(?m)^    needs: ([A-Za-z0-9_-]+)\s*$', job)
+            # A job that needs a main-only job never starts on another branch either.
+            assert _main_only(job) or (needs and _main_only(jobs.get(needs.group(1), ''))), (path.name, name)
+    assert {'spark-live.yml:watch', 'ledger-check.yml:check'} <= set(holders)

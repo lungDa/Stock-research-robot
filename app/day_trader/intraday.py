@@ -39,6 +39,12 @@ def summarize(bars, session_date):
 
     bars: SPARK rows {'time': ISO-8601 Taipei, 'open','high','low','close','volume_raw'}.
     """
+    return summarize_why(bars, session_date)[0]
+
+
+def summarize_why(bars, session_date):
+    """(summary, '') or (None, fixed reason code) - the code says which check failed, so
+    a symbol that never gets a summary can be fixed on evidence (no symbol or price in it)."""
     picked = []
     for bar in bars:
         try:
@@ -46,32 +52,34 @@ def summarize(bars, session_date):
             values = [float(bar[k]) for k in ('open', 'high', 'low', 'close')]
             volume = bar['volume_raw']
         except (KeyError, TypeError, ValueError):
-            return None
+            return None, 'bad_row'
         if at.date().isoformat() != session_date or not OPEN <= at.time() <= CLOSE:
             continue
         if not all(isfinite(v) and v > 0 for v in values) or type(volume) is not int or volume < 0:
-            return None
+            return None, 'bad_value'
         picked.append((at, values, volume))
     picked.sort(key=lambda item: item[0])
     # The last bar must be the 13:30 closing auction.
-    if len(picked) < MIN_BARS or picked[-1][0].time() != CLOSE:
-        return None
+    if len(picked) < MIN_BARS:
+        return None, 'few_bars'
+    if picked[-1][0].time() != CLOSE:
+        return None, 'no_close_bar'
     if len({item[0] for item in picked}) != len(picked):
-        return None
+        return None, 'duplicate_time'
     volume = sum(item[2] for item in picked)
     if volume <= 0:
-        return None
+        return None, 'no_volume'
     vwap = sum((v[1] + v[2] + v[3]) / 3 * vol for _, v, vol in picked) / volume
     if picked[0][0].time() > FIRST_BY:
-        return None   # The opening minutes are missing.
+        return None, 'late_first_bar'   # The opening minutes are missing.
     midday = [v[3] for at, v, _ in picked if at.time() == MIDDAY]
     if not midday:
-        return None   # No bar stamped exactly 13:00.
+        return None, 'no_1300_bar'   # No bar stamped exactly 13:00.
     return {'source': SOURCE, 'version': VERSION, 'date': session_date, 'bars': len(picked),
             'first': picked[0][0].isoformat(), 'last': picked[-1][0].isoformat(),
             'open': picked[0][1][0], 'high': max(v[1] for _, v, _ in picked),
             'low': min(v[2] for _, v, _ in picked), 'close': picked[-1][1][3],
-            'vwap': vwap, 'close_1300': midday[-1], 'volume_raw': volume}
+            'vwap': vwap, 'close_1300': midday[-1], 'volume_raw': volume}, ''
 
 
 def verified(summary, session_date, official_close):

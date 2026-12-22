@@ -149,9 +149,11 @@ def run(env=None, *, ctx=None, session_factory=None, symbols=None, clock=time.mo
                         stamp = str(bars[-1].get('time', ''))[11:16]
                         stamp = stamp if len(stamp) == 5 and stamp[2] == ':' and stamp.replace(':', '').isdigit() else 'other'
                         result['last_bar_times'][stamp] = result['last_bar_times'].get(stamp, 0) + 1
-                    summary = minute.summarize(bars, day.isoformat())
+                    summary, why = minute.summarize_why(bars, day.isoformat())
                     if summary is None:
                         result['incomplete'] += 1
+                        reasons = result.setdefault('incomplete_reasons', {})  # Fixed codes, counts only.
+                        reasons[why] = reasons.get(why, 0) + 1
                         failed.add(symbol)
                         ctx['put_many']({failed_key: {'symbols': sorted(failed)}})
                         continue

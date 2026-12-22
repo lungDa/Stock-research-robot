@@ -201,6 +201,17 @@ def test_fills_are_paired_with_the_session_close():
     assert buy['close_paired_orders'] == 1 and buy['close_unpaired_orders'] == 1
     assert buy['value_weighted_slippage_vs_close_bps'] == pytest.approx((99.5 - 99) / 99 * 10000)
     assert sell['value_weighted_slippage_vs_close_bps'] == pytest.approx((106 - 105) / 106 * 10000)
+    # Order by order: each settled fill next to its own session close (newest last).
+    fills = report['recent_fills']
+    assert [(f['date'], f['side'], f['close']) for f in fills] == [
+        ('2026-12-01', 'buy', '99'), ('2026-12-02', 'sell', '106'), ('2026-12-03', 'buy', None)]
+    assert fills[0]['average'] == '99.5000' and fills[0]['slippage_vs_close_bps'] == pytest.approx(50.505, abs=1e-3)
+    assert fills[2]['slippage_vs_close_bps'] is None
+    from app.trading.live_report_text import format_report
+    text = format_report(report)
+    assert '最近成交（均價對當日收盤，正＝較差）：' in text
+    assert '12-01 2330 買 1,000 股 均價 99.50｜收盤 99.00｜+50.5 bps' in text
+    assert '12-03 2317 買 1,000 股 均價 50.00｜沒有收盤價可比' in text
     # Without prices the ledger figures are unchanged and nothing is paired.
     plain = build_live_performance(intents, rows, owner=OWNER)
     assert plain['execution']['buy']['value_weighted_slippage_vs_close_bps'] is None
@@ -259,3 +270,15 @@ def test_partial_ledger_is_never_shown_as_certain():
     text = format_report(report, evaluate(report))
     assert '1 筆帳本異常未計入' in text and '可驗證紀錄中沒有已結算持倉' in text and '目前沒有持倉' not in text
     assert '資料不完整，僅依有效帳本試算' in text
+
+
+def test_recent_fills_follow_settlement_order_within_a_session():
+    a = order('r1', 'buy', '2026-12-01', 1000, 100, 1000, 100000, symbol='2330')
+    b = order('r2', 'buy', '2026-12-01', 1000, 50, 1000, 50000, symbol='1101')
+    a.updated_at, b.updated_at = 2.0, 1.0       # 1101 settled first, though it sorts first by code too
+    c = order('r3', 'buy', '2026-12-01', 1000, 60, 1000, 60000, symbol='0050')
+    c.updated_at = 3.0                          # settled last although its code sorts first
+    report = build_live_performance([intent('r1', state='holding'), intent('r2', symbol='1101', state='holding'),
+                                     intent('r3', symbol='0050', state='holding')], [a, b, c], owner=OWNER)
+    assert [f['symbol'] for f in report['recent_fills']] == ['1101', '2330', '0050']
+    assert all('_at' not in f for f in report['recent_fills'])
