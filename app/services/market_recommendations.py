@@ -100,6 +100,42 @@ def missing_price_reason(snap,code,target,catalog):
     registry_state='registry_unavailable' if not catalog else 'in_registry' if code in catalog else 'not_in_registry'
     return reason,registry_state
 
+COLLECT_READERS = 3  # Concurrent reads: the full-market pass is ~300 small round trips, so it is
+                     # bound by database latency, not CPU. Stays below the engine's pool (3 + 2).
+
+
+def _prefetched(batches,keys_for,deadline):
+    """Yield (batch, documents) in order while the next COLLECT_READERS batches are read in the
+    background. The deadline is checked before each batch, as before; on any exit the reads not yet
+    started are cancelled."""
+    from collections import deque
+    from concurrent.futures import ThreadPoolExecutor
+    if not batches:
+        return
+    if time.monotonic()>deadline:raise TimeoutError('全市場排名超過時間預算；不發送不完整批次')
+    pool=ThreadPoolExecutor(max_workers=COLLECT_READERS)
+
+    def read(batch):
+        # Each read is bounded by what is left of the budget, so a stalled read cannot hold the
+        # pass (or the cleanup that waits for it) past the deadline.
+        return pool.submit(get_many,keys_for(batch),timeout_seconds=max(1.0,deadline-time.monotonic()))
+    try:
+        queue=deque();upcoming=iter(batches)
+        for batch in upcoming:
+            queue.append((batch,read(batch)))
+            if len(queue)>=COLLECT_READERS:break
+        while queue:
+            if time.monotonic()>deadline:raise TimeoutError('全市場排名超過時間預算；不發送不完整批次')
+            batch,future=queue.popleft()
+            documents=future.result()
+            following=next(upcoming,None)
+            if following is not None:
+                queue.append((following,read(following)))
+            yield batch,documents
+    finally:
+        pool.shutdown(wait=True,cancel_futures=True)
+
+
 def collect(symbols,snapshots,target,user,deadline):
     from app.providers.taiwan_official import build_result
     from app.services.market_coverage import registry,cached_target_price,positive
@@ -113,12 +149,13 @@ def collect(symbols,snapshots,target,user,deadline):
     from app.providers.corporate_actions import SYMBOL_FEEDS,CATALOG_FEEDS,catalog_key,attach as adjust_technicals
     base.update({**{catalog_key(f):{} for f in CATALOG_FEEDS},**get_many([catalog_key(f) for f in CATALOG_FEEDS])})
     batch_size = 80 // (7 + len(SYMBOL_FEEDS))
-    for offset in range(0,len(symbols),batch_size):
-        if time.monotonic()>deadline:raise TimeoutError('全市場排名超過時間預算；不發送不完整批次')
-        batch=symbols[offset:offset+batch_size];keys=[]
+
+    def keys_for(batch):
+        keys=[]
         for s in batch:keys+=['quote:'+s,'twdaily:quote:'+s,'annual:shared:'+s,'annual:'+user+':'+s,'eps:official:'+s,'financial:official:'+s,'cashflow:official:'+s]
-        keys+=['corporate:feed:'+s+':'+feed for s in batch for feed in SYMBOL_FEEDS]
-        docs={**base,**get_many(keys)}
+        return keys+['corporate:feed:'+s+':'+feed for s in batch for feed in SYMBOL_FEEDS]
+    for batch,fetched in _prefetched([symbols[o:o+batch_size] for o in range(0,len(symbols),batch_size)],keys_for,deadline):
+        docs={**base,**fetched}
         for s in batch:
             code,market=s.rsplit('.',1);meta=base['fundamentals:index:'+market].get(code,{})
             kind=meta.get('fields',{}).get('kind',{}).get('value');cached=docs.get('quote:'+s,{})
