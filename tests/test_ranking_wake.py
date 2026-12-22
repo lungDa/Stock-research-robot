@@ -571,3 +571,17 @@ def test_spark_intraday_check_never_from_1430():
     morning_done(fake)
     fake.chain()
     assert fake.intraday_asked == [] and not [s for s in fake.sent if s[1] == 'spark-intraday.yml']
+
+
+def test_spark_intraday_not_started_when_the_github_read_ends_after_1430():
+    fake = Fake(at(14, 29, 50))
+    fake.on_send = succeed
+    morning_done(fake)
+
+    def slow(since, env):
+        fake.t += 30          # The read itself takes 30 s and ends at 14:30:20.
+        return False
+    fake.intraday_since = slow
+    runs = fake.chain()
+    assert not [s for s in fake.sent if s[1] == 'spark-intraday.yml']
+    assert any(r.get('intraday') == 'too_late' for r in runs)

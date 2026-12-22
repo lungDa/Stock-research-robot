@@ -303,8 +303,11 @@ def run(env=None, *, clock=time.time, sleep=time.sleep, session=None, read=None,
 
     def start_kick(name):
         """Once per run, inside [start, last): no database access."""
-        workflow, _, _, ran_since, since = kicks[name]
+        workflow, _, last, ran_since, since = kicks[name]
         ran = ran_since(since, env)
+        if ran is False and clock() >= last:
+            state[name] = 'too_late'   # The read took us past the window: do not start it now.
+            return
         if ran is None:
             state[name] = 'unknown'   # Cannot tell: a second run would only cost minutes, but stay quiet.
         elif ran:
@@ -372,11 +375,6 @@ def run(env=None, *, clock=time.time, sleep=time.sleep, session=None, read=None,
         moment = clock()
         if moment >= day_end:
             return finish()
-        kick = next((k for k, (_, begin, last, _, _) in kicks.items()
-                     if state[k] is None and begin <= moment < last), None)
-        if kick:
-            start_kick(kick)
-            continue
         # Evening before morning, like recommend.py's auto mode after 19:30.
         due = [s for s, _ in reversed(SLOTS) if moment >= start_of[s] and not complete(s)]
         open_slots = [s for s in due if moment < retry_until and spent(s) < RETRY_CAP]
@@ -413,6 +411,12 @@ def run(env=None, *, clock=time.time, sleep=time.sleep, session=None, read=None,
             wake.append(min(moment + TICK, day_end))
         if not open_slots and not upcoming and not watching:
             return finish()
+        # Side dispatches (Daily, intraday bars) only once no ranking dispatch is due right now.
+        kick = next((k for k, (_, begin, last, _, _) in kicks.items()
+                     if state[k] is None and begin <= moment < last), None)
+        if kick:
+            start_kick(kick)
+            continue
         target = min(wake + upcoming + [moment + TICK]) if wake or not upcoming else upcoming[0]
         for k, (_, begin, _, _, _) in kicks.items():
             if state[k] is None and moment < begin:
