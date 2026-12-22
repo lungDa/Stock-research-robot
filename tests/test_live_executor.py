@@ -1755,3 +1755,25 @@ def test_display_copies_and_test_cards_are_never_executed():
     broker = Broker()
     run(make(broker), at(DAY1, 9, 0, 5))
     assert broker.sent == []
+
+
+def test_report_matching_moved_unchanged():
+    """Split step 2: the matching rules live in live_matching; the executor delegates."""
+    import ast
+    from pathlib import Path
+    from types import SimpleNamespace
+    from app.trading import live_executor as lx, live_matching as lm
+    assert lx.ODD_APCODES is lm.ODD_APCODES
+    tree = ast.parse(Path(lm.__file__).read_text(encoding='utf-8'))
+    imported = {n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)}
+    imported |= {a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
+    assert imported == {'decimal', 'app.trading.live_calculations'}   # No ledger, SDK or I/O.
+    order = SimpleNamespace(symbol='2330', side='buy', board='odd', price='50.00', shares=10)
+    item = {'CompanyNo': '2330', 'MarketNo': '5', 'Account': 'A1', 'OrderType': '0', 'BS': 'B',
+            'APCode': '4', 'Price': '50', 'OR_QTY': '10', 'OkQty': '3'}
+    for change, code in [({}, ''), ({'APCode': '0'}, 'board'), ({'OkQty': '11'}, 'overfill'),
+                         ({'BS': 'S'}, 'side'), ({'Price': '50.01'}, 'price')]:
+        row = {**item, **change}
+        assert lx.Executor.mismatch(order, row, 'A1', 'TW') == lm.mismatch(order, row, 'A1', 'TW') == code
+    trade = {'CompanyNo': '2330', 'MarketNo': '1', 'Account': 'A1', 'BS': 'B', 'OrderType': '0', 'OPrice': '50'}
+    assert lx.Executor.trade_mismatch(order, trade, 'A1', 'TW') is lm.trade_mismatch(order, trade, 'A1', 'TW') is False
