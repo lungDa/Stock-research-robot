@@ -11,7 +11,7 @@ concurrency:
 jobs:
   visit:
     runs-on: ubuntu-latest
-    timeout-minutes: 6
+    timeout-minutes: 7
     env:
       PUBLIC_APP_URL: ${{ vars.PUBLIC_APP_URL }}
       RENDER_HEALTH_URL: ${{ vars.RENDER_HEALTH_URL }}
@@ -24,7 +24,7 @@ jobs:
         timeout-minutes: 1
         run: pip install --disable-pip-version-check 'playwright>=1.56,<2'
       - name: Check Render and database readiness
-        timeout-minutes: 2
+        timeout-minutes: 3
         run: python scripts/check_render_health.py --ready
       - name: Visit public app and request wake-up if shown
         if: ${{ !cancelled() }}

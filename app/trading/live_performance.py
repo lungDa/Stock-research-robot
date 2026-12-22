@@ -14,10 +14,11 @@ import json
 import re
 from collections import defaultdict
 from datetime import date, datetime, time
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 
 from app.services.freshness import TAIPEI
 from app.trading.fee_model import fees_for_gross
+from app.trading.live_calculations import _dec
 from app.trading.performance_stats import RealizedEvent, summarize_realized_pnl
 
 OPEN_STATES = ("submitting", "accepted", "unknown")
@@ -30,14 +31,6 @@ SCOPE = "system_orders_settled_fills_estimated_fees"
 def estimated_fees(gross, side, kind):
     """(broker fee, tax) on one order's filled value: standard rate, 20 TWD minimum, whole TWD."""
     return fees_for_gross(gross, side.upper(), kind)
-
-
-def _dec(value):
-    try:
-        number = Decimal(str(value))
-    except (InvalidOperation, TypeError, ValueError):
-        return None
-    return number if number.is_finite() else None
 
 
 def _session_close(day):
