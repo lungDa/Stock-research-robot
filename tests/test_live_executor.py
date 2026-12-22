@@ -1795,3 +1795,36 @@ def test_reconciliation_moved_unchanged():
     imported |= {a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
     assert imported == {'json', 're', 'datetime', 'decimal', 'app.trading', 'app.trading.live_calculations'}
     assert 'live_executor' not in Path(lr.__file__).read_text(encoding='utf-8').split('"""', 2)[2]  # No cycle.
+
+
+def test_settlement_moved_unchanged():
+    """Split step 4: settlement lives in live_settlement; same bodies, same names, same Halt."""
+    import ast
+    import subprocess
+    import sys
+    from pathlib import Path
+    from app.trading import live_common, live_settlement as ls
+    assert issubclass(lx.Executor, ls.SettlementMixin)
+    for name in ('close_day', 'settle', 'unsettled', 'settling_done'):
+        assert getattr(lx.Executor, name) is getattr(ls.SettlementMixin, name), name
+    assert lx.Halt is live_common.Halt and ls.Halt is lx.Halt
+    assert ls.FINAL == lx.FINAL
+    for name in ('buy_left', 'buy_stop', 'money', 'position_problem', 'ledger', 'BUY_RULE_SESSION_DAY',
+                 'Decimal', 'ROUND_HALF_UP', 'json'):
+        assert getattr(ls, name) is getattr(lx, name), name
+    # position / buy_rule resolve through live_executor at call time (tests replace them there).
+    source = Path(ls.__file__).read_text(encoding='utf-8')
+    tree = ast.parse(source)
+    top = {n.module for n in tree.body if isinstance(n, ast.ImportFrom)}
+    assert 'app.trading.live_executor' not in top
+    for order in ('app.trading.live_executor', 'app.trading.live_settlement'):
+        other = ({'app.trading.live_executor', 'app.trading.live_settlement'} - {order}).pop()
+        code = f'import {order}, {other}; import app.trading.live_executor as lx; assert lx.Executor.settle'
+        assert subprocess.run([sys.executable, '-c', code], cwd=Path(lx.__file__).parents[2]).returncode == 0
+
+
+def test_settlement_sees_the_executor_module_position(monkeypatch):
+    from app.trading import live_settlement as ls
+    monkeypatch.setattr(lx, 'position', lambda orders: ('patched', orders))
+    monkeypatch.setattr(lx, 'buy_rule', lambda row, intent: ('rule', row, intent))
+    assert ls.position([1]) == ('patched', [1]) and ls.buy_rule('r', 'i') == ('rule', 'r', 'i')

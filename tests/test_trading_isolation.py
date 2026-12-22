@@ -13,6 +13,7 @@ ORDER_IMPORTERS = {
     'app/providers/yuanta_spark.py',   # validates inside the provider
     'app/trading/live_executor.py',    # the executor
     'app/trading/live_reconciliation.py',  # the executor's report reconciliation (moved from it)
+    'app/trading/live_settlement.py',  # the executor's end-of-day settlement (moved from it)
     'app/api/trade.py',                # signs confirmed cards into the ledger
     'app/channels/commands.py',        # LINE 查單 / 取消
     'app/db.py',                       # registers the ledger tables
