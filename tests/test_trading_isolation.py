@@ -17,6 +17,7 @@ ORDER_IMPORTERS = {
     'app/db.py',                       # registers the ledger tables
     'jobs/spark_live.py',              # runs the executor
     'jobs/trade_wake.py',              # reads the ledger to decide when to wake
+    'jobs/ledger_check.py',            # daily keyed ledger check (read only)
     'app/trading/live_performance.py', # read-only performance report (one verified snapshot)
 }
 

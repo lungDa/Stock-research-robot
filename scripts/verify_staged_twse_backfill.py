@@ -21,7 +21,7 @@ def _review_plan(previous):
         raise ValueError("the previous report has no evidence recipe")
     recipe = evidence["recipe"]
     required = {"symbols", "months", *LIMIT_NAMES}
-    if not required <= recipe.keys() or recipe.keys() - required - {"max_participation_bps"}:
+    if not required <= recipe.keys() or recipe.keys() - required - {"max_participation_bps", "peer_rule"}:
         raise ValueError("unexpected evidence recipe fields")
     symbols, months = recipe["symbols"], recipe["months"]
     if any(not isinstance(v, list) or any(not isinstance(x, str) for x in v) for v in (symbols, months)):
@@ -35,6 +35,11 @@ def _review_plan(previous):
             raise ValueError("invalid volume stress setting")
         gate.minimum_bar_volume(recipe["max_participation_bps"])
         limits["max_participation_bps"] = recipe["max_participation_bps"]
+    if "peer_rule" in recipe:
+        # Only v2 records it; keep it so the repaired run has the same recipe.
+        if recipe["peer_rule"] != "pooled":
+            raise ValueError("invalid peer rule")
+        limits["peer_rule"] = recipe["peer_rule"]
     scope = {(symbol, month) for symbol in symbols for month in months}
     if not repairs <= scope:
         raise ValueError("repair requests fall outside the evidence scope")
