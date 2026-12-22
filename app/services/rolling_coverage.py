@@ -2,6 +2,7 @@
 from collections import Counter
 
 MAX_OBSERVATION_AGE = 7 * 86400
+TARGET_RATIO = 0.95  # Read on listed years only (BOSS 2026-12-22); display, never a gate.
 
 
 def accumulate(previous, symbols, observations, year, now, universe_verified):
@@ -74,8 +75,9 @@ def accumulate(previous, symbols, observations, year, now, universe_verified):
             'missing_by_year_audited': {f: dict(sorted(c.items())) for f, c in sorted(by_year.items())},
             'year_split_symbols': year_split,
             # Items for years before first listing on this exchange (often no
-            # public filing exists). Supplementary view only: the ratio above
-            # and every gate keep the full denominator.
+            # public filing exists). BOSS (2026-12-22): the 95% target is read on
+            # listed years only (coverage_ratio_listed_years); the full-denominator
+            # ratio above stays for reference and no scheduling gate changes.
             # Computed only over observations that carry the listing split
             # (older observations without it are left out, not mixed in).
             'listing_known_symbols': listing_known,
@@ -85,11 +87,15 @@ def accumulate(previous, symbols, observations, year, now, universe_verified):
             'pre_listing_expected_items': pre_expected,
             'pre_listing_missing_items': pre_missing,
             'pre_listing_known_items': pre_expected - pre_missing,
+            'listed_years_known_items': subset_known - (pre_expected - pre_missing),
+            'listed_years_expected_items': subset_expected - pre_expected,
             'coverage_ratio_listed_years': (round((subset_known - (pre_expected - pre_missing)) / (subset_expected - pre_expected), 4)
                                             if subset_expected - pre_expected > 0 else None),
         }
     known = sum(m['known_items'] for m in counts.values())
     expected = sum(m['expected_items_audited'] for m in counts.values())
+    listed_known = sum(m['listed_years_known_items'] for m in counts.values())
+    listed_expected = sum(m['listed_years_expected_items'] for m in counts.values())
     total = len(allowed)
     audited = len(entries)
     full = universe_verified and total > 0 and total == audited
@@ -101,6 +107,13 @@ def accumulate(previous, symbols, observations, year, now, universe_verified):
                         'known_items': known, 'expected_items_audited': expected,
                         'coverage_ratio_audited': round(known/expected,4) if expected else None,
                         'coverage_ratio_market': round(known/expected,4) if full and expected else None,
+                        # The 95% target (BOSS 2026-12-22): listed years only, over the
+                        # audited symbols whose observation carries the listing split.
+                        'target_ratio': TARGET_RATIO, 'target_basis': 'listed_years',
+                        'listed_years_known_items': listed_known,
+                        'listed_years_expected_items': listed_expected,
+                        'listing_known_symbols': sum(m['listing_known_symbols'] for m in counts.values()),
+                        'coverage_ratio_listed_years': round(listed_known/listed_expected,4) if listed_expected > 0 else None,
                         'markets': counts,
                         'unproven_split_symbols': sum(m['unproven_split_symbols'] for m in counts.values()),
                         'observation_max_age_seconds': MAX_OBSERVATION_AGE,
