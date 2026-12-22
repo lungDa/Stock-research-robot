@@ -143,3 +143,47 @@ def score(summary):
 
 def summary_key(session_date, symbol):
     return f'intraday:minute:{session_date}:{symbol}'
+
+
+THIN_KIND = 'thin_session'
+THIN_AFTER = time(14, 30)   # Fetched this late, a short session is final (not a feed still filling).
+
+
+def thin_key(session_date, symbol):
+    """A session with fewer traded minutes than MIN_BARS: kept apart from summary_key on purpose,
+    so complete()/verified() and the 當沖 ranking never see it (eligibility unchanged)."""
+    return f'intraday:minute:thin:{session_date}:{symbol}'
+
+
+def summarize_thin(bars, session_date):
+    """Labelled record of a short session (few_bars), or None when rows are unusable.
+
+    Same row checks as summarize_why; no 13:00/first-bar/close-bar requirements, because an
+    illiquid stock may not trade in those minutes. Not a summary: no vwap-based scoring."""
+    picked = []
+    for bar in bars:
+        try:
+            at = datetime.fromisoformat(bar['time'])
+            values = [float(bar[k]) for k in ('open', 'high', 'low', 'close')]
+            volume = bar['volume_raw']
+        except (KeyError, TypeError, ValueError):
+            return None
+        if at.date().isoformat() != session_date or not OPEN <= at.time() <= CLOSE:
+            continue
+        if not all(isfinite(v) and v > 0 for v in values) or type(volume) is not int or volume < 0:
+            return None
+        picked.append((at, values, volume))
+    if not picked or len(picked) >= MIN_BARS or len({item[0] for item in picked}) != len(picked):
+        return None
+    picked.sort(key=lambda item: item[0])
+    return {'source': SOURCE, 'version': VERSION, 'kind': THIN_KIND, 'reason': 'few_bars', 'date': session_date,
+            'bars': len(picked), 'min_bars': MIN_BARS, 'first': picked[0][0].isoformat(),
+            'last': picked[-1][0].isoformat(), 'open': picked[0][1][0], 'high': max(v[1] for _, v, _ in picked),
+            'low': min(v[2] for _, v, _ in picked), 'close': picked[-1][1][3],
+            'volume_raw': sum(item[2] for item in picked)}
+
+
+def is_thin(record, session_date):
+    return (isinstance(record, dict) and record.get('kind') == THIN_KIND and record.get('source') == SOURCE
+            and record.get('version') == VERSION and record.get('date') == session_date
+            and type(record.get('bars')) is int and 0 < record['bars'] < MIN_BARS)

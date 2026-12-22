@@ -92,13 +92,16 @@ def order_symbols(day_iso, read_orders=None, read_intent=None):
 
 
 def missing(symbols, day, get_many):
-    """Symbols with no stored summary, or one that fails the structural checks."""
+    """Symbols with no stored summary (or one failing the structural checks) and no final
+    short-session record: a stock that traded in too few minutes is not fetched again."""
     keys = {minute.summary_key(day, s): s for s in symbols}
+    thin = {minute.thin_key(day, s): s for s in symbols}
     found = {}
-    items = list(keys)
+    items = list(keys) + list(thin)
     for offset in range(0, len(items), 80):
         found.update(get_many(items[offset:offset + 80]))
-    return [keys[k] for k in items if not minute.complete(found.get(k), day)]
+    done = {s for k, s in thin.items() if minute.is_thin(found.get(k), day)}
+    return [keys[k] for k in keys if not minute.complete(found.get(k), day) and keys[k] not in done]
 
 
 def _context():
@@ -188,13 +191,20 @@ def run(env=None, *, ctx=None, session_factory=None, symbols=None, clock=time.mo
                         result['incomplete'] += 1
                         reasons = result.setdefault('incomplete_reasons', {})  # Fixed codes, counts only.
                         reasons[why] = reasons.get(why, 0) + 1
+                        thin = minute.summarize_thin(bars, day.isoformat()) if why == 'few_bars' else None
+                        if thin is not None and ctx['now']().time() >= minute.THIN_AFTER:
+                            # Final: stored and labelled, never ranked, not fetched again today.
+                            thin['fetched_at'] = time.time()
+                            ctx['put_many']({minute.thin_key(day.isoformat(), symbol): thin})
+                            result['thin_stored'] = result.get('thin_stored', 0) + 1
+                            continue
                         failed.add(symbol)
                         ctx['put_many']({failed_key: {'symbols': sorted(failed)}})
                         continue
                     summary['fetched_at'] = time.time()
                     ctx['put_many']({minute.summary_key(day.isoformat(), symbol): summary})
                     result['stored'] += 1
-        if not result['stored']:
+        if not result['stored'] and not result.get('thin_stored'):
             result['state'] = 'failed'
             result.setdefault('error', 'no_complete_session')
         else:
