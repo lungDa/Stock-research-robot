@@ -386,8 +386,9 @@ def run(env=None, *, clock=time.time, sleep=time.sleep, session=None, read=None,
     # database reads and one write, only at the start of a run; see jobs/schedule_watch.py).
     if watch is None:
         from jobs.schedule_watch import check_previous as watch
-    # Up to a minute of GitHub reads: never in the WATCH_QUIET before a slot's dispatch.
-    if not any(0 <= start_of[s] - clock() < WATCH_QUIET for s, _ in SLOTS):
+    # Up to a minute of GitHub reads: never from WATCH_QUIET before a slot's dispatch until
+    # WATCH_QUIET after it, so a dispatch (or a late wake's catch-up) is never held up.
+    if not any(abs(start_of[s] - clock()) < WATCH_QUIET for s, _ in SLOTS):
         try:
             state['watch'] = watch(today, clock(), session=session, read=read, claim=claim, write=write, env=env)
         except Exception:

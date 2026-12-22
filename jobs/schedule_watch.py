@@ -126,7 +126,7 @@ def github_runs(workflow, day, env):  # pragma: no cover - calls GitHub
         hi = lo + timedelta(days=1)
         span = f"{lo:%Y-%m-%dT%H:%M:%SZ}..{hi:%Y-%m-%dT%H:%M:%SZ}"
         out = []
-        for page in range(1, 4):   # workflow_run wake-ups can add dozens of runs a day.
+        for page in range(1, 5):   # workflow_run wake-ups can add dozens of runs a day.
             reply = requests.get(f'https://api.github.com/repos/{repo}/actions/workflows/{workflow}/runs',
                                  params={'created': span, 'per_page': 100, 'page': page},
                                  timeout=(5, 15), headers=headers)
@@ -136,7 +136,7 @@ def github_runs(workflow, day, env):  # pragma: no cover - calls GitHub
             out += [{k: r.get(k) for k in ('created_at', 'status', 'conclusion')} for r in runs]
             if len(runs) < 100:
                 return out
-        return None   # More than 300 runs: cannot be sure the first one is in view.
+        return None   # 400 or more runs: cannot be sure the first one is in view.
     except Exception:
         return None
 
@@ -156,6 +156,6 @@ def check_previous(today, now, *, session, read, claim, write, env, runs=github_
     if any(value is None for value in workflows.values()):
         return 'unknown'   # GitHub unreadable: store nothing, so a later wake tries again.
     record = evaluate(day, workflows, markers, now)
-    if claim(key, record):
-        write(LATEST, record)
+    write(LATEST, record)   # Before the claim: a failed write here is simply retried next wake.
+    claim(key, record)
     return record['problems']
