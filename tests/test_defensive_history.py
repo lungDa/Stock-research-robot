@@ -56,16 +56,15 @@ def test_worker_reuses_same_close_and_preserves_history_on_provider_failure(monk
 def test_free_windows_resume_without_publishing_incomplete_history(monkeypatch, stored_calendar):
     monkeypatch.setenv('FINMIND_TOKEN', 'fixture')
     monkeypatch.setattr(history, 'local_now', lambda: datetime(2025, 1, 6, 19, tzinfo=TAIPEI))
-    fetch = Mock(return_value={'status':200,'data':[bar('2020-01-06')]})
+    # A call now keeps going through windows; the provider stops it after the first one.
+    fetch = Mock(side_effect=[{'status':200,'data':[bar('2020-01-06')]}, {'status':500}])
     monkeypatch.setattr(history, 'fetch_json', fetch)
     result = history.run(['2330.TW'])
-    assert result['symbols']['2330.TW']['state'] == 'backfilling'
+    assert result['symbols']['2330.TW']['state'] == 'failed'
     assert get(history.PREFIX + '2330.TW') is None
-    first = fetch.call_args.args[1]
+    first = fetch.call_args_list[0].args[1]
     assert first['dataset'] == 'TaiwanStockPrice'
-    fetch.return_value = {'status':200,'data':[]}
-    history.run(['2330.TW'])
-    second = fetch.call_args.args[1]
+    second = fetch.call_args_list[1].args[1]
     assert date.fromisoformat(second['start_date']) > date.fromisoformat(first['end_date'])
 
 
@@ -162,3 +161,43 @@ def test_network_failure_keeps_the_hourly_retry(monkeypatch, stored_calendar):
     assert row['error_code'] == 'timeout' and 'repeats' not in row
     assert state['contract_failures'] == 2  # Kept: a later contract failure still waits 24 h.
     assert round((state['next_attempt'] - time.time()) / 3600) == 1
+
+
+def test_no_trade_session_with_zero_prices_and_volume_is_skipped_not_a_failure(stored_calendar):
+    """1213.TW (12-22 log): FinMind lists days it did not trade with open/close 0 and volume 0.
+    Those are no-trade sessions; any other 0 price is still refused."""
+    start, end = date(2025, 1, 2), date(2025, 1, 6)
+    traded = {'date': '2025-01-06', 'stock_id': '1213', 'open': '10', 'close': '10.5',
+              'Trading_Volume': 1000, 'Trading_money': 10500}
+    idle = {'date': '2025-01-03', 'stock_id': '1213', 'open': 0, 'close': 0, 'max': 0, 'min': 0,
+            'Trading_Volume': 0, 'Trading_money': 0}
+    rows = history.price_rows({'status': 200, 'data': [idle, traded]}, '1213.TW', start, end, get)
+    assert list(rows) == [date(2025, 1, 6)]
+    for bad in ({**idle, 'Trading_Volume': 5}, {k: v for k, v in idle.items() if k != 'Trading_Volume'},
+                {**idle, 'open': 10}, {**idle, 'Trading_money': 100}):
+        with pytest.raises(ValueError, match='invalid adjusted price'):
+            history.price_rows({'status': 200, 'data': [bad, traded]}, '1213.TW', start, end, get)
+
+
+def test_one_call_extends_every_source_to_the_new_session(monkeypatch, stored_calendar):
+    """1210.TW (12-21/22 logs): each new session needs all five sources extended by a day, but a
+    call advanced only one, so 3 calls a day never caught up (completed_feeds 1 -> 3 -> 1)."""
+    monkeypatch.setenv('FINMIND_TOKEN', 'fixture')
+    monkeypatch.setattr(history, 'local_now', lambda: datetime(2025, 1, 7, 19, tzinfo=TAIPEI))
+    window = {'start': '2020-01-06', 'end': '2025-01-06'}
+    for name in (history.DATASET, *history.FEEDS):
+        put(history.STAGING + '1210.TW:' + name, {
+            'coverage_windows': [window], 'catalog_contract': history.CATALOG_CONTRACT,
+            'records': [{'date': '2025-01-06', 'open': 50, 'close': 51}] if name == history.DATASET else []})
+    def fetch(url, params, **k):
+        if params['dataset'] == history.DATASET:
+            return {'status': 200, 'data': [{'date': '2025-01-07', 'stock_id': '1210', 'open': '51', 'close': '52'}]}
+        if params['dataset'] in history.CATALOG_FEEDS:
+            return {'status': 200, 'data': [{'stock_id': '9999', 'date': '2025-01-07'}]}
+        return {'status': 200, 'data': []}
+    calls = Mock(side_effect=fetch)
+    monkeypatch.setattr(history, 'fetch_json', calls)
+    row = history.run(['1210.TW'])['symbols']['1210.TW']
+    assert row['state'] == 'updated', row
+    assert get(history.PREFIX + '1210.TW')['as_of'] == '2025-01-07'
+    assert history.run(['1210.TW'])['symbols']['1210.TW']['state'] == 'cached'

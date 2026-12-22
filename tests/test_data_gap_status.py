@@ -10,7 +10,7 @@ def test_gap_lines_name_symbols_and_reasons(monkeypatch):
     text = commands._gap_lines('U1')
     assert '追蹤清單缺漏 3 檔（行情日 2026-12-22）' in text
     assert '分鐘線成交分鐘不足（已存，不列入當沖）' in text
-    assert '日線官方月檔是空的、分鐘線未取得' in text
+    assert '日線官方月檔是空的（原因未確認）、分鐘線未取得' in text
     assert '日線其他缺口' in text
 
 

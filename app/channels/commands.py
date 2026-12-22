@@ -457,7 +457,9 @@ def handle(user,text):
     return '看不懂這句。可輸入股票代號，或點「全部功能」。'
 
 
-GAP_LABELS = {'month:all_cached_months_empty': '日線官方月檔是空的', 'month:older_month_missing': '日線舊月份未補',
+GAP_LABELS = {'month:all_cached_months_empty': '日線官方月檔是空的（原因未確認）',
+              'month:months_source_no_data': '日線官方查無資料（可能停牌或下市）',
+              'month:months_no_trade': '日線近幾個月都沒有成交', 'month:older_month_missing': '日線舊月份未補',
               'month:only_future_rows': '日線月檔只有更晚的資料', 'month:snapshot_missing': '日線缺當月快照',
               'month:not_continuous': '日線不連續', 'minute:thin_session': '分鐘線成交分鐘不足（已存，不列入當沖）',
               'minute:missing': '分鐘線未取得', 'minute:unverified': '分鐘線收盤價未核對'}
