@@ -601,15 +601,19 @@ def run(seconds=1200, max_requests=60, db=None, fetch=None, now=None, today=None
                 state[label] = {**state.get(label, {}), 'status': 'failed', 'last_attempt': now,
                                 'next_attempt': now + 6 * 3600, 'error': 'rejected_page'}
                 continue
+            audit = {}
             if report == 'tifrs':
-                # Dividends paid are parsed for the dry-run audit but not stored or written yet.
+                # Dividends paid are parsed for the dry-run audit but not stored or written yet:
+                # the stored snapshot stays exactly as before.
+                audit = {k: v for k, v in data.get('stats', {}).items() if k.startswith('dividend')}
                 data = {k: v for k, v in data.items() if k != 'dividends'}
+                data['stats'] = {k: v for k, v in data.get('stats', {}).items() if k not in audit}
             db['put'](key, {'schema': SCHEMA, 'at': now, 'as_of': str(today), 'data': data})
             count = len(snapshot_codes(report, data)) if report in ('tifrs', 'close') else (
                 len(data['final']) if report == 't05st09sub' else len(data))
             result['parsed'][label] = count
             if report == 'tifrs':
-                result.setdefault('xbrl', {})[str(year)] = data.get('stats', {})
+                result.setdefault('xbrl', {})[str(year)] = {**data.get('stats', {}), **audit}
             state[label] = {'status': 'ok', 'at': now, 'count': count}
         db['put'](STATE_KEY, state)
         keys = [SNAPSHOT_KEY.format(report=r, market=m, year=y) for r, m, y in jobs]
