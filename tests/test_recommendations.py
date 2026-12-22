@@ -525,3 +525,28 @@ def test_early_wait_never_touches_the_database(monkeypatch):
     monkeypatch.setattr(j,'renew_lease',renew)
     r=j.run('morning',False,clock['now'],catch_up=True,early=True,sleep=watched_sleep)
     assert r['status']=='sent' and touched==[]
+
+
+def test_early_rechecks_and_builds_once_the_late_market_arrives(monkeypatch):
+    """TWO still partial at 19:18 but complete by 19:23: build then, push at 19:30 (not build at 19:30)."""
+    from app.providers import taiwan_official
+    from app.day_trader import reporting
+    j,clock,pushes,sleep=early_job(monkeypatch,top10_at=datetime(2026,11,10,19,24,tzinfo=TAIPEI),
+                                   four_at=datetime(2026,11,10,19,32,tzinfo=TAIPEI))
+    clock['now']=datetime(2026,11,10,19,18,tzinfo=TAIPEI)
+    calls=[]
+    def snapshot(market,**k):
+        calls.append(clock['now'])
+        done=market=='TW' or clock['now']>=datetime(2026,11,10,19,23,tzinfo=TAIPEI)
+        return {'2412' if market=='TW' else '6488':{'date':'2026-11-10','close':100,'name':'stock'},
+                '_meta':{'complete':done}}
+    monkeypatch.setattr(taiwan_official,'snapshot',snapshot)
+    monkeypatch.setattr(taiwan_official,'dated_tpex_snapshot',lambda day:{})
+    built=[]
+    real_collect=j.collect
+    monkeypatch.setattr(j,'collect',lambda *a:(built.append(clock['now']),real_collect(*a))[1])
+    r=j.run('evening',False,clock['now'],catch_up=True,early=True,sleep=sleep)
+    slot=datetime(2026,11,10,19,30,tzinfo=TAIPEI)
+    assert r['status']=='sent' and pushes[0]=='top10' and clock['top10_sent']==slot
+    assert built and built[0]<slot              # Built before the slot, once the data was in.
+    assert max(calls)<slot                      # No second wait-and-fetch at the slot.
