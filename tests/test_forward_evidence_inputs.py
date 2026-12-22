@@ -231,14 +231,39 @@ def test_governing_report_is_the_last_one_after_month_end_and_ties_block(tmp_pat
         fi.build(branch, tmp_path / 'w2', '2024-04', '2024-04', SYMBOLS)
 
 
-def test_entries_after_the_cutoff_never_count(tmp_path, branch):
+def run_at(root, when, *, sessions=(), reports=()):
+    """Append one collection run started at `when`: extra April sessions and April reports."""
+    manifest, meta = [], {'source': 'yfinance', 'interval': '5m', 'retrieved_at': when.isoformat(),
+                          'collector': 'test'}
+    for code, day in sessions:
+        fb.store_session(root, code, datetime(2024, 4, day).date(), bars_for(day), meta, manifest)
+    for code, raw in reports:
+        fb.store_twse(root, code, '202404', raw, {'retrieved_at': when.isoformat()}, manifest)
+    path = root / 'manifests' / f"{when.strftime('%Y%m%dT%H%M%S%z')}.jsonl"
+    path.write_text(''.join(json.dumps(e, sort_keys=True) + '\n' for e in manifest))
+
+
+def test_entries_from_runs_started_at_or_after_the_cutoff_never_count(tmp_path, branch):
     revised = april_report('2330').replace('測試'.encode(), b'late')
-    assert revised != april_report('2330')
-    fb.collect(branch, datetime(2024, 5, 11, 0, 0, tzinfo=TAIPEI), bars=lambda code: (b'x', []),
-               twse=lambda c, m: revised if c == '2330' else twse(c, m), pause=lambda s: None)
+    cutoff = datetime(2024, 5, 11, tzinfo=TAIPEI)
+    run_at(branch, cutoff - timedelta(seconds=1), reports=[('2002', revised.replace(b'2330', b'2002'))])
+    run_at(branch, cutoff, sessions=[('2330', 5)], reports=[('2330', revised)])
     record = fi.build(branch, tmp_path / 'w', '2024-04', '2024-04', SYMBOLS)
-    assert record['cutoff'] == '2024-05-11T00:00:00+08:00'
+    assert record['cutoff'] == cutoff.isoformat()
     assert record['reports']['2330-2024-04'] == hashlib.sha256(april_report('2330')).hexdigest()
+    assert record['reports']['2002-2024-04'] == hashlib.sha256(revised.replace(b'2330', b'2002')).hexdigest()
+    assert record['archives']['2330']['sessions'] == 4      # 04-05 was stored at the cutoff.
+    assert not fi.snapshot_final(record)
+    run_at(branch, cutoff + timedelta(days=1), reports=[('2002', april_report('2002'))])
+    assert fi.snapshot_final(fi.build(branch, tmp_path / 'w2', '2024-04', '2024-04', SYMBOLS))
+
+
+def test_registered_run_refuses_a_snapshot_without_a_run_after_the_cutoff(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(fi, 'build', lambda *a, **k: {
+        'cutoff': '2028-07-11T00:00:00+08:00', 'latest_retrieval': '2028-07-11T20:30:00+08:00',
+        'archives': {}, 'missing_reports': []})
+    assert runner.run(tmp_path, datetime(2028, 8, 1, tzinfo=TAIPEI)) == runner.REFUSED
+    assert 'data_snapshot_not_final' in capsys.readouterr().out
 
 
 def test_output_directory_must_be_empty(tmp_path, branch):

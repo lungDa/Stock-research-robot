@@ -824,7 +824,7 @@ start in December 2026. No untouched past data can meet the gate.
 | Train / test | 20 / 5 common sessions, both inside the cohort |
 | Abstain | peers' summed baseline training trades < 5 x peers (10 for 2 peers), as v2 |
 | Gate | every stock: 3 valid folds **and** 20 matched trades; no pooling across stocks |
-| Evaluation | once, at or after the cutoff 2028-07-11 00:00 Taipei; only data retrieved before the cutoff counts |
+| Evaluation | once, from a data checkout that already holds a run started on or after 2028-07-12 00:00 Taipei; only runs started before the cutoff 2028-07-11 00:00 Taipei count |
 | `tradable` | False |
 
 Data and verification:
@@ -868,10 +868,14 @@ Input adapter (added 2026-12-23, before the cohort):
   retrieval time, or two runs at the same time stops the build. The governing report is the last
   retrieval made on or after the first day of the next month (Taipei); a tie stops the build; a
   month without one is left out, so the existing preflight blocks it.
-- Cutoff: only manifest entries retrieved before 00:00 Taipei on day 11 of the month after the
-  last cohort month count (2028-07-11 for this cohort; the collector re-fetches the previous
-  month on days 1-10). Because the branch is append-only, every run after the cutoff gives the
-  same inputs; the runner prints the data branch commit it read.
+- Cutoff: only manifest entries from collection runs that started (the run's retrieval time)
+  before 00:00 Taipei on day 11 of the month after the last cohort month count (2028-07-11 for
+  this cohort; the collector re-fetches the previous month on days 1-10). The registered run also
+  needs the data checkout to hold a run that started at least one day after the cutoff, so every
+  counted run (15-minute job limit) has already been pushed; the collection workflow must keep
+  running until then. Because the branch is append-only, every evaluation after that gives the same
+  inputs; the runner prints the data branch commit it read. The integrity checks cover the whole
+  branch, later runs included: a damaged branch gives no evidence.
 - `scripts/report_forward_evidence.py` runs build, import, and the unchanged
   `report_cross_symbol_evidence` with `--peer-rule pooled`, the three stocks, the 18 cohort months
   and the v2 defaults. It accepts the rebuilt archive hashes through

@@ -17,13 +17,14 @@ Selection rules (fixed at registration, applied mechanically):
 - each month's governing TWSE report is the LAST retrieval made on or after the first day of the
   next month (Taipei); a month without one is left out of the batch, so the existing preflight
   blocks it (never guessed);
-- only manifest entries retrieved before the CUTOFF count: 00:00 Taipei on day 11 of the month
+- only manifest entries whose collection run started before the CUTOFF count: 00:00 Taipei on day 11 of the month
   after the last cohort month (the collector re-fetches the previous month on days 1-10), so the
   result is the same whenever it is run after the cutoff;
 - every manifest file must be named after its entries' single retrieval time, every time must be
   timezone-aware and distinct between files, and each counted session file is re-checked (its
   own date, Taipei time, the exact 09:00..13:20 grid with an optional 13:25 bar, finite values,
-  the manifest row count). Anything else stops the build.
+  the manifest row count). Anything else stops the build. These integrity checks cover the whole
+  branch, including runs after the cutoff: a damaged branch gives no evidence.
 """
 import argparse
 import csv
@@ -68,8 +69,17 @@ def next_month_start(month):
 
 
 def cutoff_for(last_month):
-    """Entries retrieved at or after this instant are ignored."""
+    """Entries whose run started at or after this instant are ignored."""
     return next_month_start(last_month).replace(day=CUTOFF_DAY)
+
+
+def snapshot_final(record):
+    """True once the snapshot holds a run that started a full day after the cutoff: every run
+    that started before the cutoff (15-minute job limit) has finished and pushed by then, and the
+    branch is append-only, so nothing counted can still arrive."""
+    latest = record['latest_retrieval']
+    return latest is not None and datetime.fromisoformat(latest) >= (
+        datetime.fromisoformat(record['cutoff']) + timedelta(days=1))
 
 
 def instant(text):
@@ -91,7 +101,7 @@ def read_manifests(root):
                 raise ForwardDataError(f'{path.name}:{number} is not JSON') from exc
         times = {instant(e['retrieved_at']) for e in entries}
         if len(times) != 1:
-            raise ForwardDataError(f'{path.name} mixes retrieval times')
+            raise ForwardDataError(f'{path.name} is empty or mixes retrieval times')
         when = times.pop()
         if path.stem != when.strftime('%Y%m%dT%H%M%S%z'):
             raise ForwardDataError(f'{path.name} is not named after its retrieval time')
@@ -180,7 +190,9 @@ def build(data_dir, out_dir, first_month, last_month, codes=SYMBOLS):
     sessions = canonical_sessions(root, entries, cutoff)
     reports = governing_reports(root, [(w, e) for w, e in entries if w < cutoff], set(codes), set(months))
     (out / 'originals').mkdir(parents=True)
+    latest = max((when for when, _ in entries), default=None)
     record = {'schema_version': 1, 'cohort_months': months, 'cutoff': cutoff.isoformat(),
+              'latest_retrieval': latest.isoformat() if latest else None,
               'archives': {}, 'reports': {}, 'missing_reports': []}
     for code in codes:
         days = sorted(day for c, day in sessions if c == code and day[:7] in months)
