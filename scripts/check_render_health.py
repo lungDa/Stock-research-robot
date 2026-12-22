@@ -69,14 +69,16 @@ def _fetch(request, timeout):
         return response.read(MAX_BYTES + 1)
 
 
-def _body(request, started, sleep, readiness):
+def _body(request, started, sleep, readiness, stats=None):
     """Fetch with bounded retries of waking-up answers; returns (body, attempts)."""
+    stats = {} if stats is None else stats
     attempt = 0
     while True:
         attempt += 1
         left = BUDGET_SECONDS - (time.monotonic() - started)
         if left < MIN_ATTEMPT_SECONDS:
             raise HealthCheckFailed('Render health budget used up')
+        stats['attempts'] = attempt   # Only requests actually sent.
         try:
             body = _fetch(request, min(FIRST_TIMEOUT, left))
         except HealthCheckFailed:
@@ -95,13 +97,13 @@ def _body(request, started, sleep, readiness):
         return body, attempt
 
 
-def check(url, *, readiness=False, sleep=time.sleep):
+def check(url, *, readiness=False, sleep=time.sleep, stats=None):
     if readiness:
         url = url.removesuffix('/health') + '/ready'
     started = time.monotonic()
     request = Request(url, headers={'Accept': 'application/json',
                                    'User-Agent': 'Stock-Lighthouse-Health-Check/1.0'})
-    body, attempts = _body(request, started, sleep, readiness)
+    body, attempts = _body(request, started, sleep, readiness, stats)
     if len(body) > MAX_BYTES:
         raise RuntimeError('Render health response exceeded 16 KiB budget')
     payload = json.loads(body)
@@ -115,6 +117,21 @@ def check(url, *, readiness=False, sleep=time.sleep):
           f'{f" after {attempts} attempts" if attempts > 1 else ""}. LINE delivery is not verified by this check.')
 
 
+def result_line(ok, stats, elapsed, reason):
+    """One fixed-shape JSON line per run for success-rate statistics (scripts/render_health_stats.py).
+    Fixed fields only: no URL, no reply text."""
+    return json.dumps({'schema': 1, 'ok': ok, 'attempts': int(stats.get('attempts', 0)),
+                       'elapsed_ms': int(elapsed * 1000), 'reason': reason}, sort_keys=True)
+
+
+def _reason(exc):
+    text = str(exc)
+    for code in ('budget', 'HTTP 429', 'HTTP 502', 'HTTP 503', 'HTTP 504', 'timeout or connection'):
+        if code in text:
+            return {'budget': 'budget', 'timeout or connection': 'timeout'}.get(code, code.replace('HTTP ', 'http_'))
+    return 'other'
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--ready', action='store_true', help='Verify database connectivity')
@@ -126,11 +143,19 @@ if __name__ == '__main__':
     # Hard stop for the whole check: socket timeouts alone cannot bound a slow trickle.
     signal.signal(signal.SIGALRM, out_of_time)
     signal.setitimer(signal.ITIMER_REAL, BUDGET_SECONDS)
+    stats, began = {}, time.monotonic()
     try:
-        check(checked_url(os.getenv('RENDER_HEALTH_URL', '')), readiness=args.ready)
+        check(checked_url(os.getenv('RENDER_HEALTH_URL', '')), readiness=args.ready, stats=stats)
     except HealthCheckFailed as exc:
+        signal.setitimer(signal.ITIMER_REAL, 0)
         print(f'::error::{exc}')
+        print('RENDER_HEALTH_RESULT ' + result_line(False, stats, time.monotonic() - began, _reason(exc)), flush=True)
         raise SystemExit(1)
+    except Exception:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        print('RENDER_HEALTH_RESULT ' + result_line(False, stats, time.monotonic() - began, 'other'), flush=True)
+        raise
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
+    print('RENDER_HEALTH_RESULT ' + result_line(True, stats, time.monotonic() - began, 'ok'), flush=True)
 
