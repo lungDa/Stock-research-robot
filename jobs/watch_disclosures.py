@@ -271,10 +271,20 @@ def loop(*, seconds=LOOP_SECONDS, relay=False, env=None, clock=time.time, sleep=
     relayed, relay_error = False, ""
     if relay and stop != "maintenance":
         from jobs.github_dispatch import send_retrying
+        last = {}
+
+        def tracked(workflow, env):
+            try:
+                return send(workflow, env)
+            except Exception as exc:
+                last["error"] = exc
+                raise
         try:
-            send_retrying(send, SELF, env, sleep)
+            send_retrying(tracked, SELF, env, sleep)
             relayed = True
-        except Exception as exc:   # The last attempt's error, as before.
+        except Exception as exc:
+            if exc is not last.get("error"):
+                raise   # Not a dispatch failure (e.g. from sleep): propagates, as before.
             relay_error = f"http_{exc.status}" if isinstance(exc, DispatchError) else type(exc).__name__
     result = {"status": stop or "done", "passes": passes, "database_skipped": skipped, "partial_passes": partial,
               "worst_bad_streak": worst_streak, "minutes": int((clock() - started) // 60),
