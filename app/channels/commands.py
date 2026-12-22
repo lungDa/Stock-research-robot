@@ -444,7 +444,7 @@ def handle(user,text):
         dates='、'.join(r.get('data_dates', [])) or '未記錄'
         text=(f"更新：{format_updated_at(r.get('updated_at'))}\n"
               f"涵蓋 {r.get('fresh_count', 0)}/{r.get('universe_size', 0)} 檔（僅本批）｜行情日：{dates}")
-        return text+(_gap_lines(user) if personal else '')
+        return text+((_gap_lines(user)+_schedule_line()) if personal else '')
     if command in ('存股選股','波段選股'):
         report=get('scan:latest',{});key='income' if command=='存股選股' else 'swing'
         from app.services.multifactor import rated_report
@@ -463,6 +463,15 @@ GAP_LABELS = {'month:all_cached_months_empty': '日線官方月檔是空的（�
               'month:only_future_rows': '日線月檔只有更晚的資料', 'month:snapshot_missing': '日線缺當月快照',
               'month:not_continuous': '日線不連續', 'minute:thin_session': '分鐘線成交分鐘不足（已存，不列入當沖）',
               'minute:missing': '分鐘線未取得', 'minute:unverified': '分鐘線收盤價未核對'}
+
+
+def _schedule_line():
+    """The previous session's scheduling problems (jobs/schedule_watch.py), or ''."""
+    from jobs.schedule_watch import LATEST, summary_line
+    try:
+        return summary_line(get(LATEST, None))
+    except Exception:
+        return ''
 
 
 def _gap_lines(user):

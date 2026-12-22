@@ -95,7 +95,8 @@ class Fake:
         return rw.run({}, clock=self.clock, sleep=self.sleep, session=self.session, read=self.read,
                       write=self.write, send=self.send, finished_run=self.finished_run, reserve=self.reserve,
                       used=self.used, claim=self.claim, daily_since=self.daily_since,
-                      intraday_since=self.intraday_since, ledger_since=self.ledger_since)
+                      intraday_since=self.intraday_since, ledger_since=self.ledger_since,
+                      watch=lambda *a, **k: None)
 
     def ledger_since(self, since, env):
         self.ledger_asked.append((self.now().strftime('%H:%M:%S'), since))
@@ -647,3 +648,45 @@ def test_capped_unfinished_evening_does_not_poll_the_database_until_the_ledger_k
     assert [s for s in fake.sent if s[1] == 'ledger-check.yml'] == [('20:10:00', 'ledger-check.yml', None)]
     assert not [t for t in fake.reads if at(19, 35).timestamp() < t < at(20, 10).timestamp()]
     assert runs[-1]['state'] == 'unfinished'
+
+
+def test_previous_session_check_runs_once_at_the_start_and_is_reported():
+    fake = Fake(at(19, 10))
+    fake.on_send = succeed
+    morning_done(fake)
+    calls = []
+    def watch(today, now, **k):
+        calls.append(now)
+        return ['daily']
+    out = rw.run({}, clock=fake.clock, sleep=fake.sleep, session=fake.session, read=fake.read,
+                 write=fake.write, send=fake.send, finished_run=fake.finished_run, reserve=fake.reserve,
+                 used=fake.used, claim=fake.claim, daily_since=fake.daily_since,
+                 intraday_since=fake.intraday_since, ledger_since=fake.ledger_since, watch=watch)
+    assert len(calls) == 1 and out['watch'] == ['daily']
+
+
+def test_a_failing_previous_session_check_never_stops_the_pushes():
+    fake = Fake(at(19, 10))
+    fake.on_send = succeed
+    morning_done(fake)
+    def watch(*a, **k):
+        raise RuntimeError('github down')
+    out = rw.run({}, clock=fake.clock, sleep=fake.sleep, session=fake.session, read=fake.read,
+                 write=fake.write, send=fake.send, finished_run=fake.finished_run, reserve=fake.reserve,
+                 used=fake.used, claim=fake.claim, daily_since=fake.daily_since,
+                 intraday_since=fake.intraday_since, ledger_since=fake.ledger_since, watch=watch)
+    assert out['watch'] == 'error' and out['state'] == 'done_for_today'
+    assert [s for s in fake.sent if s[1] == 'recommendations.yml']
+
+
+def test_previous_session_check_waits_when_a_slot_dispatch_is_near():
+    fake = Fake(at(19, 15))         # Evening dispatch soon: inside the quiet window.
+    fake.on_send = succeed
+    morning_done(fake)
+    calls = []
+    rw.run({}, clock=fake.clock, sleep=fake.sleep, session=fake.session, read=fake.read,
+           write=fake.write, send=fake.send, finished_run=fake.finished_run, reserve=fake.reserve,
+           used=fake.used, claim=fake.claim, daily_since=fake.daily_since,
+           intraday_since=fake.intraday_since, ledger_since=fake.ledger_since,
+           watch=lambda *a, **k: calls.append(1))
+    assert calls == []
