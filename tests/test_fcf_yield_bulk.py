@@ -370,3 +370,19 @@ def test_mops_pair_without_filing_ids_is_not_accepted():
         f.update(url='https://x', unit='TWD', period_end='2025-12-31')
     out = from_documents('2330.TW', {'financial:official:2330.TW': {'rows': {'2025': row}}}, current_year=2026)
     assert 2025 in out['missing_years']['fcf']
+
+
+def test_archive_counts_dividend_concepts_for_the_dry_run(tmp_path):
+    """Diagnostic for moving cash_dividends_paid to the bulk archive: which concept names carry
+    dividends in the full-year TWD context. Names and counts only; no values are kept."""
+    paid = 'ifrs-full:DividendsPaidClassifiedAsFinancingActivities'
+    members = {
+        'tifrs-fr1-m1-ci-cr-2330-2025Q4.html': report(facts=[fact(OCF, '1', sign=None), fact(PPE, '1'),
+                                                              fact(paid, '5')]),
+        'tifrs-fr1-m1-ci-cr-1101-2025Q4.html': report('1101', facts=[fact(OCF, '9', sign=None), fact(PPE, '1'),
+                                                                      fact(paid, '2'), fact(paid + 'X', '2', unit='USD')]),
+    }
+    pairs, stats = mx.parse_archive(archive(tmp_path, members), 2025)
+    assert set(pairs) == {'2330', '1101'}
+    assert stats['dividend_concepts'] == {paid: 2}
+    assert 'dividend_concepts' not in pairs['2330']

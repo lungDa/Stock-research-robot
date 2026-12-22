@@ -147,9 +147,13 @@ def parse_report(html, year, code):
     found = {}
     bad = set()
     used_context = {}
+    seen_dividends = set()
     for match in FACT.finditer(html):
         attrs = dict(ATTR.findall(match.group(1)))
         name = attrs.get('name')
+        if name and 'dividend' in name.lower() and attrs.get('contextRef') in contexts \
+                and attrs.get('unitRef') in units:
+            seen_dividends.add(name)   # Diagnostic only: which concept carries dividends paid.
         if name != OCF and name not in CAPEX:
             continue
         if attrs.get('contextRef') not in contexts or attrs.get('unitRef') not in units:
@@ -160,7 +164,7 @@ def parse_report(html, year, code):
             continue
         found[name] = value
         used_context[name] = attrs['contextRef']
-    out = {}
+    out = {'dividend_concepts': sorted(seen_dividends)} if seen_dividends else {}
     if OCF in found and OCF not in bad:
         out['ocf'] = int(found[OCF])
     for name in CAPEX:
@@ -194,7 +198,8 @@ def parse_archive(path, year, *, clock=time.monotonic):
     (consolidated, else individual); a missing fact in the chosen report never
     falls back to another report, and two reports of the same type are ambiguous."""
     started = clock()
-    stats = {'members': 0, 'reports': 0, 'codes': 0, 'pairs': 0, 'rejected': {}, 'uncompressed_bytes': 0}
+    stats = {'members': 0, 'reports': 0, 'codes': 0, 'pairs': 0, 'rejected': {}, 'uncompressed_bytes': 0,
+             'dividend_concepts': {}}
     chosen = {}
     with zipfile.ZipFile(path) as archive:
         infos = archive.infolist()
@@ -238,6 +243,8 @@ def parse_archive(path, year, *, clock=time.monotonic):
     out = {}
     for code, (rank, facts, industry, filename) in chosen.items():
         stats['codes'] += 1
+        for name in facts.get('dividend_concepts', ()):
+            stats['dividend_concepts'][name] = stats['dividend_concepts'].get(name, 0) + 1
         reason = facts.get('pair_rejected') or facts.get('capex_rejected') or (
             None if 'ocf' in facts and 'capex' in facts else
             'missing_ocf' if 'capex' in facts else 'missing_capex' if 'ocf' in facts else 'missing_both')
