@@ -15,14 +15,28 @@ from app.services.freshness import TAIPEI
 ALERT = "下單紀錄每日檢查：紀錄被改動或缺少，系統已停止所有自動下單。請到元大 App 確認委託與庫存，並通知維護。"
 
 
+def entry_risk(env, intents, orders, today=None, gate=None):
+    """Today's entry-risk verdict as the executor would reach it (codes only, read only): daily
+    evidence that the gate is evaluated in production even on days with no buy to send."""
+    from app.trading.live_entry_gate import enforce_setting
+    if gate is None:
+        from app.trading.live_entry_gate import gate
+    enforced, valid = enforce_setting(env)
+    day = today or datetime.now(TAIPEI).date()
+    verdict = gate((intents, orders), env.get('TRADE_OWNER_LINE_ID', '').strip(), day,
+                   env.get('TRADE_SIGNING_KEY', ''))
+    return {'enforced': enforced, 'setting_valid': valid, 'would_block': bool(verdict.get('blocked')),
+            'reasons': list(verdict.get('reasons') or [])}
+
+
 def run(env, snapshot=None, send=None, today=None):
     if len(env.get('TRADE_SIGNING_KEY', '')) < 32:
         return {'state': 'failed', 'error': 'no_key'}
     if snapshot is None:
         from app.trading.live_ledger import snapshot
-    problem = snapshot()[0]
+    problem, intents, orders = snapshot()
     if not problem:
-        return {'state': 'ok'}
+        return {'state': 'ok', 'entry_risk': entry_risk(env, intents, orders, today)}
     owner = env.get('TRADE_OWNER_LINE_ID', '').strip()
     day = (today or datetime.now(TAIPEI).date()).isoformat()
     if owner and send:
