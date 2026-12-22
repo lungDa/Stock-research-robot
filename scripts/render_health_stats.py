@@ -73,22 +73,39 @@ def main():  # pragma: no cover - calls GitHub
     repo = os.environ['GITHUB_REPOSITORY']
     headers = {'Authorization': 'Bearer ' + os.environ['GITHUB_TOKEN'], 'Accept': 'application/vnd.github+json'}
     api = f'https://api.github.com/repos/{repo}'
-    records, seen = [], 0
+    def get(url, **params):
+        reply = requests.get(url, headers=headers, timeout=30, params=params or None)
+        if reply.status_code != 200:   # Bad token, rate limit: no figures rather than misleading ones.
+            raise SystemExit(f'GitHub API {reply.status_code} for {url}')
+        return reply
+
+    records, seen, missing_logs = [], 0, 0
     for workflow in WORKFLOWS:
-        runs = requests.get(f'{api}/actions/workflows/{workflow}/runs', headers=headers, timeout=20,
-                            params={'branch': 'main', 'status': 'completed', 'per_page': min(args.runs, 100)}
-                            ).json().get('workflow_runs', [])
-        for run in runs:
+        runs, page = [], 1
+        while len(runs) < args.runs:
+            batch = get(f'{api}/actions/workflows/{workflow}/runs', branch='main', status='completed',
+                        per_page=100, page=page).json().get('workflow_runs', [])
+            runs += batch
+            if len(batch) < 100:
+                break
+            page += 1
+        for run in runs[:args.runs]:
             if run.get('conclusion') in ('cancelled', 'skipped') or run.get('run_attempt', 1) != 1:
                 continue   # Not a real check, or a manual re-run (would count one check twice).
             seen += 1
             text = ''
-            jobs = requests.get(f"{api}/actions/runs/{run['id']}/jobs", headers=headers, timeout=20).json()
-            for job in jobs.get('jobs', []):
+            for job in get(f"{api}/actions/runs/{run['id']}/jobs").json().get('jobs', []):
                 reply = requests.get(f"{api}/actions/jobs/{job['id']}/logs", headers=headers, timeout=30)
-                text += reply.text if reply.status_code == 200 else ''
+                if reply.status_code == 200:
+                    text += reply.text
+                elif reply.status_code == 404 or reply.status_code == 410:
+                    missing_logs += 1   # Logs expired: the run stays in the unknown bucket.
+                else:
+                    raise SystemExit(f'GitHub API {reply.status_code} for job logs')
             records.append(parse(text))
-    print(json.dumps(summarize(records, seen), sort_keys=True))
+    summary = summarize(records, seen)
+    summary['expired_logs'] = missing_logs
+    print(json.dumps(summary, sort_keys=True))
 
 
 if __name__ == '__main__':

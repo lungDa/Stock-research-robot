@@ -75,10 +75,10 @@ def _body(request, started, sleep, readiness, stats=None):
     attempt = 0
     while True:
         attempt += 1
-        stats['attempts'] = attempt
         left = BUDGET_SECONDS - (time.monotonic() - started)
         if left < MIN_ATTEMPT_SECONDS:
             raise HealthCheckFailed('Render health budget used up')
+        stats['attempts'] = attempt   # Only requests actually sent.
         try:
             body = _fetch(request, min(FIRST_TIMEOUT, left))
         except HealthCheckFailed:
