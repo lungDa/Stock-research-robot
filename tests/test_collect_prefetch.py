@@ -11,7 +11,8 @@ from app.services import market_recommendations as mr
 def test_prefetch_keeps_order_and_overlaps_reads(monkeypatch):
     live, peak, lock = [0], [0], threading.Lock()
 
-    def slow_get_many(keys):
+    def slow_get_many(keys, timeout_seconds=None):
+        assert 0 < timeout_seconds <= 30
         with lock:
             live[0] += 1
             peak[0] = max(peak[0], live[0])
@@ -29,13 +30,15 @@ def test_prefetch_keeps_order_and_overlaps_reads(monkeypatch):
 
 
 def test_prefetch_deadline_stops_the_pass(monkeypatch):
-    monkeypatch.setattr(mr, 'get_many', lambda keys: {})
+    calls = []
+    monkeypatch.setattr(mr, 'get_many', lambda keys, timeout_seconds=None: calls.append(keys) or {})
     with pytest.raises(TimeoutError):
         list(mr._prefetched([['a'], ['b']], lambda b: b, time.monotonic() - 1))
+    assert calls == []   # An expired budget starts no read.
 
 
 def test_prefetch_read_error_propagates(monkeypatch):
-    def broken(keys):
+    def broken(keys, timeout_seconds=None):
         raise RuntimeError('db down')
     monkeypatch.setattr(mr, 'get_many', broken)
     with pytest.raises(RuntimeError):

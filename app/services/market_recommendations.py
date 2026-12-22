@@ -112,11 +112,17 @@ def _prefetched(batches,keys_for,deadline):
     from concurrent.futures import ThreadPoolExecutor
     if not batches:
         return
+    if time.monotonic()>deadline:raise TimeoutError('全市場排名超過時間預算；不發送不完整批次')
     pool=ThreadPoolExecutor(max_workers=COLLECT_READERS)
+
+    def read(batch):
+        # Each read is bounded by what is left of the budget, so a stalled read cannot hold the
+        # pass (or the cleanup that waits for it) past the deadline.
+        return pool.submit(get_many,keys_for(batch),timeout_seconds=max(1.0,deadline-time.monotonic()))
     try:
         queue=deque();upcoming=iter(batches)
         for batch in upcoming:
-            queue.append((batch,pool.submit(get_many,keys_for(batch))))
+            queue.append((batch,read(batch)))
             if len(queue)>=COLLECT_READERS:break
         while queue:
             if time.monotonic()>deadline:raise TimeoutError('全市場排名超過時間預算；不發送不完整批次')
@@ -124,7 +130,7 @@ def _prefetched(batches,keys_for,deadline):
             documents=future.result()
             following=next(upcoming,None)
             if following is not None:
-                queue.append((following,pool.submit(get_many,keys_for(following))))
+                queue.append((following,read(following)))
             yield batch,documents
     finally:
         pool.shutdown(wait=True,cancel_futures=True)
