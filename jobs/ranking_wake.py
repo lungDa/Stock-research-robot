@@ -53,11 +53,12 @@ WORKER = 'recommendations.yml'
 # daily.yml's own cron (18:17) ran hours late or not at all (2026-12-18..21): the 19:00 watch report
 # and the 19:30 four-mode list then used quotes and corporate-action checks days old. Start it here
 # once at DAILY_AT on session days unless a run since DAILY_SINCE already exists (a GitHub read, no
-# database). After DAILY_LAST the evening reports are out, so it is left to the cron.
+# database). From DAILY_LAST on it is left to the cron: too late for the 19:00 report, and the
+# GitHub calls must not delay the 19:18 ranking dispatch.
 DAILY = 'daily.yml'
 DAILY_SINCE = clock_time(18, 0)
 DAILY_AT = clock_time(18, 20)
-DAILY_LAST = clock_time(21, 0)
+DAILY_LAST = clock_time(19, 5)
 OK_STATES = frozenset({'too_early', 'too_late', 'closed', 'done_for_today', 'relayed'})
 
 

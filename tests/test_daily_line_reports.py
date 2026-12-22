@@ -58,6 +58,8 @@ def test_watch_digest_waits_until_evening_slot_then_sends_labeled_fallback(monke
     held = watch_digest.run(now.replace(hour=18, minute=40))
     assert held['waiting_for_today'] == 1 and held['messages_sent'] == 0 and messages == []
     assert watch_digest.run(now.replace(hour=19, minute=9))['waiting_for_today'] == 1
+    assert watch_digest.run(now.replace(hour=19, minute=10))['messages_sent'] == 1  # 19:10: sent as is.
+    messages.clear()
     result = watch_digest.run(now.replace(hour=23))
     assert result['messages_sent'] == 1 and result['waiting_for_today'] == 0
     assert '舊行情／待更新' in visible_text(messages[0])

@@ -509,10 +509,26 @@ def test_leaves_daily_alone_when_it_ran_or_github_is_unreadable(ran, outcome):
     assert runs[-1].get('daily') == outcome
 
 
-def test_daily_check_once_per_run_and_never_after_2100():
-    fake = Fake(at(21, 5))
+def test_daily_check_never_from_1905():
+    fake = Fake(at(19, 5))
     fake.daily_ran = False
     morning_done(fake)
     fake.store[f'jobs:github_ranking_completed:{DAY}:evening'] = {'at': 0}
     fake.chain()
     assert fake.daily_asked == [] and not [s for s in fake.sent if s[1] == 'daily.yml']
+
+
+def test_daily_dispatch_failure_does_not_touch_the_ranking():
+    fake = Fake(at(18, 0))
+    fake.daily_ran = False
+    morning_done(fake)
+
+    def flaky(f, wf, inputs):
+        if wf == 'daily.yml':
+            raise RuntimeError('http_500')
+        succeed(f, wf, inputs)
+    fake.on_send = flaky
+    runs = fake.chain()
+    assert fake.workers() == [('19:30:00', 'evening')]
+    assert runs[-1]['state'] == 'done_for_today'
+    assert any(r.get('daily') == 'dispatch_error' for r in runs)
