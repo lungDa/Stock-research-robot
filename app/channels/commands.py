@@ -25,7 +25,11 @@ def parse(text):
        '只通知重要訊號':'只看重要訊號','開啟盤後摘要':'盤後摘要開啟','關閉盤後摘要':'盤後摘要關閉'}
     if short in synonyms:return synonyms[short],''
     if short in ('下單','我要下單','下單卡片'):return '下單',''
+    if short in ('績效','持倉','我的持倉','下單績效'):return '績效',''
     if short in ('查單','我的下單','下單狀態'):return '查單',''
+    if short in ('停止下單','緊急停止','停止交易','暫停下單'):return '停止下單',''
+    if short in ('恢復下單','恢復交易'):return '恢復下單',''
+    if short in ('交易狀態','下單開關'):return '交易狀態',''
     found=re.fullmatch(r'取消(?:下單)?([0-9a-fA-F]{8,20})',short)
     if found:return '取消下單',found[1].lower()
     known={'排名通知開啟','排名通知關閉','排名通知狀態','功能選單','我的清單','我的分級','今日重點','綁定','個人設定','修改密碼','歷史資料','使用說明','通知設定','通知開啟','通知關閉','盤後摘要開啟','盤後摘要關閉','只看重要訊號','資料狀態','存股選股','波段選股','查詢','追蹤','取消追蹤'}
@@ -130,6 +134,127 @@ def order_command(user, command, arg):
                 state, '取消失敗，請稍後再試。')
 
 
+KILL_KEY = 'trade:kill'          # Read by the executor before every send; unreadable counts as on.
+KILL_EVENT_KEY = 'trade:kill:event'
+KILL_WRITE_SECONDS = 10          # Bound on the locked read-and-write (statements, not the commit).
+
+
+def _is_owner(user):
+    import os
+    owner = os.getenv('TRADE_OWNER_LINE_ID', '').strip()
+    return bool(owner) and user == owner
+
+
+def kill_command(user, command, sent_at=None, *, require_stamp=False):
+    """Owner-only emergency stop for system orders (buys and sells); cancels keep running.
+
+    Stopping needs only the owner id, so it still works when the order card is not set up.
+    The switch is stored as a plain True/False: the executor reads it with bool().
+    sent_at: the LINE event's timestamp (ms). An
+    older event never overrides a newer one (equal times: stop wins), so a delayed
+    「恢復下單」 cannot undo a later 「停止下單」. Read and write happen in one locked
+    database transaction (app.db.update_locked)."""
+    import time
+    if not _is_owner(user):
+        return '目前沒有開放下單。'
+    from app.db import get as read, get_many, update_locked
+    from app.services.freshness import local_now as now
+    if command == '交易狀態':
+        try:
+            docs = get_many([KILL_KEY, KILL_EVENT_KEY])  # One read: switch and its record agree.
+            on = bool(docs.get(KILL_KEY, False))  # Same reading as the executor.
+            event = docs.get(KILL_EVENT_KEY)
+        except Exception:
+            return '讀不到下單開關。系統讀不到時一律不送新委託。'
+        from app.api.trade import live_orders_on
+        mode = '正式下單' if live_orders_on() else '測試階段（只儲存條件）'
+        when = event.get('at') if isinstance(event, dict) and isinstance(event.get('at'), str) else ''
+        state = '已停止：不送新的買單與賣單，撤單照常' if on else '運作中'
+        return f"下單開關：{state}{f'（{when} 設定）' if when else ''}\n模式：{mode}"
+    if command not in ('停止下單', '恢復下單'):
+        return '目前沒有開放下單。'
+    stop = command == '停止下單'
+    valid = type(sent_at) is int and sent_at > 0
+    if require_stamp and not valid and not stop:
+        # Without LINE's event time a delayed resume could look newer than a later stop.
+        return '無法確認這個指令的送出時間，沒有恢復。請再傳一次「恢復下單」。'
+    stamp = sent_at if valid else int(time.time() * 1000)  # A stop without a time still applies now.
+    unsure = ('無法確認是否已停止。請立刻到元大 App 刪單，並再傳一次「停止下單」，之後傳「交易狀態」確認。' if stop
+              else '無法確認開關狀態，可能已恢復下單。請傳「交易狀態」確認。')
+    record = {'action': 'stop' if stop else 'resume', 'source': 'line', 'line_ts': stamp,
+              'at': now().strftime('%Y-%m-%d %H:%M')}
+
+    def decide(last):
+        # Runs with the switch record locked: an older event never overrides a newer one
+        # (equal times: stop wins), however the two commands interleave.
+        last_ts = last.get('line_ts') if isinstance(last, dict) else None
+        if type(last_ts) is int and (last_ts > stamp or (last_ts == stamp and not stop)):
+            return None, 'older'
+        return {KILL_KEY: stop, KILL_EVENT_KEY: record}, 'written'
+    try:
+        if update_locked(KILL_EVENT_KEY, decide, timeout_seconds=KILL_WRITE_SECONDS) == 'older':
+            return '這個指令比目前的開關設定還早送出，已忽略。請傳「交易狀態」看目前狀態。'
+        confirmed = read(KILL_KEY, None) is stop
+    except Exception:
+        return unsure
+    if not confirmed:
+        return unsure
+    told = _stamp_text(stamp)
+    if stop:
+        return (f'已停止下單（{told} 的指令）：之後的送單檢查會擋下新的買單與賣單。'
+                '當下已在送出途中的委託仍可能送出，已經在元大的委託也不會自動刪除，請到元大 App 確認，'
+                '或傳「取消 編號」。恢復請傳「恢復下單」。')
+    return f'已恢復下單（{told} 的指令），立即生效：交易時段內符合原本條件的委託可能馬上送出。'
+
+
+def _stamp_text(stamp):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    return datetime.fromtimestamp(stamp / 1000, ZoneInfo('Asia/Taipei')).strftime('%m/%d %H:%M:%S')
+
+
+def kill_replay(user, text, sent_at, response):
+    """A stored stop/resume reply that is sent again later (LINE reply retry): if a newer
+    command has changed the switch since, say so instead of repeating a stale success."""
+    command, _ = parse(text or '')
+    if command == '交易狀態' and _is_owner(user) and isinstance(response, dict):
+        return {**response, 'text': kill_command(user, '交易狀態')}  # A status is read again, never replayed.
+    if (command not in ('停止下單', '恢復下單') or not _is_owner(user) or not isinstance(response, dict)
+            or not str(response.get('text', '')).startswith(('已停止下單', '已恢復下單'))):
+        return response  # Only a stored success can go stale; other replies stay as they were.
+    from app.db import get_many
+    try:
+        docs = get_many([KILL_KEY, KILL_EVENT_KEY])
+        on = bool(docs.get(KILL_KEY, False))
+        event = docs.get(KILL_EVENT_KEY)
+    except Exception:
+        return {**response, 'text': f'這是先前「{command}」指令的回覆，目前無法確認下單開關狀態，'
+                                    '請傳「交易狀態」重新確認。'}
+    latest = event.get('line_ts') if isinstance(event, dict) else None
+    if on == (command == '停止下單') and latest == sent_at:
+        return response
+    state = '已停止' if on else '運作中'
+    when = _stamp_text(sent_at) if type(sent_at) is int and sent_at > 0 else '稍早'
+    return {**response, 'text': f'你在 {when} 傳的「{command}」已執行，但之後開關設定又變更了。'
+                                f'目前下單開關：{state}。請傳「交易狀態」確認。'}
+
+
+def performance_text(user):
+    """Owner-only: realized P&L, open positions with cost weights, fill quality, shadow risk."""
+    import os
+    owner = os.getenv('TRADE_OWNER_LINE_ID', '').strip()
+    if not owner or user != owner:
+        return '目前沒有開放下單。'
+    from app.trading.live_entry_risk import evaluate
+    from app.trading.live_performance import read_live_performance
+    from app.trading.live_report_text import format_report
+    try:
+        report = read_live_performance(owner, with_closes=True)
+    except Exception:
+        report = None
+    return format_report(report, evaluate(report) if isinstance(report, dict) else None)
+
+
 def handle(user,text):
     command,arg=parse(text)
     # These instructions do not need a member lookup or market data.
@@ -139,8 +264,12 @@ def handle(user,text):
         return HELP
     if command=='下單':
         return order_card_link(user)
+    if command=='績效':
+        return performance_text(user)
     if command in ('查單','取消下單'):
         return order_command(user,command,arg)
+    if command in ('停止下單','恢復下單','交易狀態'):
+        return kill_command(user,command)
     personal=can_use_personal(user)
     if command in PRIVATE and not personal:return login_help()
     if command in ('綁定','個人設定','修改密碼','歷史資料'):
@@ -252,11 +381,13 @@ def price_alert_response(user, text, *, group=False):
         return '未完成設定，請私訊確認格式與追蹤狀態。' if group else str(exc)
 
 
-def respond(user,text):
+def respond(user,text,sent_at=None):
     if is_price_alert_command(text):
         return {'type':'text','text':price_alert_response(user, text)[:4900],'quickReply':quick_reply()}
     command,_=parse(text)
     if command=='功能選單':return menu()
+    if command in ('停止下單','恢復下單'):  # Needs the event time to keep commands in order.
+        return {'type':'text','text':kill_command(user,command,sent_at,require_stamp=True),'quickReply':quick_reply()}
     try:result=handle(user,text)
     except ValueError as e:result=str(e)
     return {'type':'text','text':result[:4900],'quickReply':quick_reply()}

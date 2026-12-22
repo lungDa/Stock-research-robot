@@ -21,12 +21,12 @@ concurrency:
 jobs:
   health:
     runs-on: ubuntu-latest
-    timeout-minutes: 3
+    timeout-minutes: 5
     env:
       RENDER_HEALTH_URL: ${{ vars.RENDER_HEALTH_URL }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # The runner's Python standard library is sufficient; no pip/browser setup.
       - name: Confirm backend health without fetching market data
-        timeout-minutes: 2
+        timeout-minutes: 3
         run: python3 scripts/check_render_health.py

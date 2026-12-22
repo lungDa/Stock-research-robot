@@ -200,6 +200,20 @@ def run(env=None, *, session_factory=ys.SparkSession, clock=time.time, sleep=tim
         failures += list(getattr(session, 'cleanup_failures', []) or [])
         shutil.rmtree(log_dir, ignore_errors=True)
         executor = locals().get('executor')
+        if executor is not None:
+            # Shadow only, while this run still holds the executor lease (no other executor writes):
+            # what the owner's entry-risk rules would say. Codes, no amounts; bounded wait.
+            try:
+                from app.trading.live_entry_risk import shadow
+                # Only when this run got the lease at some point (best effort: the token alone does not
+                # prove the lease is still valid). No renew here: a renew takes the lease row lock,
+                # which the release below would then wait on. The read is read-only, takes only the
+                # manifest's shared lock (as each executor pass does) and is bounded in time.
+                held = bool(getattr(executor, '_owner_token', None))
+                result['entry_risk_shadow'] = (shadow(getattr(executor, 'owner', ''))
+                                               if held else {'status': 'unavailable', 'reason': 'no_lease'})
+            except Exception:
+                result['entry_risk_shadow'] = {'status': 'unavailable', 'reason': 'error'}
         if executor is not None and hasattr(executor, 'release'):
             try:
                 executor.release()
@@ -211,6 +225,7 @@ def run(env=None, *, session_factory=ys.SparkSession, clock=time.time, sleep=tim
                                 'unknown': counts.unknown, 'frozen': counts.frozen,
                                 'closed_days': counts.closed_days, 'notices_sent': counts.notices_sent,
                                 'basket_shapes': sorted(getattr(counts, 'basket_shapes', ()) or ())}
+            # Shadow only: what the owner's entry-risk rules would say. Codes, no amounts.
 
         if failures:
             result['cleanup_failed'] = sorted(set(failures))

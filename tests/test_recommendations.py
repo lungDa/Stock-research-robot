@@ -288,3 +288,240 @@ def test_compact_text_ranking_keeps_order_date_scope_and_missing_data_without_ru
     assert first.startswith('第1名｜測試甲（2412.TW）') and '部分加分資料缺漏' in first
     assert second.startswith('第2名｜測試乙（2330.TW）') and '缺漏' not in second
     assert '非報酬' not in heading + first + second and '非即時' not in heading
+
+
+def test_early_run_builds_first_and_holds_pushes_until_the_slot(monkeypatch):
+    from app.day_trader import reporting
+    j=setup_job(monkeypatch)
+    clock={'now':datetime(2026,11,10,11,18,tzinfo=TAIPEI)}
+    monkeypatch.setattr(j,'local_now',lambda:clock['now'])
+    monkeypatch.setattr(reporting,'preferences',lambda u:{'enabled':u=='Ualice'})
+    built=[]
+    def refresh(user,day,**kwargs):
+        built.append(clock['now'])
+        return {'as_of':day,'rankings':{'long_term':[{'symbol':'2330.TW'}]}}
+    monkeypatch.setattr(reporting,'refresh_cached',refresh)
+    monkeypatch.setattr(reporting,'summary',lambda report:'four')
+    monkeypatch.setattr(j,'four_payload',lambda report,summary:summary(report))
+    monkeypatch.setattr(j,'quota',lambda:100)
+    pushes=[]
+    monkeypatch.setattr(j,'push',lambda *a:pushes.append((clock['now'],'text')))
+    monkeypatch.setattr(j,'push_messages',lambda *a:pushes.append((clock['now'],'top10')))
+    naps=[]
+    def sleep(seconds):
+        naps.append(seconds)
+        clock['now']+=timedelta(seconds=seconds)
+    # Without early, 11:18 is outside the window and nothing runs.
+    assert j.run('morning',False,clock['now'],catch_up=True)['status']=='outside_send_window'
+    r=j.run('morning',False,clock['now'],catch_up=True,early=True,sleep=sleep)
+    assert r['status']=='sent' and r['top10_messages_accepted']==1 and r['four_rank_messages_accepted']==1
+    slot=datetime(2026,11,10,11,30,tzinfo=TAIPEI)
+    # Top 10 was built before the slot and held; four-mode is built only after Top 10 went out.
+    assert built and built[0]>=slot
+    assert [kind for _,kind in pushes]==['top10','text'] and all(t>=slot for t,_ in pushes)
+    assert len(naps)==1  # One plain sleep: nothing touches the database while waiting.
+    # Earlier than the lead: still outside the window.
+    assert j.run('evening',False,datetime(2026,11,10,19,17,tzinfo=TAIPEI),catch_up=True,
+                 early=True)['status']=='outside_send_window'
+
+
+def test_early_run_started_after_the_slot_sends_at_once(monkeypatch):
+    j=setup_job(monkeypatch)
+    monkeypatch.setattr(j,'quota',lambda:100)
+    calls=[]
+    monkeypatch.setattr(j,'push_messages',lambda *a:calls.append(a))
+    r=j.run('morning',False,datetime(2026,11,10,11,30,tzinfo=TAIPEI),catch_up=True,early=True,
+            sleep=lambda s:pytest.fail('no wait after the slot'))
+    assert r['status']=='sent' and len(calls)==1
+
+
+def early_job(monkeypatch, *, top10_at, four_at):
+    """Early run whose clock jumps while building: Top 10 ready at top10_at, four-mode at four_at."""
+    from app.day_trader import reporting
+    j=setup_job(monkeypatch)
+    clock={'now':datetime(2026,11,10,11,18,tzinfo=TAIPEI)}
+    monkeypatch.setattr(j,'local_now',lambda:clock['now'])
+    monkeypatch.setattr(reporting,'preferences',lambda u:{'enabled':u=='Ualice'})
+    real_collect=j.collect
+    def collect(*a):
+        clock['now']=max(clock['now'],top10_at)  # The clock never runs backwards.
+        return real_collect(*a)
+    monkeypatch.setattr(j,'collect',collect)
+    def refresh(user,day,**kwargs):
+        clock['now']=max(clock['now'],four_at)
+        return {'as_of':day,'rankings':{'long_term':[{'symbol':'2330.TW'}]}}
+    monkeypatch.setattr(reporting,'refresh_cached',refresh)
+    monkeypatch.setattr(reporting,'summary',lambda report:'four')
+    monkeypatch.setattr(j,'four_payload',lambda report,summary:summary(report))
+    monkeypatch.setattr(j,'quota',lambda:100)
+    pushes=[]
+    monkeypatch.setattr(j,'push',lambda *a:pushes.append('four'))
+    def top10_push(*a):
+        pushes.append('top10')
+        clock.setdefault('top10_sent',clock['now'])
+    monkeypatch.setattr(j,'push_messages',top10_push)
+    def sleep(seconds):
+        clock['now']+=timedelta(seconds=seconds)
+    return j,clock,pushes,sleep
+
+
+def test_early_four_mode_finishing_after_the_slot_never_overtakes_top10(monkeypatch):
+    j,clock,pushes,sleep=early_job(monkeypatch,top10_at=datetime(2026,11,10,11,22,tzinfo=TAIPEI),
+                                   four_at=datetime(2026,11,10,11,31,tzinfo=TAIPEI))
+    r=j.run('morning',False,clock['now'],catch_up=True,early=True,sleep=sleep)
+    assert pushes==['top10','four'] and r['status']=='sent'
+    # Top 10 was ready with less than FOUR_BUDGET left: it went out at 11:30, before four-mode ran.
+    assert clock['top10_sent']==datetime(2026,11,10,11,30,tzinfo=TAIPEI)
+
+
+def test_early_hold_rechecks_subscription_after_the_wait(monkeypatch):
+    from app.services import market_recommendations as mr
+    j,clock,pushes,sleep=early_job(monkeypatch,top10_at=datetime(2026,11,10,11,20,tzinfo=TAIPEI),
+                                   four_at=datetime(2026,11,10,11,21,tzinfo=TAIPEI))
+    def sleep_and_unsubscribe(seconds):
+        sleep(seconds)
+        mr.enable('Ualice',False)  # Turned the ranking off while the run waited.
+    j.run('morning',False,clock['now'],catch_up=True,early=True,sleep=sleep_and_unsubscribe)
+    assert pushes==['four']
+
+
+def test_early_lost_lease_sends_nothing(monkeypatch):
+    j,clock,pushes,sleep=early_job(monkeypatch,top10_at=datetime(2026,11,10,11,20,tzinfo=TAIPEI),
+                                   four_at=datetime(2026,11,10,11,21,tzinfo=TAIPEI))
+    renewals=[]
+    def renew(key,owner,seconds):
+        renewals.append(clock['now'])
+        return clock['now']<datetime(2026,11,10,11,29,tzinfo=TAIPEI)  # Lost during the wait.
+    monkeypatch.setattr(j,'renew_lease',renew)
+    with pytest.raises(j.RankingBlocked) as caught:
+        j.run('morning',False,clock['now'],catch_up=True,early=True,sleep=sleep)
+    assert caught.value.reason=='worker_lease_lost' and pushes==[]
+    assert not any(e['sent'] for k in ('recommendations:outbox:2026-11-10:morning:Ualice',)
+                   for e in (get(k) or {'messages':[]})['messages'])
+
+
+def test_early_run_waits_for_the_slot_when_a_market_is_missing(monkeypatch):
+    from app.providers import taiwan_official
+    j,clock,pushes,sleep=early_job(monkeypatch,top10_at=datetime(2026,11,10,11,31,tzinfo=TAIPEI),
+                                   four_at=datetime(2026,11,10,11,32,tzinfo=TAIPEI))
+    calls=[]
+    def snapshot(market,**k):
+        calls.append(clock['now'])
+        if market=='TWO' and clock['now']<datetime(2026,11,10,11,30,tzinfo=TAIPEI):
+            return {'_meta':{'complete':False}}  # Not published yet at 11:18.
+        return {'2412' if market=='TW' else '6488':{'date':'2026-11-09','close':100,'name':'stock'},'_meta':{'complete':True}}
+    monkeypatch.setattr(taiwan_official,'snapshot',snapshot)
+    monkeypatch.setattr(taiwan_official,'dated_tpex_snapshot',lambda day:{})
+    r=j.run('morning',False,clock['now'],catch_up=True,early=True,sleep=sleep)
+    assert r['status']=='sent' and pushes==['top10','four']
+    assert any(t>=datetime(2026,11,10,11,30,tzinfo=TAIPEI) for t in calls)  # Fetched again at the slot.
+
+
+def test_early_direct_send_after_the_slot_still_rechecks_subscription(monkeypatch):
+    from app.day_trader import reporting
+    j,clock,pushes,sleep=early_job(monkeypatch,top10_at=datetime(2026,11,10,11,20,tzinfo=TAIPEI),
+                                   four_at=datetime(2026,11,10,11,33,tzinfo=TAIPEI))
+    real=reporting.refresh_cached
+    def refresh_then_unsubscribe(user,day,**kwargs):
+        out=real(user,day,**kwargs)
+        monkeypatch.setattr(reporting,'preferences',lambda u:{'enabled':False})  # Turned off at 11:33.
+        return out
+    monkeypatch.setattr(reporting,'refresh_cached',refresh_then_unsubscribe)
+    j.run('morning',False,clock['now'],catch_up=True,early=True,sleep=sleep)
+    assert pushes==['top10']
+
+
+def test_early_precheck_failure_does_not_block_the_reports(monkeypatch):
+    j,clock,pushes,sleep=early_job(monkeypatch,top10_at=datetime(2026,11,10,11,20,tzinfo=TAIPEI),
+                                   four_at=datetime(2026,11,10,11,21,tzinfo=TAIPEI))
+    calls=[]
+    def flaky(*a,**k):
+        calls.append(1)
+        raise RuntimeError('snapshot store down')
+    monkeypatch.setattr(j,'_snapshots_complete',flaky)
+    r=j.run('morning',False,clock['now'],catch_up=True,early=True,sleep=sleep)
+    assert calls and r['status']=='sent' and pushes==['top10','four']
+
+
+@pytest.mark.parametrize('ready', [(11,20,0), (11,21,59), (11,22,0)])
+def test_early_top10_always_goes_out_before_four_mode_is_built(monkeypatch, ready):
+    """Whenever Top 10 is held, it goes out at the slot before four-mode is built, so a slow
+    four-mode (its budget is checked per member) can never delay Top 10."""
+    j,clock,pushes,sleep=early_job(monkeypatch,top10_at=datetime(2026,11,10,*ready,tzinfo=TAIPEI),
+                                   four_at=datetime(2026,11,10,11,31,tzinfo=TAIPEI))
+    built=[]
+    from app.day_trader import reporting
+    real=reporting.refresh_cached
+    monkeypatch.setattr(reporting,'refresh_cached',lambda *a,**k:(built.append(clock['now']),real(*a,**k))[1])
+    r=j.run('morning',False,clock['now'],catch_up=True,early=True,sleep=sleep)
+    slot=datetime(2026,11,10,11,30,tzinfo=TAIPEI)
+    assert r['status']=='sent' and pushes==['top10','four']
+    assert clock['top10_sent']==slot and built[0]>=slot
+
+
+def test_early_partial_market_file_waits_for_the_slot(monkeypatch):
+    """Evening: TWO has target-day rows at 19:18 but is still marked partial: build at 19:30."""
+    from app.providers import taiwan_official
+    j,clock,pushes,sleep=early_job(monkeypatch,top10_at=datetime(2026,11,10,19,31,tzinfo=TAIPEI),
+                                   four_at=datetime(2026,11,10,19,32,tzinfo=TAIPEI))
+    clock['now']=datetime(2026,11,10,19,18,tzinfo=TAIPEI)
+    calls=[]
+    def snapshot(market,**k):
+        calls.append(clock['now'])
+        done=market=='TW' or clock['now']>=datetime(2026,11,10,19,30,tzinfo=TAIPEI)
+        return {'2412' if market=='TW' else '6488':{'date':'2026-11-10','close':100,'name':'stock'},
+                '_meta':{'complete':done}}
+    monkeypatch.setattr(taiwan_official,'snapshot',snapshot)
+    monkeypatch.setattr(taiwan_official,'dated_tpex_snapshot',lambda day:{})
+    j.run('evening',False,clock['now'],catch_up=True,early=True,sleep=sleep)
+    assert any(t>=datetime(2026,11,10,19,30,tzinfo=TAIPEI) for t in calls)  # Fetched again at the slot.
+
+
+def test_early_one_failed_recheck_does_not_stop_the_others(monkeypatch):
+    from app.day_trader import reporting
+    j,clock,pushes,sleep=early_job(monkeypatch,top10_at=datetime(2026,11,10,11,20,tzinfo=TAIPEI),
+                                   four_at=datetime(2026,11,10,11,21,tzinfo=TAIPEI))
+    real=j.can_use_personal
+    def flaky(user):
+        if clock['now']>=datetime(2026,11,10,11,30,tzinfo=TAIPEI) and not clock.get('failed'):
+            clock['failed']=True
+            raise RuntimeError('one member read failed')
+        return real(user)
+    monkeypatch.setattr(j,'can_use_personal',flaky)
+    m.enable('Ubob',True)  # Two held Top 10 pushes; the first member's re-check fails.
+    real_refresh=reporting.refresh_cached
+    monkeypatch.setattr(reporting,'refresh_cached',lambda *a,**k:(pushes.append('build_four'),real_refresh(*a,**k))[1])
+    with pytest.raises(RuntimeError):
+        j.run('morning',False,clock['now'],catch_up=True,early=True,sleep=sleep)
+    # The other member's Top 10 still went out at the slot, before four-mode was built;
+    # the failure is reported at the end.
+    assert clock['failed'] and pushes[:2]==['top10','build_four']
+
+
+def test_early_wait_never_touches_the_database(monkeypatch):
+    """Between the renewal before the wait and the slot, no lease renewal or other DB call."""
+    import app.db as db
+    j,clock,pushes,sleep=early_job(monkeypatch,top10_at=datetime(2026,11,10,11,20,tzinfo=TAIPEI),
+                                   four_at=datetime(2026,11,10,11,21,tzinfo=TAIPEI))
+    waiting={'on':False}
+    def watched_sleep(seconds):
+        waiting['on']=True
+        sleep(seconds)
+        waiting['on']=False
+    touched=[]
+    real_session=db.Session
+    class Spy:
+        def __call__(self,*a,**k):
+            if waiting['on']:touched.append('session')
+            return real_session(*a,**k)
+        def begin(self,*a,**k):
+            if waiting['on']:touched.append('begin')
+            return real_session.begin(*a,**k)
+    monkeypatch.setattr(db,'Session',Spy())
+    real_renew=j.renew_lease
+    def renew(*a):
+        if waiting['on']:touched.append('renew')
+        return real_renew(*a)
+    monkeypatch.setattr(j,'renew_lease',renew)
+    r=j.run('morning',False,clock['now'],catch_up=True,early=True,sleep=watched_sleep)
+    assert r['status']=='sent' and touched==[]

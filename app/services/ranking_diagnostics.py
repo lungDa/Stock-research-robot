@@ -25,6 +25,10 @@ RANKING_RECORDED_REASONS = RANKING_FAILURE_REASONS | frozenset({
     'unexpected_failure', 'time_budget_exceeded', 'scheduler_preflight_failed',
 })
 
+# ranking-wake starts the slot's run this many minutes early; the run builds Top 10, then
+# waits for 11:30 / 19:30 before the first LINE push. Must stay below
+# recommend.WORKER_TTL / 60 (the lease is renewed once before the wait, not during it).
+EARLY_LEAD_MINUTES = 12
 RANKING_ACCEPTANCE_PREFIX = "jobs:scheduled_report_acceptance:"
 GITHUB_RANKING_LATEST_PREFIX = "jobs:github_ranking_latest:"
 GITHUB_RANKING_COMPLETED_PREFIX = "jobs:github_ranking_completed:"
