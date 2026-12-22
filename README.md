@@ -85,7 +85,7 @@ Render 免費實例閒置 15 分鐘會休眠，GitHub 排程又常被延遲。�
 排名通知預定在交易日 11:30（前一交易日收盤）與 19:30（當日收盤）送出，內容是個人 Top 10 與四模式排行，兩者分開訂閱：Top 10 用 LINE 指令「排名通知開啟」，四模式在網站開啟。
 
 - **提前計算**：`ranking-wake` 在時段前 12 分鐘啟動 `recommendations.yml`，先算好 Top 10，等到整點才送，再算並送四模式。沒送完會重試，同一則訊息沿用固定的重送鍵，降低重複發送。
-- **補觸發**：同一支程式在交易日 13:50 補啟動分鐘行情、18:20 補啟動 Daily，已經跑過就不重複啟動。等待期間不碰資料庫，讓 Neon 可以休眠。
+- **補觸發**：同一支程式在交易日 13:50 補啟動分鐘行情、18:20 補啟動 Daily，Daily 自 18:00、分鐘行情自 13:45 起若已有執行紀錄就不再啟動，所以不會補救失敗的執行。等待期間不碰資料庫，讓 Neon 可以休眠。
 - **限制**：`ranking-wake` 本身仍要靠 GitHub 較早的排程叫醒，準點效果還在驗收中，不保證準時。
 
 四模式只排個人追蹤的台股，權重為暫定值：綜合（基本面 50%／技術面 50%）、長期（85%／15%）、波段（40%／60%）、當沖（10%／90%）。當沖的技術分數來自元大 1 分 K，須與官方收盤價核對通過才列入。
@@ -96,6 +96,8 @@ Render 免費實例閒置 15 分鐘會休眠，GitHub 排程又常被延遲。�
 
 程式預設只儲存條件、不送單。Render 的 `TRADE_LIVE_ORDERS` 與 GitHub 的 `YUANTA_SPARK_ALLOW_PROD_ORDERS` 都設為 `true`，且簽章金鑰、額度等設定齊全時，才會送出真實委託。
 
+兩個開關管的事不同：`TRADE_LIVE_ORDERS` 只決定新卡片會不會存成正式委託，**關掉它不會停止既有委託續掛**。要停止後續買賣請傳「停止下單」。
+
 1. 擁有者在 LINE 傳「下單」開啟卡片，填股票、股數、買價、賣價，輸入下單 PIN 確認。後端簽章後存入資料庫。
 2. `trade-wake` 等到交易日 08:40 啟動 `spark-live`，由執行器登入元大。
 3. 09:00～13:20 送出限價買單，沒買滿就每個交易日續掛，直到買滿或取消。買到的股數從下一個交易日起掛賣，同樣每日續掛到賣完或取消。
@@ -105,8 +107,9 @@ Render 免費實例閒置 15 分鐘會休眠，GitHub 排程又常被延遲。�
 | --- | --- |
 | 買單額度 | 四個 `SPARK_MAX_*` 上限缺一或格式錯誤就不送新買單 |
 | 賣單額度 | 預設以該筆買進後尚未賣出的股數為限；也可用 `SPARK_MAX_SELL_*` 另設，四個要一起設 |
-| 進場風控 | 已實現損益從高點回落達 1 萬元，或連續 3 個虧損日，就擋下新買單，直到傳「恢復買進」。帳本異常、讀不到或前一日未結算也會擋，須先排除原因。賣單、撤單、對帳不受影響 |
-| 停止下單 | 擋下之後的新買單與賣單，撤單照常。已在元大的委託不會自動刪除，要到元大 App 處理或傳「取消 編號」 |
+| 進場風控 | 已實現損益從高點回落達 1 萬元，或連續 3 個虧損日，就擋下新買單，直到傳「恢復買進」。帳本異常、讀不到或前一日未結算也會擋，須先排除原因。這項風控不擋賣單、撤單與對帳 |
+| 停止下單 | 擋下之後的新買單與賣單，不擋撤單。已在元大的委託不會自動刪除，要到元大 App 處理或傳「取消 編號」 |
+| 取消 | 執行器在 09:00～13:25 前向元大撤單，且 `YUANTA_SPARK_ALLOW_PROD_ORDERS` 須為 `true`。收到取消指令不等於已撤單，以完成通知或元大 App 為準 |
 | 帳本防竄改 | 每筆紀錄都有簽章，被改動或缺少就停止自動下單並通知；`ledger-check` 每天再驗一次 |
 
 「績效」只計入系統送出且已結算的委託，手續費與稅以標準費率估算，不含在元大 App 自行交易的部分。執行器主程式是 `app/trading/live_executor.py`；計算、回報比對、對帳與結算分別在 `live_calculations`、`live_matching`、`live_reconciliation`、`live_settlement`。
@@ -146,11 +149,11 @@ MOPS 彙總報表會補空欄、修訂或撤回自己寫過的值，不動其他
 | 工作流程 | 時間 | 內容 |
 | --- | --- | --- |
 | LINE ranking wake-up | 週一至五 08:41～10:41 每小時；14:41、16:41、18:41 | 等到時段前啟動排名推播，並補觸發分鐘行情與 Daily；其他 main 排程跑完也會叫醒它 |
-| Personal market top 10 | 週一至五 11:30、19:30 | 排名推播與每日追蹤報告（18:17 後）；12:07～23:37 每 30 分鐘補檢查，已送出就略過 |
+| Personal market top 10 | 週一至五 11:30、19:30 | 排名推播與每日追蹤報告（18:17 後）；12:07～23:37 每 30 分鐘補檢查；Daily、Replenish、兩個背景續補、Render 與 Streamlit 檢查的 main 排程跑完後也會觸發；已送出就略過 |
 | Daily scan and digest | 週一至五 18:17 | 盤後掃描、續補步驟、LINE 每日摘要；18:20 有補觸發 |
 | LINE order wake-up | 週一至五 08:05 備援 | 平時由下單卡片或前一次執行器啟動，等到 08:40 再開 `spark-live` |
 | Yuanta SPARK live quotes | 由上一項或下單卡片啟動 | 盤中報價與下單執行器 |
-| Yuanta SPARK intraday bars | 週一至五 13:50、14:20、15:20、17:20、18:50 | 當日 1 分 K，資料齊全就不登入；13:50 有補觸發 |
+| Yuanta SPARK intraday bars | 週一至五 13:50、14:20、15:20、17:20、18:50 | 當日 1 分 K，資料齊全就不登入；13:50 有補觸發，部分 main 排程跑完後也會檢查 |
 | Live order ledger check | 每天 20:10 | 下單紀錄簽章檢查與風控狀態 |
 | Material news and insider filings | 每小時 :07、:37 | 單次執行約 5 小時、每 15 分鐘查一次重大訊息與內部人申報，結束後自行接力 |
 | Replenish data | 每天 06:11、12:11、18:11、23:11 | 獨立續補與清理過期資料 |
@@ -158,15 +161,15 @@ MOPS 彙總報表會補空欄、修訂或撤回自己寫過的值，不動其他
 | MOPS quarterly income summaries | 每天 07:20、21:20 | 最近 13 季損益彙總，供「財報」指令使用 |
 | V2.6 財務背景續補 | 每小時 :03、:33 | 財務、現金股利、年度資料；迴圈預算 10 分鐘。若 24 小時內已驗證的全母體覆蓋率達 95%，台北 00:00～07:59 該次略過 |
 | V2.6.4 已發股利續補 | 每小時 :15、:45 | 全市場已發股利；迴圈預算 7 分鐘。游標跨次延續，名單變動從下一檔接續 |
-| Render 健康檢查 | 目標每 10 分鐘 | 只打 `/health`，喚醒中的 429／5xx／逾時會在 150 秒內重試 |
+| Render 健康檢查 | 目標每 10 分鐘 | 只打 `/health`，遇到 429、502、503、504、逾時或連線錯誤，在 150 秒內重試 |
 | Streamlit 檢查 | 每 4 小時 | 網站與後端可用性 |
 | 防禦策略 | 歷史每 2 小時 :43；風險每小時 :25 | 風險檢查需開 `DEFENSIVE_RISK_ENABLED` |
 
 GitHub 高頻排程常被延遲或丟棄，所以每次觸發都盡量多跑幾批補償。Daily、Replenish、兩個背景續補與手動的年度、股利工作共用 `lighthouse-scan` 群組並設 `queue: max`，依序執行不互相擠掉；MOPS 彙總用獨立群組。
 
-### 正式密鑰只給 main
+### 分支與正式密鑰
 
-會寫正式資料庫的一般工作，在分支上手動執行時預設拿不到 `DATABASE_URL`，必須勾選 `allow_production_db`；LINE 推播權杖只在 `main` 提供。下單與元大相關工作只能在 `main` 執行。拿密鑰的 job 第一步會精確比對分支名稱，擋下 `Main` 這類大小寫變體。
+會寫正式資料庫的一般工作，在分支上手動執行時預設拿不到 `DATABASE_URL`，必須勾選 `allow_production_db`；LINE 推播權杖只在 `main` 提供。`FINMIND_TOKEN`、`SEC_USER_AGENT`、`USER_TOKENS_JSON` 沒有這層限制，用到它們的工作在分支上執行也拿得到。下單與元大相關工作只能在 `main` 執行。拿密鑰的 job 第一步會精確比對分支名稱，擋下 `Main` 這類大小寫變體。
 
 ## 續補健康燈號
 
@@ -208,12 +211,12 @@ MOPS、TWSE、TPEx 官方來源不需要 token。
 | --- | --- | --- |
 | `YUANTA_SPARK_ACCOUNT`、`YUANTA_SPARK_PASSWORD`、`YUANTA_SPARK_PFX_B64`、`YUANTA_SPARK_PFX_PASSWORD` | GitHub Environment Secrets | 元大登入與憑證 |
 | `YUANTA_SPARK_ENV` | GitHub Variables，選用 | `PROD`（預設）或 `UAT`；`UAT` 只看行情，不執行下單 |
-| `TRADE_OWNER_LINE_ID` | Render + GitHub Secrets | 唯一可下單的 LINE userId |
-| `TRADE_SIGNING_KEY` | Render + GitHub Secrets | 委託與帳本簽章，至少 32 字元，兩邊必須相同 |
+| `TRADE_OWNER_LINE_ID` | Render + GitHub Repository Secrets | 唯一可下單的 LINE userId；`trade-wake` 不使用 Environment，所以要放 Repository 層級 |
+| `TRADE_SIGNING_KEY` | Render + GitHub Environment Secrets | 委託與帳本簽章，至少 32 字元，兩邊必須相同 |
 | `LIFF_ID`、`TRADE_PIN_HASH` | Render | 下單卡片與下單 PIN 的雜湊值 |
 | `GITHUB_DISPATCH_TOKEN` | Render | 啟動 `spark-live` 與 `trade-wake` |
-| `TRADE_LIVE_ORDERS` | Render | `true` 才把卡片存成待送的真實委託 |
-| `YUANTA_SPARK_ALLOW_PROD_ORDERS` | GitHub Variables | `true` 才允許執行器送單 |
+| `TRADE_LIVE_ORDERS` | Render | `true` 才把新卡片存成待送的真實委託；不影響既有委託 |
+| `YUANTA_SPARK_ALLOW_PROD_ORDERS` | GitHub Variables | `true` 才允許執行器送單與撤單 |
 | `SPARK_MAX_SHARES_PER_ORDER`、`SPARK_MAX_NOTIONAL_PER_ORDER` | Render + GitHub Variables | 每筆委託的股數、金額上限，買單必填 |
 | `SPARK_MAX_ORDERS_PER_DAY`、`SPARK_MAX_NOTIONAL_PER_DAY` | GitHub Variables | 每日買單筆數、金額上限，買單必填 |
 | `SPARK_MAX_SELL_SHARES_PER_ORDER`、`SPARK_MAX_SELL_NOTIONAL_PER_ORDER`、`SPARK_MAX_SELL_ORDERS_PER_DAY`、`SPARK_MAX_SELL_NOTIONAL_PER_DAY` | GitHub Variables，選用 | 賣單額度，四個全設或全不設 |
@@ -251,7 +254,7 @@ MOPS、TWSE、TPEx 官方來源不需要 token。
 | 美股已發配息日期 | 目前只有 AAPL |
 | ETF 總費用率 | 投信投顧公會「各項費用比率」最近完整年度合計（含交易直接成本），以基金統編對應上市 ETF；年度開始後才成立、期貨信託與上櫃 ETF 留白，不以管理費代替 |
 
-六因子覆蓋率的 95% 目標只計上市後年度，上市前沒有公開資料的年度不列入分母；全部年度的比例仍保留供對照。這個數字用來觀察進度，不影響排程開關。
+六因子覆蓋率的 95% 目標只計上市後年度（`coverage_ratio_listed_years`）：目前交易所上市年度以前的項目，以及還沒有上市年度資料的觀測，都不列入。全部年度的比例另外保留供對照。這個數字用來觀察進度；夜間略過續補看的是另一份全母體驗證快照。
 
 ## 文件
 
