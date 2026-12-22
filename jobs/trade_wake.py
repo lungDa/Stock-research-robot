@@ -67,15 +67,7 @@ def keyless_has_work(day):
     return needs_run(day, read_rows=ledger.live_intents())
 
 
-def send_retrying(send, workflow, env, sleep, tries=3):
-    """Dispatch with bounded retries (5 s, 20 s); raises the last error."""
-    for attempt in range(tries):
-        try:
-            return send(workflow, env)
-        except Exception:
-            if attempt == tries - 1:
-                raise
-            sleep(5 * 4 ** attempt)
+from jobs.github_dispatch import send_retrying  # noqa: E402  (shared; old name kept here)
 
 
 def run(env=None, *, clock=time.time, sleep=time.sleep, is_session=None, has_work=None,

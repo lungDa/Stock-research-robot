@@ -414,7 +414,5 @@ def owned_lease(key,seconds=180):
 
 @contextmanager
 def leased(key,seconds=180):
-    owner=acquire_lease(key,seconds)
-    try:yield bool(owner)
-    finally:
-        if owner:release_lease(key,owner)
+    """owned_lease() for callers that only need to know whether they got it."""
+    with owned_lease(key,seconds) as owner:yield bool(owner)
