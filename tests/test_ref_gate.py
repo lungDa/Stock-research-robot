@@ -17,9 +17,11 @@ TRADING = {'spark-live.yml', 'spark-intraday.yml', 'spark-probe.yml', 'trade-wak
 
 
 def secret_jobs():
+    """Jobs with secrets, plus every job of a trading workflow (they also dispatch main runs)."""
     for path in WORKFLOWS:
         for name, job in yaml.safe_load(path.read_text(encoding='utf-8'))['jobs'].items():
-            if set(re.findall(r'secrets\.([A-Z_]+)', yaml.safe_dump(job))) - {'GITHUB_TOKEN'}:
+            if (path.name in TRADING
+                    or set(re.findall(r'secrets\.([A-Z_]+)', yaml.safe_dump(job))) - {'GITHUB_TOKEN'}):
                 yield path.name, name, job
 
 

@@ -86,6 +86,10 @@ jobs:
     permissions:
       actions: write
     steps:
+      - name: Require exact main branch (GitHub's own ref compare ignores case)
+        id: ref_gate
+        shell: bash
+        run: '[ "$GITHUB_REF" = "refs/heads/main" ] || { echo "::error::main only"; exit 1; }'
       - name: Dispatch the next wake-up
         env:
           GH_TOKEN: ${{ github.token }}
