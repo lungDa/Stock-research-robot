@@ -19,6 +19,7 @@ ORDER_IMPORTERS = {
     'jobs/trade_wake.py',              # reads the ledger to decide when to wake
     'jobs/ledger_check.py',            # daily keyed ledger check (read only)
     'app/trading/live_performance.py', # read-only performance report (one verified snapshot)
+    'jobs/spark_intraday.py',          # reads live-order symbols (no key) to fetch their 1-minute bars
 }
 
 

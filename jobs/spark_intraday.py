@@ -58,6 +58,37 @@ def wanted_symbols(read_members=None, read_watches=None, read_prefs=None):
     return list(dict.fromkeys(symbols))   # The fetch cap applies after skipping finished symbols.
 
 
+ORDER_CODE = __import__('re').compile(r'[0-9]{4,6}[A-Z]?')
+
+
+def order_symbols(day_iso, read_orders=None, read_intent=None):
+    """Symbols with a live order on that session (06: pair simulated with real fills), first.
+
+    Read without the signing key on purpose: the rows only choose which 1-minute bars to fetch,
+    nothing here touches orders, the ledger or its checks. Unreadable rows are skipped."""
+    import json
+    if read_orders is None or read_intent is None:
+        from app.trading import live_ledger as ledger
+        read_orders = read_orders or ledger.orders_on
+        read_intent = read_intent or ledger.get_intent
+    out = []
+    try:
+        orders = read_orders(day_iso)
+    except Exception:
+        return []
+    for o in orders:
+        code = str(getattr(o, 'symbol', '') or '')
+        if not ORDER_CODE.fullmatch(code):
+            continue
+        try:
+            payload = json.loads(read_intent(o.intent_id).payload)
+        except Exception:
+            continue
+        market = 'TWO' if payload.get('market') == 'TWO' else 'TW'
+        out.append(f'{code}.{market}')
+    return list(dict.fromkeys(out))
+
+
 def missing(symbols, day, get_many):
     """Symbols with no stored summary, or one that fails the structural checks."""
     keys = {minute.summary_key(day, s): s for s in symbols}
@@ -82,7 +113,7 @@ def check(ctx=None):
     day = session_date(ctx['now'](), is_session=ctx['is_session'])
     if day is None:
         return {'needed': False, 'state': 'closed'}
-    symbols = wanted_symbols()
+    symbols = list(dict.fromkeys(order_symbols(day.isoformat()) + wanted_symbols()))
     todo = missing(symbols, day.isoformat(), ctx['get_many'])
     # Read-only budget look: no SDK download/login attempt once today's logins
     # are spent (run() still reserves atomically before logging in).
@@ -106,7 +137,8 @@ def run(env=None, *, ctx=None, session_factory=None, symbols=None, clock=time.mo
     day = session_date(ctx['now'](), is_session=ctx['is_session'])
     if day is None:
         return {**result, 'state': 'closed'}
-    wanted = wanted_symbols() if symbols is None else symbols
+    # Live-order symbols first, so the fetch cap never drops them (same list as check()).
+    wanted = list(dict.fromkeys(order_symbols(day.isoformat()) + wanted_symbols())) if symbols is None else symbols
     all_missing = missing(wanted, day.isoformat(), ctx['get_many'])
     # Symbols already tried today (query failed or bars incomplete) go last,
     # so they cannot use up the login budget for symbols not tried yet.
