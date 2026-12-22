@@ -196,16 +196,31 @@ def kill_command(user, command, sent_at=None, *, require_stamp=False):
         if update_locked(KILL_EVENT_KEY, decide, timeout_seconds=KILL_WRITE_SECONDS) == 'older':
             return '這個指令比目前的開關設定還早送出，已忽略。請傳「交易狀態」看目前狀態。'
         confirmed = read(KILL_KEY, None) is stop
+        newer = None
+        if not confirmed:
+            # This read is outside the lock: a newer command may have landed since our write.
+            # Its record only ever moves forward, so a later line_ts proves ours was applied and
+            # then superseded (the switch follows the newest event either way).
+            last = read(KILL_EVENT_KEY, None)
+            last_ts = last.get('line_ts') if isinstance(last, dict) else None
+            if type(last_ts) is int and last_ts > stamp and last.get('action') in ('stop', 'resume'):
+                newer = last
     except Exception:
         return unsure
-    if not confirmed:
+    if not confirmed and newer is None:
         return unsure
     told = _stamp_text(stamp)
     if stop:
-        return (f'已停止下單（{told} 的指令）：之後的送單檢查會擋下新的買單與賣單。'
+        text = (f'已停止下單（{told} 的指令）：之後的送單檢查會擋下新的買單與賣單。'
                 '當下已在送出途中的委託仍可能送出，已經在元大的委託也不會自動刪除，請到元大 App 確認，'
                 '或傳「取消 編號」。恢復請傳「恢復下單」。')
-    return f'已恢復下單（{told} 的指令），立即生效：交易時段內符合原本條件的委託可能馬上送出。'
+    else:
+        text = f'已恢復下單（{told} 的指令），立即生效：交易時段內符合原本條件的委託可能馬上送出。'
+    if newer is not None:
+        now_state = '已停止' if newer['action'] == 'stop' else '運作中'
+        text += (f'\n但之後又有更新的指令（{_stamp_text(newer["line_ts"])}），目前開關以那一筆為準：{now_state}。'
+                 '請傳「交易狀態」確認。')
+    return text
 
 
 def _stamp_text(stamp):
