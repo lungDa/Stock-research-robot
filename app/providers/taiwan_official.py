@@ -278,13 +278,16 @@ def parse_month_detail(payload, market):
     A month whose rows all fail to read although they traded raises, never 'empty'."""
     tables = payload.get('tables', [payload]) if isinstance(payload, dict) else []
     out = []
-    listed = no_trade = broken = 0
+    listed = no_trade = broken = recognised = unknown_schema = 0
     for table in tables:
         fields = [re.sub(r'\s+', '', str(x)) for x in table.get('fields', [])]
         close_col = next((x for x in ('收盤價', '收盤') if x in fields), None)
         volume_col = next((x for x in ('成交股數', '成交仟股', '成交千股') if x in fields), None)
         if '日期' not in fields or close_col is None or volume_col is None:
+            if '日期' in fields and close_col is not None and table.get('data'):
+                unknown_schema += 1   # Rows we cannot read: never "no trade".
             continue
+        recognised += 1
         scale = 1000 if volume_col in ('成交仟股', '成交千股') else 1
         for raw in table.get('data', []):
             listed += 1
@@ -311,12 +314,17 @@ def parse_month_detail(payload, market):
         return [], 'source_no_data'
     if broken:
         raise ValueError('官方歷史資料數值無法辨識')
+    if unknown_schema:
+        raise ValueError('官方歷史資料欄位無法辨識')
+    if recognised:
+        # 欄名完整可辨識的空表：休市/停牌期間或新掛牌無交易。
+        return [], ('no_trade' if no_trade and no_trade == listed else 'empty_table')
     if isinstance(payload, dict) and any(t.get('fields') for t in tables):
-        # 已識別的空表表示休市/新掛牌無交易；未知欄名則顯示格式異常。
+        # 舊行為：有日期與收盤欄但沒有資料列（無成交量欄）的空表仍視為空月。
         known = any('日期' in [re.sub(r'\s+', '', str(x)) for x in t.get('fields', [])] and
                     any('收盤' in str(x) for x in t.get('fields', [])) for t in tables)
         if known:
-            return [], ('no_trade' if no_trade and no_trade == listed else 'empty_table')
+            return [], 'empty_table'
     raise ValueError('官方歷史資料欄位無法辨識')
 
 

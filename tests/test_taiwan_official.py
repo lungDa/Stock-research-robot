@@ -184,3 +184,21 @@ def test_month_fetch_stores_the_empty_reason(monkeypatch):
     first=date(2026,11,1)
     assert official.month('1213','TW',first,date(2026,12,14))==[]
     assert get(official.empty_month_key('TW','1213',first))['reason']=='source_no_data'
+
+
+def test_rows_under_an_unknown_volume_column_are_a_format_problem_not_an_empty_month():
+    with pytest.raises(ValueError):
+        official.parse_month_detail({'fields':['日期','成交量(張)','收盤價'],'data':[['115/10/01','5','10.00']]},'TW')
+    assert official.parse_month_detail({'fields':['日期','成交量(張)','收盤價'],'data':[]},'TW')==([],'empty_table')
+
+
+def test_interactive_quote_keeps_working_when_one_month_is_unreadable(monkeypatch):
+    """Codex P2: a traded-but-unreadable month now raises instead of looking empty. The quote
+    still shows (older months past such a gap cannot feed moving averages anyway) and says so."""
+    monkeypatch.setattr(official,'snapshot',lambda m:{'2412':{'date':'2026-11-05','close':130,'name':'中華電'}})
+    monkeypatch.setattr(official,'catalog',lambda m:{'2412':{'kind':'STOCK','name':'中華電'}})
+    monkeypatch.setattr(official,'_request',lambda *a,**k:{'fields':['日期','成交股數','收盤價'],
+                                                            'data':[['115/11/03','5,000','abc']]})
+    d=official.fetch('2412.TW')
+    assert d['price']==130 and d['ma20'] is None
+    assert any('部分歷史月份暫不可用' in w for w in d['warnings'])
