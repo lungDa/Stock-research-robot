@@ -289,3 +289,58 @@ def test_resume_before_the_last_send_time_does_not_cover_that_day():
 def test_last_send_matches_the_executor():
     from app.trading import live_executor as lx
     assert eg.LAST_SEND == (lx.LAST_SEND.hour, lx.LAST_SEND.minute)
+
+
+def test_three_losing_sessions_block_buys_end_to_end_and_resume_lifts_it(monkeypatch):
+    """Clean-room ledger: small odd-lot losses on three sessions (well under the 10,000 drawdown)
+    pause new buys on the next session, a held position still sells, and 「恢復買進」 lifts it."""
+    DAY5 = DAY4 + timedelta(days=3)  # Fri -> Mon.
+    notices = []
+    odd = dict(buy_price='940.00', legs=[{'board': 'odd', 'shares': 10}], shares=10, notional='9400.00')
+    ids = ['c' * 20, 'd' * 20, 'e' * 20, 'f' * 20]
+    for i in ids:
+        arm_as(i, sell_price='900.00', **odd)
+    broker = Broker()
+    ex = make(broker, notices=notices)
+    run(ex, at(DAY1, 9, 0, 5))
+    assert len(broker.sent) == 4
+    for req in broker.sent:
+        broker.fill(req, 10, 940.0)
+    close(ex, DAY1)
+    for n, day in enumerate((DAY2, DAY3, DAY4)):  # One losing exit per session.
+        new_day(broker, day)
+        broker.store['StkStoreList'][0].update(TradingQty=10 * (4 - n), OddTradingQty=10 * (4 - n))
+        ex = make(broker, notices=notices)
+        mark = len(broker.sent)
+        run(ex, at(day, 9, 0, 5))
+        sells = [r for r in broker.sent[mark:] if r.side == 'sell']
+        broker.fill(sells[0], 10, 900.0)
+        close(ex, day)
+    assert [ledger.get_intent(i).state for i in ids] == ['done', 'done', 'done', 'holding']
+
+    arm_as('g' * 20, session=DAY5.isoformat(), buy_price='850.00', sell_price='990.00',
+           legs=[{'board': 'odd', 'shares': 10}], shares=10, notional='8500.00')
+    new_day(broker, DAY5)
+    broker.store['StkStoreList'][0].update(TradingQty=10, OddTradingQty=10)
+    before = len(broker.sent)
+    ex = make(broker, notices=notices)
+    run(ex, at(DAY5, 9, 0, 5))
+    sent = broker.sent[before:]
+    assert [r.side for r in sent] == ['sell']  # The last holding still sells; the new buy waits.
+    assert ex.entry_risk['status'] == 'blocked' and ex.entry_risk['reasons'] == ['losing_sessions']
+    assert ledger.get_intent('g' * 20).state == 'active'
+    assert any(k.startswith('entry_risk:') for _, _, k in notices)
+    broker.fill(sent[0], 10, 900.0)
+    close(ex, DAY5)
+
+    # 「恢復買進」 after DAY5 settled (sent in real time, later than DAY5); the next session buys.
+    from app.channels import commands
+    stamp = real_now(monkeypatch)
+    assert commands.respond(OWNER, '恢復買進', sent_at=stamp)['text'].startswith('已恢復買進')
+    DAY6 = DAY5 + timedelta(days=1)
+    new_day(broker, DAY6)
+    broker.store['StkStoreList'][0].update(TradingQty=0, OddTradingQty=0)
+    ex = make(broker, notices=notices)
+    run(ex, at(DAY6, 9, 0, 5))
+    assert [(r.side, r.shares) for r in broker.sent[before + 1:]] == [('buy', 10)]
+    assert ex.entry_risk['status'] == 'allowed'
