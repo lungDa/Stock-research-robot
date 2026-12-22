@@ -82,8 +82,10 @@ def daily_history(previous, rolling_summary, today, keep=60, full_pass=True):
         rows = [r for r in rows if r.get('date') != today]
         rows.append({'date': today,
                      'coverage_ratio_market': rolling_summary.get('coverage_ratio_market'),
+                     'coverage_ratio_listed_years': rolling_summary.get('coverage_ratio_listed_years'),
                      'markets': {m: {k: v.get(k) for k in ('universe_symbols', 'known_items',
-                                                            'expected_items_audited', 'coverage_ratio_audited')}
+                                                            'expected_items_audited', 'coverage_ratio_audited',
+                                                            'coverage_ratio_listed_years')}
                                  for m, v in rolling_summary.get('markets', {}).items()}})
     rows.sort(key=lambda r: r['date'])
     return {'scope': 'SIX_FACTOR_PROVISIONAL_DAILY', 'verified': False, 'days': rows[-keep:],

@@ -84,13 +84,20 @@ def render(api, personal, is_admin):
             st.markdown('#### 滾動回補進度（未驗證）')
             st.metric('已抽查股票／當前母體', f"{rolling.get('audited_symbols', 0)} / {rolling.get('universe_symbols', 0)}")
             st.caption('累計最近7天逐檔診斷；未抽查的不算已知欄位，完整率只計算已抽查範圍。')
+            listed=rolling.get('coverage_ratio_listed_years')
+            if listed is not None:
+                st.metric('上市後年度覆蓋率（目標 95%）', f"{listed*100:.2f}%")
+                st.caption(f"不計公司上市（櫃）前的年度；只含有上市日期資料的 {rolling.get('listing_known_symbols', 0)} / "
+                           f"{rolling.get('audited_symbols', 0)} 檔已抽查股票。含上市前年度的舊算法列在下表供參考。")
             market_rows=[]
             for market, data in (rolling.get('markets') or {}).items():
                 ratio=data.get('coverage_ratio_audited')
+                listed_m=data.get('coverage_ratio_listed_years')
                 market_rows.append({'市場':'上市' if market=='TW' else '上櫃',
                     '股票母體':data.get('universe_symbols'),'已抽查':data.get('audited_symbols'),
                     '待抽查':data.get('unassessed_symbols'),
-                    '已抽查欄位覆蓋率':f"{ratio*100:.2f}%" if ratio is not None else '待查'})
+                    '上市後年度覆蓋率':f"{listed_m*100:.2f}%" if listed_m is not None else '待查',
+                    '含上市前年度（舊算法）':f"{ratio*100:.2f}%" if ratio is not None else '待查'})
             if market_rows:st.dataframe(pd.DataFrame(market_rows),hide_index=True,use_container_width=True)
         st.info(summary.get('note', '六項完整率尚待核對。'))
     else:

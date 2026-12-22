@@ -108,3 +108,18 @@ def test_upper_bound_never_passes_the_gate():
     report["status"] = "descriptive_report_ready"
     with pytest.raises(ValueError):
         ui.render_summary(report)
+
+
+def test_v2_summary_names_the_design_and_discloses_data_reuse():
+    report = _report("insufficient_oos_coverage")
+    report["evidence"]["recipe"]["peer_rule"] = "pooled"
+    report["test_coverage_by_symbol"] = {
+        "2002.TW": {"evaluated_folds": 3, "matched_test_trades": 18, "evaluated_folds_single_active_peer": 2},
+        "2303.TW": {"evaluated_folds": 3, "matched_test_trades": 20, "evaluated_folds_single_active_peer": 0},
+    }
+    r = ui.render_summary(report)
+    assert "v2（同儕訓練交易合計門檻" in r and "不是獨立樣本外確認" in r
+    assert "其中 2 個窗口只有一檔同儕有訓練交易" in r
+    report["evidence"]["recipe"]["peer_rule"] = "other"
+    with pytest.raises(ValueError):
+        ui.render_summary(report)

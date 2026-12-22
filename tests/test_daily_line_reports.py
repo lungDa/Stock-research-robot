@@ -54,8 +54,14 @@ def test_watch_digest_waits_until_evening_slot_then_sends_labeled_fallback(monke
     now = datetime(2026, 11, 25, 18, 16, tzinfo=TAIPEI)
     assert watch_digest.run(now)['status'] == 'outside_send_window'
     assert messages == []
+    # Before 19:10 an old Taiwan quote holds the report back (Daily may still be running).
+    held = watch_digest.run(now.replace(hour=18, minute=40))
+    assert held['waiting_for_today'] == 1 and held['messages_sent'] == 0 and messages == []
+    assert watch_digest.run(now.replace(hour=19, minute=9))['waiting_for_today'] == 1
+    assert watch_digest.run(now.replace(hour=19, minute=10))['messages_sent'] == 1  # 19:10: sent as is.
+    messages.clear()
     result = watch_digest.run(now.replace(hour=23))
-    assert result['messages_sent'] == 1
+    assert result['messages_sent'] == 1 and result['waiting_for_today'] == 0
     assert '舊行情／待更新' in visible_text(messages[0])
 
 
@@ -65,3 +71,10 @@ def test_tpex_eps_registered_in_replenishment(monkeypatch):
     monkeypatch.setattr(refresh_tpex_eps, 'run', lambda: {'state': 'updated', 'year': 2023})
     assert 'tpex_eps' in refresh_data.STEPS
     assert refresh_step.run('tpex_eps') == {'state': 'updated', 'year': 2023}
+
+
+def test_watch_digest_sends_at_once_when_todays_quotes_are_in():
+    assert not watch_digest.stale_taiwan({'2412.TW': {'date': '2026-11-25'}}, ['2412.TW', 'AAPL'], '2026-11-25')
+    assert watch_digest.stale_taiwan({'2412.TW': {'date': '2026-11-24'}}, ['2412.TW'], '2026-11-25')
+    assert watch_digest.stale_taiwan({}, ['6488.TWO'], '2026-11-25')
+    assert not watch_digest.stale_taiwan({}, ['AAPL'], '2026-11-25')

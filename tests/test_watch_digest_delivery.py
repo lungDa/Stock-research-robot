@@ -6,7 +6,7 @@ from app.services.freshness import TAIPEI
 from jobs import watch_digest
 
 def test_evening_watch_report_sends_stale_data_with_label_and_deduplicates(monkeypatch):
-    day=datetime(2026,11,25,18,17,tzinfo=TAIPEI)
+    day=datetime(2026,11,25,19,10,tzinfo=TAIPEI)   # From 19:10 stale quotes no longer hold it back.
     sent=Mock(return_value=99)
     state={}
     monkeypatch.setattr(watch_digest,'init_db',lambda:None)
@@ -20,7 +20,8 @@ def test_evening_watch_report_sends_stale_data_with_label_and_deduplicates(monke
     monkeypatch.setattr(watch_digest,'get',lambda key:state.get(key))
     monkeypatch.setattr(watch_digest,'quota',lambda:100)
     monkeypatch.setattr(watch_digest,'deliver',sent)
-    assert watch_digest.run(day.replace(minute=16))['status']=='outside_send_window'
+    assert watch_digest.run(day.replace(hour=18,minute=16))['status']=='outside_send_window'
+    assert watch_digest.run(day.replace(hour=18,minute=17))['waiting_for_today']==1
     assert watch_digest.run(day)['messages_sent']==1
     assert '舊行情／待更新' in visible_text(sent.call_args.args[2][0])
     state[sent.call_args.args[1]]={'messages':[{'sent':True}]}
@@ -44,7 +45,7 @@ def test_api_watch_and_line_cancellation_reach_scheduled_digest(monkeypatch, tai
     with TestClient(app) as client:
         assert client.post('/watchlist', headers=A, json={'symbol': '6488.TW'}).json()['symbol'] == '6488.TWO'
         assert client.post('/notifications', headers=A, json={'enabled': True}).status_code == 200
-        now = local_now().replace(hour=18, minute=17)
+        now = local_now().replace(hour=19, minute=10)
         assert watch_digest.run(now)['messages_sent'] == 1
         assert {'6488.TWO', '行情不足'} <= set(visible_text(delivery.call_args.args[2][0]).split('\n'))
         assert commands.handle('Ualice', '取消追蹤6488') == '已取消追蹤 6488／上櫃'
