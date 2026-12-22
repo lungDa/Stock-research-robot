@@ -11,6 +11,10 @@ name: Material news and insider filings
 on:
   workflow_dispatch:
     inputs:
+      allow_production_db:
+        description: 'Branch runs only: use the production database (LINE stays off outside main)'
+        type: boolean
+        default: false
       dry_run:
         description: 'Preview only (no LINE push, single pass)'
         type: boolean
@@ -33,9 +37,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 355
     env:
-      DATABASE_URL: ${{ secrets.DATABASE_URL }}
+      DATABASE_URL: ${{ (github.ref == 'refs/heads/main' || inputs.allow_production_db == true) && secrets.DATABASE_URL || '' }}
+      PRODUCTION_DB_REQUIRED: 'true'
       USER_TOKENS_JSON: ${{ secrets.USER_TOKENS_JSON }}
-      LINE_CHANNEL_ACCESS_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
+      LINE_CHANNEL_ACCESS_TOKEN: ${{ github.ref == 'refs/heads/main' && secrets.LINE_CHANNEL_ACCESS_TOKEN || '' }}
       MODE: ${{ inputs.dry_run && '--dry-run' || '--loop' }}
       LOOP_MINUTES: ${{ inputs.loop_minutes || '310' }}
       PYTHONUNBUFFERED: '1'   # show each pass in the log as it happens

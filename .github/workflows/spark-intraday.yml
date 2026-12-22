@@ -52,7 +52,8 @@ jobs:
       - name: Check for missing session summaries
         id: check
         env:
-          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_URL: ${{ github.ref == 'refs/heads/main' && secrets.DATABASE_URL || '' }}
+          PRODUCTION_DB_REQUIRED: 'true'
         run: python -m jobs.spark_intraday --check
   fetch:
     needs: check
@@ -97,5 +98,6 @@ jobs:
           YUANTA_SPARK_PASSWORD: ${{ secrets.YUANTA_SPARK_PASSWORD }}
           YUANTA_SPARK_PFX_B64: ${{ secrets.YUANTA_SPARK_PFX_B64 }}
           YUANTA_SPARK_PFX_PASSWORD: ${{ secrets.YUANTA_SPARK_PFX_PASSWORD }}
-          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_URL: ${{ github.ref == 'refs/heads/main' && secrets.DATABASE_URL || '' }}
+          PRODUCTION_DB_REQUIRED: 'true'
         run: python -m jobs.spark_intraday

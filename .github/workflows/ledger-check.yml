@@ -30,10 +30,11 @@ jobs:
           python -m pip install -q "sqlalchemy>=2.0,<3" "psycopg[binary]>=3.2,<4" "python-dotenv>=1,<2" "requests>=2.32,<3"
       - name: Check the ledger
         env:
-          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_URL: ${{ github.ref == 'refs/heads/main' && secrets.DATABASE_URL || '' }}
+          PRODUCTION_DB_REQUIRED: 'true'
           TRADE_SIGNING_KEY: ${{ secrets.TRADE_SIGNING_KEY }}
           TRADE_OWNER_LINE_ID: ${{ secrets.TRADE_OWNER_LINE_ID }}
-          LINE_CHANNEL_ACCESS_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
+          LINE_CHANNEL_ACCESS_TOKEN: ${{ github.ref == 'refs/heads/main' && secrets.LINE_CHANNEL_ACCESS_TOKEN || '' }}
           # Same switch as spark-live.yml, read only to report whether the entry-risk gate is on.
           TRADE_ENTRY_RISK_ENFORCE: ${{ vars.TRADE_ENTRY_RISK_ENFORCE }}
         run: python -m jobs.ledger_check
