@@ -172,3 +172,27 @@ def test_readiness_requires_database_ok(monkeypatch):
     assert request.call_args.args[0].full_url.endswith('/ready')
     with pytest.raises(RuntimeError, match='database=ok'):
         health.check(health.DEFAULT_URL, readiness=True)
+
+
+def test_instant_429s_keep_retrying_through_a_90_second_cold_start(monkeypatch):
+    """2026-12-22: edge 429s answered at once; the server came up after 90 s."""
+    clock = Clock()
+
+    def answer(request, timeout):
+        if clock.t < 90:
+            raise http_error(429)
+        return Response()
+    monkeypatch.setattr(health, 'urlopen', answer)
+    monkeypatch.setattr(health.time, 'monotonic', clock.monotonic)
+    health.check(health.DEFAULT_URL, sleep=clock.sleep)
+    assert 90 <= clock.t <= health.BUDGET_SECONDS
+
+
+def test_endless_429s_stop_inside_the_budget(monkeypatch):
+    clock = Clock()
+    request = Mock(side_effect=http_error(429))
+    monkeypatch.setattr(health, 'urlopen', request)
+    monkeypatch.setattr(health.time, 'monotonic', clock.monotonic)
+    with pytest.raises(health.HealthCheckFailed):
+        health.check(health.DEFAULT_URL, sleep=clock.sleep)
+    assert clock.t <= health.BUDGET_SECONDS and request.call_count <= health.MAX_ATTEMPTS
