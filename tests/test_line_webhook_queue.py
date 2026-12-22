@@ -48,7 +48,7 @@ def test_unsupported_events_are_not_stored():
 def test_redelivery_keeps_new_token_without_repeating_command(monkeypatch):
     commands = []
     from app.channels import commands as cmd
-    monkeypatch.setattr(cmd, 'respond', lambda user, text: commands.append(text) or 'ok')
+    monkeypatch.setattr(cmd, 'respond', lambda user, text, **kw: commands.append(text) or 'ok')
     tokens = []
     def reply(token, text):
         tokens.append(token)
