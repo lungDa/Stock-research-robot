@@ -201,6 +201,17 @@ def test_fills_are_paired_with_the_session_close():
     assert buy['close_paired_orders'] == 1 and buy['close_unpaired_orders'] == 1
     assert buy['value_weighted_slippage_vs_close_bps'] == pytest.approx((99.5 - 99) / 99 * 10000)
     assert sell['value_weighted_slippage_vs_close_bps'] == pytest.approx((106 - 105) / 106 * 10000)
+    # Order by order: each settled fill next to its own session close (newest last).
+    fills = report['recent_fills']
+    assert [(f['date'], f['side'], f['close']) for f in fills] == [
+        ('2026-12-01', 'buy', '99'), ('2026-12-02', 'sell', '106'), ('2026-12-03', 'buy', None)]
+    assert fills[0]['average'] == '99.5000' and fills[0]['slippage_vs_close_bps'] == pytest.approx(50.505, abs=1e-3)
+    assert fills[2]['slippage_vs_close_bps'] is None
+    from app.trading.live_report_text import format_report
+    text = format_report(report)
+    assert '最近成交（均價對當日收盤，正＝較差）：' in text
+    assert '12-01 2330 買 1,000 股 均價 99.50｜收盤 99.00｜+50.5 bps' in text
+    assert '12-03 2317 買 1,000 股 均價 50.00｜沒有收盤價可比' in text
     # Without prices the ledger figures are unchanged and nothing is paired.
     plain = build_live_performance(intents, rows, owner=OWNER)
     assert plain['execution']['buy']['value_weighted_slippage_vs_close_bps'] is None

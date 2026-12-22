@@ -164,6 +164,7 @@ def build_live_performance(intents, orders, *, owner, sectors=None, closes=None,
     fills = {"buy": [], "sell": []}
     vs_close = {"buy": [], "sell": []}
     unpaired = {"buy": 0, "sell": 0}
+    recent = []   # One row per settled fill, paired with its session close (06: order by order).
     submitted = defaultdict(int)
     filled_total = defaultdict(int)
     intended = bought_total = 0
@@ -193,10 +194,15 @@ def build_live_performance(intents, orders, *, owner, sectors=None, closes=None,
                 avg = value / o.filled
                 fills[o.side].append((value, _improvement_bps(o.side, Decimal(o.price), avg)))
                 close = _dec((closes.get((_market(intent), o.trade_date)) or {}).get(o.symbol))
-                if close is not None and close > 0:
+                paired = close is not None and close > 0
+                if paired:
                     vs_close[o.side].append((value, _close_slippage_bps(o.side, close, avg)))
                 else:
                     unpaired[o.side] += 1
+                recent.append({"date": o.trade_date, "symbol": o.symbol, "side": o.side, "shares": o.filled,
+                               "limit": str(Decimal(o.price)), "average": str(avg.quantize(Decimal("0.0001"))),
+                               "close": str(close) if paired else None,
+                               "slippage_vs_close_bps": float(_close_slippage_bps(o.side, close, avg)) if paired else None})
         stamp_events = [RealizedEvent(_session_close(day), pnl, intent_id) for day, pnl in book["events"]]
         realized.extend(e for e, (day, _) in zip(stamp_events, book["events"])
                         if events_after is None or day > events_after)
@@ -252,11 +258,13 @@ def build_live_performance(intents, orders, *, owner, sectors=None, closes=None,
                       "completion_basis": "intents_with_a_settled_buy_order_target_counted_once",
                       "improvement_basis": "limit_price_vs_average_fill_positive_is_better",
                       "slippage_basis": "average_fill_vs_official_session_close_positive_is_worse"},
+        "recent_fills": sorted(recent, key=lambda r: (r["date"], r["symbol"], r["side"]))[-RECENT_FILLS:],
         "unsettled_intents": unsettled,
         "anomalies": anomalies,
     }
 
 
+RECENT_FILLS = 10          # Settled fills listed one by one (newest last).
 CLOSE_KEYS_PER_READ = 80      # app.db.get_many refuses more keys than this in one call.
 CLOSE_READ_SECONDS = 4.0      # Per read; the LINE reply must not wait on prices.
 

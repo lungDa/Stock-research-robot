@@ -336,14 +336,15 @@ def performance_text(user):
     owner = os.getenv('TRADE_OWNER_LINE_ID', '').strip()
     if not owner or user != owner:
         return '目前沒有開放下單。'
-    from app.trading.live_entry_risk import evaluate
     from app.trading.live_performance import read_live_performance
     from app.trading.live_report_text import format_report
     try:
         report = read_live_performance(owner, with_closes=True)
     except Exception:
         report = None
-    return format_report(report, evaluate(report) if isinstance(report, dict) else None)
+    # The same verdict the executor enforces (since the last 「恢復買進」), not the all-history
+    # shadow view, which said 「只記錄不擋單」 after the gate went live (2026-12-22).
+    return format_report(report) + '\n進場風控：' + entry_risk_text(owner)
 
 
 def handle(user,text):

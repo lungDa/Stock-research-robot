@@ -1042,3 +1042,5 @@ def test_line_performance_command_owner_only(client, monkeypatch):
     assert handle(OTHER, '績效') == '目前沒有開放下單。'
     text = handle(OWNER, '持倉')
     assert text.startswith('系統下單績效') and '目前沒有持倉' in text
+    # The enforced gate's verdict, not the old shadow wording.
+    assert text.endswith('進場風控：正常') and '只記錄不擋單' not in text
