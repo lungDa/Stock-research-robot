@@ -63,6 +63,10 @@ jobs:
       RANKING_CATCH_UP: ${{ github.event_name == 'workflow_dispatch' && inputs.catch_up }}
       RANKING_EARLY: ${{ github.event_name == 'workflow_dispatch' && inputs.early }}
     steps:
+      - name: Refuse case variants of main (GitHub's own ref compare ignores case)
+        id: ref_gate
+        shell: bash
+        run: '[ "${GITHUB_REF,,}" != "refs/heads/main" ] || [ "$GITHUB_REF" = "refs/heads/main" ] || { echo "::error::case variant of main"; exit 1; }'
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -79,7 +83,7 @@ jobs:
           python -m jobs.maintenance_guard
           python -m jobs.watch_digest
       - name: Build personal market recommendations
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.ref_gate.outcome == 'success' }}
         shell: bash
         run: |
           args=(--slot "$RANKING_SLOT")

@@ -6,3 +6,4 @@ httpx2>=2.13,<3
 cryptography>=46,<52
 
 exchange-calendars>=4.11,<5
+PyYAML>=6,<7   # tests parse the workflow files

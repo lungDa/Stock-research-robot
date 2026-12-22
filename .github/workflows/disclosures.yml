@@ -46,6 +46,10 @@ jobs:
       LOOP_MINUTES: ${{ inputs.loop_minutes || '310' }}
       PYTHONUNBUFFERED: '1'   # show each pass in the log as it happens
     steps:
+      - name: Refuse case variants of main (GitHub's own ref compare ignores case)
+        id: ref_gate
+        shell: bash
+        run: '[ "${GITHUB_REF,,}" != "refs/heads/main" ] || [ "$GITHUB_REF" = "refs/heads/main" ] || { echo "::error::case variant of main"; exit 1; }'
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
