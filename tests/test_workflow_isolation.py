@@ -1,5 +1,5 @@
 """Item 01 (2026-12-22): branch runs of non-trading workflows get no production database
-unless allow_production_db is ticked, and never the LINE token (repo-level secrets stay;
+(BOSS removed the allow_production_db exception the same day), and never the LINE token (repo-level secrets stay;
 BOSS chose no GitHub production environment). This is a guard against mistakes, not a
 security boundary: anyone who can push a workflow can edit these lines."""
 import re
@@ -27,22 +27,11 @@ def test_production_database_only_on_main_or_when_asked():
         text = path.read_text(encoding='utf-8')
         for indent, value in DB_LINE.findall(text):
             seen += 1
-            if path.name in TRADING:
-                assert value == f"${{{{ {MAIN} && secrets.DATABASE_URL || '' }}}}", path.name
-            else:
-                assert value == (f"${{{{ ({MAIN} || inputs.allow_production_db == true) "
-                                 "&& secrets.DATABASE_URL || '' }}"), path.name
+            assert value == f"${{{{ {MAIN} && secrets.DATABASE_URL || '' }}}}", path.name
             # Right below it, so app.db refuses to fall back to SQLite when the secret is withheld.
             assert f"{indent}DATABASE_URL: {value}\n{indent}PRODUCTION_DB_REQUIRED: 'true'" in text, path.name
-            allow = f"{indent}PRODUCTION_DB_REQUIRED: 'true'\n{indent}ALLOW_PRODUCTION_DB: "
-            assert (allow in text) == (path.name not in TRADING), path.name   # Exact-ref check in app.config.
         assert 'secrets.DATABASE_URL' not in DB_LINE.sub('', text), path.name   # No other way in.
-        has_input = 'allow_production_db:' in text
-        assert has_input == (path.name not in TRADING and bool(DB_LINE.search(text))
-                             and 'workflow_dispatch:' in text), path.name
-        if has_input:
-            block = text.split('allow_production_db:', 1)[1].split('\n      ', 4)
-            assert 'default: false' in '\n'.join(block[:4]), path.name
+        assert 'allow_production_db' not in text and 'ALLOW_PRODUCTION_DB' not in text, path.name
     assert seen >= 20
 
 
@@ -65,9 +54,9 @@ def test_config_drops_secrets_unless_the_ref_is_exactly_main():
     upper = {**base, 'GITHUB_REF': 'refs/heads/Main'}
     main_only_secrets(upper)
     assert 'DATABASE_URL' not in upper and 'LINE_CHANNEL_ACCESS_TOKEN' not in upper
-    asked = {**base, 'GITHUB_REF': 'refs/heads/topic', 'ALLOW_PRODUCTION_DB': 'true'}
+    asked = {**base, 'GITHUB_REF': 'refs/heads/topic', 'ALLOW_PRODUCTION_DB': 'true'}  # Old flag: ignored.
     main_only_secrets(asked)
-    assert asked['DATABASE_URL'] and 'LINE_CHANNEL_ACCESS_TOKEN' not in asked
+    assert 'DATABASE_URL' not in asked and 'LINE_CHANNEL_ACCESS_TOKEN' not in asked
     menu = {'GITHUB_ACTIONS': 'true', 'MAIN_ONLY_SECRETS': 'true', 'GITHUB_REF': 'refs/heads/MAIN',
             'LINE_CHANNEL_ACCESS_TOKEN': 't'}
     main_only_secrets(menu)
