@@ -76,3 +76,15 @@ def test_config_drops_secrets_unless_the_ref_is_exactly_main():
     main_only_secrets(unguarded)   # The test workflow's own local Postgres is left alone.
     assert unguarded['DATABASE_URL']
     assert "MAIN_ONLY_SECRETS: 'true'" in (ROOT / '.github/workflows/line-menu.yml').read_text(encoding='utf-8')
+
+
+def test_direct_database_url_readers_apply_the_exact_ref_check():
+    """Code that reads DATABASE_URL itself (not through app.config) must drop it off main too."""
+    readers = set()
+    for folder in ('app', 'jobs', 'scripts'):
+        for path in (ROOT / folder).rglob('*.py'):
+            text = path.read_text(encoding='utf-8')
+            if re.search(r"(getenv|environ\.get)\(\s*['\"]DATABASE_URL|environ\[\s*['\"]DATABASE_URL['\"]\s*\](?!\s*=)", text) and path.name != 'config.py':
+                assert 'main_only_secrets()' in text, path
+                readers.add(path.name)
+    assert readers == {'diagnose_tw_cooldowns.py'}

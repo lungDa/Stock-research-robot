@@ -157,6 +157,8 @@ def main():
         users = json.loads(os.getenv('USER_TOKENS_JSON') or '{}')
         if not isinstance(users, dict) or any(not isinstance(v, str) for v in users.values()):
             raise ValueError('invalid legacy config')
+        from app.config import main_only_secrets
+        main_only_secrets()   # Exact main check: GitHub's own ref compare ignores case.
         summary = read_database(os.getenv('DATABASE_URL', ''), os.getenv('ANNUAL_SYMBOLS', ''), users.values())
         result = 0
     except Exception as exc:
