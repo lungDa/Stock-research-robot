@@ -284,3 +284,8 @@ def test_resume_before_the_last_send_time_does_not_cover_that_day():
     assert eg.reset_through_for(int(at(DAY3, 8, 30).timestamp() * 1000), [], [], OWNER) == DAY2.isoformat()
     assert eg.reset_through_for(int(at(DAY3, 13, 19).timestamp() * 1000), [], [], OWNER) == DAY2.isoformat()
     assert eg.reset_through_for(int(at(DAY3, 13, 20).timestamp() * 1000), [], [], OWNER) == DAY3.isoformat()
+
+
+def test_last_send_matches_the_executor():
+    from app.trading import live_executor as lx
+    assert eg.LAST_SEND == (lx.LAST_SEND.hour, lx.LAST_SEND.minute)

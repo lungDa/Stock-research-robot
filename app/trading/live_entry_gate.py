@@ -30,6 +30,7 @@ RESET_KEY = "trade:entry_reset"
 OPEN_STATES = ("submitting", "accepted", "unknown")
 ISO_DAY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 HEX64 = re.compile(r"[0-9a-f]{64}")
+LAST_SEND = (13, 20)  # = live_executor.LAST_SEND (not imported: this module must not import order code).
 RESETTABLE = frozenset({"drawdown", "losing_sessions", "reset_bad"})
 RESET_WRITE_SECONDS = 10
 
@@ -109,11 +110,10 @@ def reset_through_for(sent_at_ms, intents, orders, owner):
     out, as in decide()."""
     from datetime import date, datetime, timedelta
     from app.services.freshness import TAIPEI
-    from app.trading.live_executor import LAST_SEND
     sent = datetime.fromtimestamp(sent_at_ms / 1000, TAIPEI)
     # Before the last send time a session can still get new orders (and later losses) after
     # the command runs: it is covered only from LAST_SEND on.
-    day = sent.date() if sent.time() >= LAST_SEND else sent.date() - timedelta(days=1)
+    day = sent.date() if (sent.hour, sent.minute) >= LAST_SEND else sent.date() - timedelta(days=1)
     state = {row.id: row.state for row in intents if row.owner == owner}
     for o in orders:
         if o.intent_id not in state or state[o.intent_id] == "frozen" or not isinstance(o.trade_date, str) \
