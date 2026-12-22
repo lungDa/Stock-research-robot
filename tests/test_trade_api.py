@@ -1035,3 +1035,10 @@ def test_line_kill_replay_rereads_status_and_never_keeps_a_stale_claim(client, m
     monkeypatch.setattr(db, 'get_many', lambda keys: (_ for _ in ()).throw(RuntimeError('db down')))
     unsure = commands.kill_replay(OWNER, '停止下單', 1_700_000_000_000, stop)['text']
     assert unsure.startswith('這是先前「停止下單」指令的回覆') and '已停止下單' not in unsure
+
+
+def test_line_performance_command_owner_only(client, monkeypatch):
+    from app.channels.commands import handle
+    assert handle(OTHER, '績效') == '目前沒有開放下單。'
+    text = handle(OWNER, '持倉')
+    assert text.startswith('系統下單績效') and '目前沒有持倉' in text
