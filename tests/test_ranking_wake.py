@@ -37,6 +37,7 @@ class Fake:
         self.daily_asked = []
         self.intraday_ran = True
         self.intraday_asked = []
+        self.ledger_asked = []
 
     def clock(self):
         return self.t
@@ -94,7 +95,11 @@ class Fake:
         return rw.run({}, clock=self.clock, sleep=self.sleep, session=self.session, read=self.read,
                       write=self.write, send=self.send, finished_run=self.finished_run, reserve=self.reserve,
                       used=self.used, claim=self.claim, daily_since=self.daily_since,
-                      intraday_since=self.intraday_since)
+                      intraday_since=self.intraday_since, ledger_since=self.ledger_since)
+
+    def ledger_since(self, since, env):
+        self.ledger_asked.append((self.now().strftime('%H:%M:%S'), since))
+        return getattr(self, 'ledger_ran', True)
 
     def intraday_since(self, since, env):
         self.intraday_asked.append((self.now().strftime('%H:%M:%S'), since))
@@ -446,10 +451,17 @@ def test_a_finished_run_is_checked_right_away():
     morning_done(fake)
     fake.on_send = lambda f, wf, inputs: f.result('evening', 'top10_api_accepted', delay=0)
     fake.finished_run = lambda run_id, env: fake.now() >= at(19, 33)
+    marked = []
+    real_write = fake.write
+    fake.write = lambda key, value: (marked.append((key, fake.now())), real_write(key, value))[1]
+    real_claim = fake.claim
+    fake.claim = lambda key, value: (marked.append((key, fake.now())), real_claim(key, value))[1]
     out = fake.run()
     assert out['state'] == 'done_for_today'
-    assert fake.now() <= at(19, 34)  # Not a REFRESH later.
+    done_at = [t for k, t in marked if k.endswith(':evening') and 'completed' in k]
+    assert done_at and done_at[0] <= at(19, 34)  # Not a REFRESH later.
     assert len(fake.workers()) == 1
+    assert out.get('ledger') == 'already' and fake.now() < at(20, 11)  # Then only the 20:10 ledger look.
 
 
 def test_no_dispatch_when_the_reservation_ran_past_the_deadline():
@@ -585,3 +597,38 @@ def test_spark_intraday_not_started_when_the_github_read_ends_after_1430():
     runs = fake.chain()
     assert not [s for s in fake.sent if s[1] == 'spark-intraday.yml']
     assert any(r.get('intraday') == 'too_late' for r in runs)
+
+
+def test_starts_ledger_check_at_2010_after_the_evening_push():
+    fake = Fake(at(19, 10))
+    fake.on_send = succeed
+    morning_done(fake)
+    fake.ledger_ran = False
+    reads_before = []
+    runs = fake.chain()
+    sent = [s for s in fake.sent if s[1] == 'ledger-check.yml']
+    assert sent == [('20:10:00', 'ledger-check.yml', None)]
+    assert fake.ledger_asked[0] == ('20:10:00', at(20, 0).timestamp())
+    assert any(r.get('ledger') == 'dispatched' for r in runs) and runs[-1]['state'] == 'done_for_today'
+    # Waiting from the push to 20:10 is one sleep: no database reads in between.
+    assert not [t for t in fake.reads if at(19, 45).timestamp() < t < at(20, 10).timestamp()]
+
+
+@pytest.mark.parametrize('ran,outcome', [(True, 'already'), (None, 'unknown')])
+def test_leaves_ledger_check_alone_when_it_ran_or_github_is_unreadable(ran, outcome):
+    fake = Fake(at(19, 10))
+    fake.on_send = succeed
+    morning_done(fake)
+    fake.ledger_ran = ran
+    runs = fake.chain()
+    assert not [s for s in fake.sent if s[1] == 'ledger-check.yml']
+    assert any(r.get('ledger') == outcome for r in runs)
+
+
+def test_ledger_check_never_from_2100():
+    fake = Fake(at(21, 5))
+    fake.on_send = succeed
+    morning_done(fake)
+    fake.ledger_ran = False
+    fake.chain()
+    assert fake.ledger_asked == [] and not [s for s in fake.sent if s[1] == 'ledger-check.yml']
