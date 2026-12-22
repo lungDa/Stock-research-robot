@@ -199,7 +199,8 @@ def build_live_performance(intents, orders, *, owner, sectors=None, closes=None,
                     vs_close[o.side].append((value, _close_slippage_bps(o.side, close, avg)))
                 else:
                     unpaired[o.side] += 1
-                recent.append({"date": o.trade_date, "symbol": o.symbol, "side": o.side, "shares": o.filled,
+                recent.append({"date": o.trade_date, "_at": float(getattr(o, "updated_at", 0) or 0),
+                               "symbol": o.symbol, "side": o.side, "shares": o.filled,
                                "limit": str(Decimal(o.price)), "average": str(avg.quantize(Decimal("0.0001"))),
                                "close": str(close) if paired else None,
                                "slippage_vs_close_bps": float(_close_slippage_bps(o.side, close, avg)) if paired else None})
@@ -258,7 +259,10 @@ def build_live_performance(intents, orders, *, owner, sectors=None, closes=None,
                       "completion_basis": "intents_with_a_settled_buy_order_target_counted_once",
                       "improvement_basis": "limit_price_vs_average_fill_positive_is_better",
                       "slippage_basis": "average_fill_vs_official_session_close_positive_is_worse"},
-        "recent_fills": sorted(recent, key=lambda r: (r["date"], r["symbol"], r["side"]))[-RECENT_FILLS:],
+        # Session, then when the row was settled (the ledger keeps no fill time); the sort key
+        # is dropped from the output.
+        "recent_fills": [{k: v for k, v in r.items() if k != "_at"} for r in
+                         sorted(recent, key=lambda r: (r["date"], r["_at"], r["symbol"], r["side"]))[-RECENT_FILLS:]],
         "unsettled_intents": unsettled,
         "anomalies": anomalies,
     }

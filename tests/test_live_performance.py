@@ -270,3 +270,15 @@ def test_partial_ledger_is_never_shown_as_certain():
     text = format_report(report, evaluate(report))
     assert '1 筆帳本異常未計入' in text and '可驗證紀錄中沒有已結算持倉' in text and '目前沒有持倉' not in text
     assert '資料不完整，僅依有效帳本試算' in text
+
+
+def test_recent_fills_follow_settlement_order_within_a_session():
+    a = order('r1', 'buy', '2026-12-01', 1000, 100, 1000, 100000, symbol='2330')
+    b = order('r2', 'buy', '2026-12-01', 1000, 50, 1000, 50000, symbol='1101')
+    a.updated_at, b.updated_at = 2.0, 1.0       # 1101 settled first, though it sorts first by code too
+    c = order('r3', 'buy', '2026-12-01', 1000, 60, 1000, 60000, symbol='0050')
+    c.updated_at = 3.0                          # settled last although its code sorts first
+    report = build_live_performance([intent('r1', state='holding'), intent('r2', symbol='1101', state='holding'),
+                                     intent('r3', symbol='0050', state='holding')], [a, b, c], owner=OWNER)
+    assert [f['symbol'] for f in report['recent_fills']] == ['1101', '2330', '0050']
+    assert all('_at' not in f for f in report['recent_fills'])
