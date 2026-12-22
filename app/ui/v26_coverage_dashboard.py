@@ -87,7 +87,8 @@ def render(api, personal, is_admin):
             listed=rolling.get('coverage_ratio_listed_years')
             if listed is not None:
                 st.metric('上市後年度覆蓋率（目標 95%）', f"{listed*100:.2f}%")
-                st.caption('不計公司上市（櫃）前的年度；含上市前年度的舊算法列在下表供參考。')
+                st.caption(f"不計公司上市（櫃）前的年度；只含有上市日期資料的 {rolling.get('listing_known_symbols', 0)} / "
+                           f"{rolling.get('audited_symbols', 0)} 檔已抽查股票。含上市前年度的舊算法列在下表供參考。")
             market_rows=[]
             for market, data in (rolling.get('markets') or {}).items():
                 ratio=data.get('coverage_ratio_audited')

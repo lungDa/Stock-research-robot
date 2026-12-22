@@ -400,6 +400,10 @@ def test_target_is_read_on_listed_years_across_both_markets():
     assert summary['coverage_ratio_audited'] == round(83 / 93, 4)  # Old full-denominator figure kept.
     empty = accumulate({}, ['1101.TW'], {'1101.TW': rows['1101.TW']}, 2026, now, True)['summary']
     assert empty['coverage_ratio_listed_years'] is None  # No listing split anywhere: unknown, not 100%.
+    # A split whose every year is pre-listing leaves no listed-year denominator: unknown too.
+    only_pre = {'9999.TW': {'six_known': 0, 'six_expected': 4, 'missing_by_factor': {'eps': 4},
+                            'pre_listing': {'expected': 4, 'missing': 4}}}
+    assert accumulate({}, list(only_pre), only_pre, 2026, now, True)['summary']['coverage_ratio_listed_years'] is None
 
 
 def test_daily_history_keeps_the_listed_years_ratio():
