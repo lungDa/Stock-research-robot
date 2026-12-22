@@ -1044,3 +1044,40 @@ def test_line_performance_command_owner_only(client, monkeypatch):
     assert text.startswith('系統下單績效') and '目前沒有持倉' in text
     # The enforced gate's verdict, not the old shadow wording.
     assert text.endswith('進場風控：正常') and '只記錄不擋單' not in text
+
+
+def test_line_kill_reply_when_a_newer_command_lands_before_the_confirm_read(client, monkeypatch):
+    """Root cause of the 2026-12-22 CI failure: the confirm read ran outside the lock, so a newer
+    command landing in between turned a correctly applied (then superseded) command's reply into
+    「無法確認」. The switch itself always ended on the newest event."""
+    from app import db
+    from app.channels import commands
+    real_get = db.get
+    fired = []
+
+    def racing_get(key, default=None):
+        if key == 'trade:kill' and not fired:
+            fired.append(1)
+            assert commands.respond(OWNER, '恢復下單', sent_at=2000)['text'].startswith('已恢復下單（')
+        return real_get(key, default)
+    monkeypatch.setattr(db, 'get', racing_get)
+    text = commands.respond(OWNER, '停止下單', sent_at=1000)['text']
+    assert fired and db.get('trade:kill') is False and db.get('trade:kill:event')['line_ts'] == 2000
+    assert text.startswith('已停止下單（') and '之後又有更新的指令' in text
+
+
+def test_line_resume_superseded_by_a_newer_stop_says_stopped(client, monkeypatch):
+    from app import db
+    from app.channels import commands
+    real_get = db.get
+    fired = []
+
+    def racing_get(key, default=None):
+        if key == 'trade:kill' and not fired:
+            fired.append(1)
+            commands.respond(OWNER, '停止下單', sent_at=3000)
+        return real_get(key, default)
+    monkeypatch.setattr(db, 'get', racing_get)
+    text = commands.respond(OWNER, '恢復下單', sent_at=2500)['text']
+    assert db.get('trade:kill') is True
+    assert text.startswith('已恢復下單（') and '目前開關以那一筆為準：已停止' in text
