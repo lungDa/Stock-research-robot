@@ -60,6 +60,16 @@ def dispatch(workflow, env):  # pragma: no cover - calls GitHub
         raise RuntimeError(f'http_{reply.status_code}')
 
 
+def keyless_has_work(day):
+    """needs_run() on the live intents as stored. This job has no signing key on purpose, so it
+    cannot check row MACs: without the key every row would look changed and the watcher would be
+    started (and restarted up to the daily cap, with a LINE alert) on every session day even with
+    no order work at all (2026-12-22). The watcher checks everything with the key before it sends."""
+    from app.trading import live_ledger as ledger
+    from app.trading.live_executor import needs_run
+    return needs_run(day, read_rows=ledger.live_intents())
+
+
 def send_retrying(send, workflow, env, sleep, tries=3):
     """Dispatch with bounded retries (5 s, 20 s); raises the last error."""
     for attempt in range(tries):
@@ -80,8 +90,7 @@ def run(env=None, *, clock=time.time, sleep=time.sleep, is_session=None, has_wor
         read = read or get
         is_session = is_session or (lambda day: calendar_session(day, read))
     if has_work is None:
-        from app.trading.live_executor import needs_run
-        has_work = needs_run
+        has_work = keyless_has_work
     if reserve is None:
         from app.db import reserve_budget as reserve
     now = datetime.fromtimestamp(clock(), sl.TAIPEI)

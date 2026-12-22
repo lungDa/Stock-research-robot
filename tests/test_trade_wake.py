@@ -96,3 +96,29 @@ def test_same_day_restarts_are_capped_and_dispatch_retries():
                     send=lambda wf, env: None, read=lambda k, d=None: d, reserve=reserve,
                     alert=lambda e, t: alerts.append(e))
     assert result == {'state': 'failed', 'error': 'restart_cap'} and alerts == ['restart_cap:2026-12-16']
+
+
+def test_keyless_work_check_ignores_row_macs(monkeypatch):
+    """Without the signing key (as in trade-wake.yml) done rows must not look like work."""
+    from datetime import date
+    from app.trading import live_ledger as ledger
+    key = 'k' * 40
+    ledger.use_key(key)
+    try:
+        assert ledger.create_intent(key, 'w' * 20, 'U' + 'a' * 32, {'session': '2026-12-21', 'symbol': '2330'},
+                                    now=1_765_000_000)
+        row = ledger.get_intent('w' * 20)
+        assert ledger.move_intent(row, state='done', reason='test')
+    finally:
+        ledger.use_key(None)
+    monkeypatch.delenv('TRADE_SIGNING_KEY', raising=False)
+    from app.trading.live_executor import needs_run
+    assert needs_run(date(2026, 12, 22)) is True          # The keyed check sees "row_changed".
+    assert tw.keyless_has_work(date(2026, 12, 22)) is False
+    ledger.use_key(key)
+    try:
+        assert ledger.create_intent(key, 'x' * 20, 'U' + 'a' * 32, {'session': '2026-12-22', 'symbol': '2330'},
+                                    now=1_765_000_000)
+    finally:
+        ledger.use_key(None)
+    assert tw.keyless_has_work(date(2026, 12, 22)) is True  # Armed for today: real work.
