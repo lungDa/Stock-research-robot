@@ -34,6 +34,8 @@ def test_production_database_only_on_main_or_when_asked():
                                  "&& secrets.DATABASE_URL || '' }}"), path.name
             # Right below it, so app.db refuses to fall back to SQLite when the secret is withheld.
             assert f"{indent}DATABASE_URL: {value}\n{indent}PRODUCTION_DB_REQUIRED: 'true'" in text, path.name
+            allow = f"{indent}PRODUCTION_DB_REQUIRED: 'true'\n{indent}ALLOW_PRODUCTION_DB: "
+            assert (allow in text) == (path.name not in TRADING), path.name   # Exact-ref check in app.config.
         assert 'secrets.DATABASE_URL' not in DB_LINE.sub('', text), path.name   # No other way in.
         has_input = 'allow_production_db:' in text
         assert has_input == (path.name not in TRADING and bool(DB_LINE.search(text))
@@ -50,3 +52,27 @@ def test_withheld_database_fails_instead_of_using_sqlite():
     assert run.returncode != 0 and 'production database not provided to this run' in run.stderr
     env['PRODUCTION_DB_REQUIRED'] = ''
     assert subprocess.run([sys.executable, '-c', 'import app.db'], cwd=ROOT, env=env).returncode == 0
+
+
+def test_config_drops_secrets_unless_the_ref_is_exactly_main():
+    """GitHub expression compares ignore case: a branch named Main passes the workflow check."""
+    from app.config import main_only_secrets
+    base = {'GITHUB_ACTIONS': 'true', 'PRODUCTION_DB_REQUIRED': 'true',
+            'DATABASE_URL': 'postgresql://x', 'LINE_CHANNEL_ACCESS_TOKEN': 't'}
+    main = {**base, 'GITHUB_REF': 'refs/heads/main'}
+    main_only_secrets(main)
+    assert main['DATABASE_URL'] and main['LINE_CHANNEL_ACCESS_TOKEN']
+    upper = {**base, 'GITHUB_REF': 'refs/heads/Main'}
+    main_only_secrets(upper)
+    assert 'DATABASE_URL' not in upper and 'LINE_CHANNEL_ACCESS_TOKEN' not in upper
+    asked = {**base, 'GITHUB_REF': 'refs/heads/topic', 'ALLOW_PRODUCTION_DB': 'true'}
+    main_only_secrets(asked)
+    assert asked['DATABASE_URL'] and 'LINE_CHANNEL_ACCESS_TOKEN' not in asked
+    menu = {'GITHUB_ACTIONS': 'true', 'MAIN_ONLY_SECRETS': 'true', 'GITHUB_REF': 'refs/heads/MAIN',
+            'LINE_CHANNEL_ACCESS_TOKEN': 't'}
+    main_only_secrets(menu)
+    assert 'LINE_CHANNEL_ACCESS_TOKEN' not in menu
+    unguarded = {'GITHUB_ACTIONS': 'true', 'GITHUB_REF': 'refs/pull/1/merge', 'DATABASE_URL': 'postgresql://ci'}
+    main_only_secrets(unguarded)   # The test workflow's own local Postgres is left alone.
+    assert unguarded['DATABASE_URL']
+    assert "MAIN_ONLY_SECRETS: 'true'" in (ROOT / '.github/workflows/line-menu.yml').read_text(encoding='utf-8')

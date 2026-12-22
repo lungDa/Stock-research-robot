@@ -39,6 +39,7 @@ jobs:
     env:
       DATABASE_URL: ${{ (github.ref == 'refs/heads/main' || inputs.allow_production_db == true) && secrets.DATABASE_URL || '' }}
       PRODUCTION_DB_REQUIRED: 'true'
+      ALLOW_PRODUCTION_DB: ${{ inputs.allow_production_db == true && 'true' || '' }}
       USER_TOKENS_JSON: ${{ secrets.USER_TOKENS_JSON }}
       LINE_CHANNEL_ACCESS_TOKEN: ${{ github.ref == 'refs/heads/main' && secrets.LINE_CHANNEL_ACCESS_TOKEN || '' }}
       MODE: ${{ inputs.dry_run && '--dry-run' || '--loop' }}
