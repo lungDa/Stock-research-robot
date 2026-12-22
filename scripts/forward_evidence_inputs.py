@@ -14,18 +14,34 @@ Selection rules (fixed at registration, applied mechanically):
   date; later differing downloads ('conflict') are ignored; a file without a matching entry, or
   an entry whose file is missing or changed, blocks the build;
 - only sessions inside the cohort months are used; nothing earlier is ever added;
-- each month's governing TWSE report is the LAST retrieval made after that month ended; a month
-  without one is left out of the batch, so the existing preflight blocks it (never guessed).
+- each month's governing TWSE report is the LAST retrieval made on or after the first day of the
+  next month (Taipei); a month without one is left out of the batch, so the existing preflight
+  blocks it (never guessed);
+- only manifest entries retrieved before the CUTOFF count: 00:00 Taipei on day 11 of the month
+  after the last cohort month (the collector re-fetches the previous month on days 1-10), so the
+  result is the same whenever it is run after the cutoff;
+- every manifest file must be named after its entries' single retrieval time, every time must be
+  timezone-aware and distinct between files, and each counted session file is re-checked (its
+  own date, Taipei time, the exact 09:00..13:20 grid with an optional 13:25 bar, finite values,
+  the manifest row count). Anything else stops the build.
 """
 import argparse
+import csv
 import hashlib
+import io
 import json
-from datetime import date, datetime
+import math
+from datetime import datetime, time, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 SYMBOLS = ('2002', '2303', '2330')
 HEADER = 'Datetime,Open,High,Low,Close,Volume'
 TWSE_SOURCE = 'https://www.twse.com.tw/rwd/zh/afterTrading/STOCK_DAY?date={month}01&stockNo={code}&response=json'
+TAIPEI = ZoneInfo('Asia/Taipei')
+CUTOFF_DAY = 11
+GRID = [time(9 + m // 60, m % 60) for m in range(0, 4 * 60 + 25, 5)]   # 09:00 .. 13:20
+OPTIONAL_LAST = time(13, 25)
 
 
 class ForwardDataError(ValueError):
@@ -46,77 +62,131 @@ def months_between(first, last):
     return out
 
 
+def next_month_start(month):
+    y, m = map(int, month.split('-'))
+    return datetime(y + (m == 12), 1 if m == 12 else m + 1, 1, tzinfo=TAIPEI)
+
+
+def cutoff_for(last_month):
+    """Entries retrieved at or after this instant are ignored."""
+    return next_month_start(last_month).replace(day=CUTOFF_DAY)
+
+
+def instant(text):
+    when = datetime.fromisoformat(text)
+    if when.tzinfo is None:
+        raise ForwardDataError(f'retrieval time without a timezone: {text}')
+    return when
+
+
 def read_manifests(root):
-    lines = []
-    for path in sorted((root / 'manifests').glob('*.jsonl')):
+    """Every entry, oldest run first, each with its parsed retrieval time."""
+    runs = []
+    for path in (root / 'manifests').glob('*.jsonl'):
+        entries = []
         for number, text in enumerate(path.read_text(encoding='utf-8').splitlines(), 1):
             try:
-                lines.append(json.loads(text))
+                entries.append(json.loads(text))
             except ValueError as exc:
                 raise ForwardDataError(f'{path.name}:{number} is not JSON') from exc
-    return lines
+        times = {instant(e['retrieved_at']) for e in entries}
+        if len(times) != 1:
+            raise ForwardDataError(f'{path.name} mixes retrieval times')
+        when = times.pop()
+        if path.stem != when.strftime('%Y%m%dT%H%M%S%z'):
+            raise ForwardDataError(f'{path.name} is not named after its retrieval time')
+        runs.append((when, entries))
+    runs.sort(key=lambda run: run[0])
+    if len({when for when, _ in runs}) != len(runs):
+        raise ForwardDataError('two manifest files share a retrieval time')
+    return [(when, entry) for when, entries in runs for entry in entries]
 
 
-def canonical_sessions(root, manifests):
-    """{(code, 'YYYY-MM-DD'): bytes} of every session file, checked against its first entry."""
+def check_session(code, day, data, rows_expected):
+    text = data.decode()
+    if text.splitlines()[0] != HEADER:
+        raise ForwardDataError(f'{code} {day} has an unexpected header')
+    rows = list(csv.DictReader(io.StringIO(text)))
+    times = []
+    for row in rows:
+        when = datetime.fromisoformat(row['Datetime'])
+        if when.utcoffset() != timedelta(hours=8) or when.date().isoformat() != day:
+            raise ForwardDataError(f'{code} {day} holds a bar from another day or timezone')
+        values = [float(row[f]) for f in ('Open', 'High', 'Low', 'Close', 'Volume')]
+        if not all(math.isfinite(v) for v in values):
+            raise ForwardDataError(f'{code} {day} has a non-finite value')
+        times.append(when.time().replace(tzinfo=None))
+    if times not in (GRID, GRID + [OPTIONAL_LAST]) or len(rows) != rows_expected:
+        raise ForwardDataError(f'{code} {day} is not one complete session')
+
+
+def canonical_sessions(root, entries, cutoff):
+    """{(code, 'YYYY-MM-DD'): bytes}: session files stored before cutoff, checked against their entry."""
     first = {}
-    for entry in manifests:
-        if entry.get('kind') == 'bars':
-            first.setdefault((entry['symbol'], entry['date']), entry['sha256'])
+    for when, entry in entries:
+        if entry.get('kind') != 'bars':
+            continue
+        key = (entry['symbol'], entry['date'])
+        if key in first:   # The collector writes one 'bars' entry per session, ever.
+            raise ForwardDataError(f'{key[0]} {key[1]} has two bars entries')
+        first[key] = (when, entry)
     files = {(p.parent.name, p.stem): p for p in (root / 'bars').glob('*/*.csv')}
     if set(files) != set(first):
         raise ForwardDataError('session files and manifest entries differ')
     sessions = {}
-    for key, path in files.items():
-        data = path.read_bytes()
-        if sha256(data) != first[key]:
+    for key, (when, entry) in first.items():
+        if when >= cutoff:
+            continue   # Stored after the cutoff: never part of this evaluation.
+        data = files[key].read_bytes()
+        if sha256(data) != entry['sha256']:
             raise ForwardDataError(f'{key[0]} {key[1]} does not match its manifest entry')
+        check_session(*key, data, entry['rows'])
         sessions[key] = data
     return sessions
 
 
-def governing_reports(root, manifests, codes, months):
-    """{(code, 'YYYY-MM'): (path, sha)} = last retrieval after the month ended."""
+def governing_reports(root, entries, codes, months):
+    """{(code, 'YYYY-MM'): bytes} = the last retrieval on or after the next month began."""
     chosen = {}
-    for entry in manifests:
+    for when, entry in entries:
         if entry.get('kind') != 'twse_report' or entry.get('symbol') not in codes:
             continue
         month = f"{entry['month'][:4]}-{entry['month'][4:]}"
-        if month not in months:
-            continue
-        y, m = map(int, month.split('-'))
-        ended = date(y + (m == 12), 1 if m == 12 else m + 1, 1)
-        if datetime.fromisoformat(entry['retrieved_at']).date() < ended:
+        if month not in months or when < next_month_start(month):
             continue   # Fetched while the month was still running: not final.
         key = (entry['symbol'], month)
-        if key not in chosen or entry['retrieved_at'] >= chosen[key]['retrieved_at']:
-            chosen[key] = entry
+        if key in chosen and when == chosen[key][0]:
+            raise ForwardDataError(f'two TWSE retrievals for {key[0]} {key[1]} at the same time')
+        if key not in chosen or when > chosen[key][0]:
+            chosen[key] = (when, entry)
     out = {}
-    for key, entry in chosen.items():
-        path = root / entry['path']
-        if not path.is_file() or sha256(path.read_bytes()) != entry['sha256']:
+    for key, (_, entry) in chosen.items():
+        expected = f"originals/twse/{key[0]}/{entry['month']}-{entry['sha256'][:12]}.json"
+        path = root / expected
+        data = path.read_bytes() if entry['path'] == expected and path.is_file() else b''
+        if sha256(data) != entry['sha256']:
             raise ForwardDataError(f'TWSE report for {key[0]} {key[1]} is missing or changed')
-        out[key] = (path, entry['sha256'])
+        out[key] = data
     return out
 
 
 def build(data_dir, out_dir, first_month, last_month, codes=SYMBOLS):
     root, out = Path(data_dir), Path(out_dir)
+    if out.exists() and any(out.iterdir()):
+        raise ForwardDataError('the output directory must be empty')
     months = months_between(first_month, last_month)
-    manifests = read_manifests(root)
-    sessions = canonical_sessions(root, manifests)
-    reports = governing_reports(root, manifests, set(codes), set(months))
-    (out / 'originals').mkdir(parents=True, exist_ok=True)
-    record = {'schema_version': 1, 'cohort_months': months, 'archives': {}, 'reports': {},
-              'missing_reports': []}
+    cutoff = cutoff_for(last_month)
+    entries = read_manifests(root)
+    sessions = canonical_sessions(root, entries, cutoff)
+    reports = governing_reports(root, [(w, e) for w, e in entries if w < cutoff], set(codes), set(months))
+    (out / 'originals').mkdir(parents=True)
+    record = {'schema_version': 1, 'cohort_months': months, 'cutoff': cutoff.isoformat(),
+              'archives': {}, 'reports': {}, 'missing_reports': []}
     for code in codes:
         days = sorted(day for c, day in sessions if c == code and day[:7] in months)
         lines = [HEADER]
         for day in days:
-            body = sessions[(code, day)].decode().splitlines()
-            if body[0] != HEADER:
-                raise ForwardDataError(f'{code} {day} has an unexpected header')
-            lines.extend(body[1:])
+            lines.extend(sessions[(code, day)].decode().splitlines()[1:])
         archive = ('\n'.join(lines) + '\n').encode()
         (out / f'{code}.csv').write_bytes(archive)
         record['archives'][code] = {'sha256': sha256(archive), 'sessions': len(days)}
@@ -126,12 +196,12 @@ def build(data_dir, out_dir, first_month, last_month, codes=SYMBOLS):
             if (code, month) not in reports:
                 record['missing_reports'].append(f'{code}-{month}')
                 continue
-            path, digest = reports[(code, month)]
+            data = reports[(code, month)]
             name = f'{code}-{month}.json'
-            (out / 'originals' / name).write_bytes(path.read_bytes())
+            (out / 'originals' / name).write_bytes(data)
             batch.append({'file': name, 'symbol': code, 'period': month, 'format': 'json',
                           'source_url': TWSE_SOURCE.format(month=month.replace('-', ''), code=code)})
-            record['reports'][f'{code}-{month}'] = digest
+            record['reports'][f'{code}-{month}'] = sha256(data)
     if batch:
         (out / 'originals' / 'batch.json').write_text(json.dumps(batch, ensure_ascii=False, indent=2))
     (out / 'forward-inputs.json').write_text(json.dumps(record, sort_keys=True, indent=2))

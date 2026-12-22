@@ -20,10 +20,11 @@ WINDOW = {'train_sessions': 1, 'test_sessions': 1, 'min_train_trades': 1,
 
 
 def bars_for(day):
+    """One complete session; days 2 and 4 carry Yahoo's optional 13:25 bar."""
     start = datetime(2024, 4, day, 9, 0, tzinfo=TAIPEI)
     rows = []
-    for i in range(53):
-        o, h, l, c, v = (100, 103, 99, 102, 200) if i == 21 else (100, 101, 99, 100, 100)
+    for i in range(54 if day % 2 == 0 else 53):
+        o, h, l, c, v = (100, 103, 99, 102, 200) if i == 20 + day else (100, 101, 99, 100, 100 + i)
         rows.append({'Datetime': start + timedelta(minutes=5 * i), 'Open': float(o), 'High': float(h),
                      'Low': float(l), 'Close': float(c), 'Volume': v})
     return rows
@@ -84,10 +85,12 @@ def test_rebuilt_inputs_give_the_same_evaluation_as_the_historical_path(tmp_path
     record = fi.build(branch, work, '2024-04', '2024-04', SYMBOLS)
     assert {c: v['sessions'] for c, v in record['archives'].items()} == dict.fromkeys(SYMBOLS, 4)
     assert record['missing_reports'] == []
+    assert (work / '2330.csv').read_bytes() == (tmp_path / 'direct' / '2330.csv').read_bytes()
     prepare.import_batch(work / 'originals' / 'batch.json', work)
-    check_intraday_slippage.use_archive_hashes({c: v['sha256'] for c, v in record['archives'].items()})
-    got = gate.report(work, SYMBOLS, MONTHS, peer_rule='pooled',
-                      raw_manifest=work / 'originals' / 'batch.json', **WINDOW)
+    with check_intraday_slippage.forward_archive_hashes(
+            {c: v['sha256'] for c, v in record['archives'].items()}):
+        got = gate.report(work, SYMBOLS, MONTHS, peer_rule='pooled',
+                          raw_manifest=work / 'originals' / 'batch.json', **WINDOW)
     assert got['status'] == expected['status'] == 'descriptive_report_ready'
     assert got['test_coverage_by_symbol'] == expected['test_coverage_by_symbol']
     assert got['out_of_sample'] == expected['out_of_sample']
@@ -136,15 +139,14 @@ def test_months_between_crosses_years():
 
 
 def test_runner_refuses_interim_looks(tmp_path, capsys):
-    from datetime import date
-    assert runner.run(tmp_path, date(2028, 6, 30)) == runner.REFUSED
-    assert runner.run(tmp_path, date(2027, 3, 1), ['2027-01']) == runner.REFUSED
+    # June reports are still collected until 07-10, so 07-10 23:59 Taipei is still too early.
+    assert runner.run(tmp_path, datetime(2028, 7, 10, 23, 59, tzinfo=TAIPEI)) == runner.REFUSED
+    assert runner.run(tmp_path, datetime(2027, 3, 1, tzinfo=TAIPEI), ['2027-01']) == runner.REFUSED
     assert 'refused' in capsys.readouterr().out
 
 
 def test_pipeline_check_on_pre_cohort_months_runs_end_to_end(branch, hashes, capsys):
-    from datetime import date
-    code = runner.run(branch, date(2026, 12, 30), ['2024-04'])
+    code = runner.run(branch, datetime(2026, 12, 30, tzinfo=TAIPEI), ['2024-04'])
     stage, report = capsys.readouterr().out.split('\n', 1)
     assert json.loads(stage)['pipeline_check'] is True
     # Hashes, provenance and the raw TWSE references all pass; only the registered 20+5 window
@@ -154,6 +156,93 @@ def test_pipeline_check_on_pre_cohort_months_runs_end_to_end(branch, hashes, cap
         {'issue': 'insufficient_common_sessions', 'have': 4, 'need': 25}]
 
 
-def test_use_archive_hashes_needs_exactly_the_pinned_stocks(hashes):
+def test_forward_hashes_need_exactly_the_pinned_stocks_and_are_always_restored():
+    pinned = dict(prepare.ARCHIVE_SHA256)
     with pytest.raises(ValueError):
-        check_intraday_slippage.use_archive_hashes({'2330': 'a' * 64})
+        with check_intraday_slippage.forward_archive_hashes({'2330': 'a' * 64}):
+            pass
+    with pytest.raises(ValueError):
+        with check_intraday_slippage.forward_archive_hashes(dict.fromkeys(SYMBOLS, 'z' * 64)):
+            pass
+    with pytest.raises(RuntimeError):
+        with check_intraday_slippage.forward_archive_hashes(dict.fromkeys(SYMBOLS, 'a' * 64)):
+            assert prepare.ARCHIVE_SHA256['2330'] == 'a' * 64
+            raise RuntimeError
+    assert prepare.ARCHIVE_SHA256 == pinned
+
+
+def manifest_files(root):
+    return sorted((root / 'manifests').glob('*.jsonl'))
+
+
+def rewrite(path, change):
+    entries = [json.loads(line) for line in path.read_text().splitlines()]
+    path.write_text(''.join(json.dumps(e) + '\n' for e in change(entries)))
+
+
+def test_two_bars_entries_for_one_session_block(tmp_path, branch):
+    def dup(entries):
+        bars = next(e for e in entries if e['kind'] == 'bars')
+        return entries + [dict(bars)]
+    rewrite(manifest_files(branch)[0], dup)
+    with pytest.raises(fi.ForwardDataError, match='two bars entries'):
+        fi.build(branch, tmp_path / 'w', '2024-04', '2024-04', SYMBOLS)
+
+
+def test_manifest_named_after_another_time_or_without_timezone_blocks(tmp_path, branch):
+    path = manifest_files(branch)[0]
+    path.rename(path.with_name('20240401T000000+0800.jsonl'))
+    with pytest.raises(fi.ForwardDataError, match='named after'):
+        fi.build(branch, tmp_path / 'w', '2024-04', '2024-04', SYMBOLS)
+    path.with_name('20240401T000000+0800.jsonl').rename(path)
+    rewrite(path, lambda es: [{**e, 'retrieved_at': e['retrieved_at'][:19]} for e in es])
+    with pytest.raises(fi.ForwardDataError, match='timezone'):
+        fi.build(branch, tmp_path / 'w2', '2024-04', '2024-04', SYMBOLS)
+
+
+def test_a_session_file_holding_another_days_bars_blocks_even_with_a_matching_hash(tmp_path, branch):
+    path = branch / 'bars' / '2330' / '2024-04-01.csv'
+    data = path.read_bytes().replace(b'2024-04-01T', b'2024-04-05T')
+    path.write_bytes(data)
+    rewrite(manifest_files(branch)[0], lambda es: [
+        {**e, 'sha256': hashlib.sha256(data).hexdigest()}
+        if e['kind'] == 'bars' and (e['symbol'], e['date']) == ('2330', '2024-04-01') else e for e in es])
+    with pytest.raises(fi.ForwardDataError, match='another day'):
+        fi.build(branch, tmp_path / 'w', '2024-04', '2024-04', SYMBOLS)
+
+
+def test_governing_report_is_the_last_one_after_month_end_and_ties_block(tmp_path, branch):
+    revised = json.loads(april_report('2330'))
+    revised['title'] += ' revised'
+    revised = json.dumps(revised, ensure_ascii=False).encode()
+    fb.collect(branch, datetime(2024, 5, 9, 15, 30, tzinfo=TAIPEI), bars=lambda code: (b'x', []),
+               twse=lambda c, m: revised if (c, m) == ('2330', '202404') else twse(c, m), pause=lambda s: None)
+    record = fi.build(branch, tmp_path / 'w', '2024-04', '2024-04', SYMBOLS)
+    assert record['reports']['2330-2024-04'] == hashlib.sha256(revised).hexdigest()
+    assert record['reports']['2002-2024-04'] == hashlib.sha256(april_report('2002')).hexdigest()
+
+    def twice(entries):
+        report = next(e for e in entries if e['kind'] == 'twse_report' and e['symbol'] == '2330'
+                      and e['month'] == '202404')
+        return entries + [{**report, 'sha256': hashlib.sha256(april_report('2330')).hexdigest(),
+                           'path': f"originals/twse/2330/202404-{hashlib.sha256(april_report('2330')).hexdigest()[:12]}.json"}]
+    rewrite(manifest_files(branch)[-1], twice)
+    with pytest.raises(fi.ForwardDataError, match='same time'):
+        fi.build(branch, tmp_path / 'w2', '2024-04', '2024-04', SYMBOLS)
+
+
+def test_entries_after_the_cutoff_never_count(tmp_path, branch):
+    revised = april_report('2330').replace('測試'.encode(), b'late')
+    assert revised != april_report('2330')
+    fb.collect(branch, datetime(2024, 5, 11, 0, 0, tzinfo=TAIPEI), bars=lambda code: (b'x', []),
+               twse=lambda c, m: revised if c == '2330' else twse(c, m), pause=lambda s: None)
+    record = fi.build(branch, tmp_path / 'w', '2024-04', '2024-04', SYMBOLS)
+    assert record['cutoff'] == '2024-05-11T00:00:00+08:00'
+    assert record['reports']['2330-2024-04'] == hashlib.sha256(april_report('2330')).hexdigest()
+
+
+def test_output_directory_must_be_empty(tmp_path, branch):
+    (tmp_path / 'w').mkdir()
+    (tmp_path / 'w' / 'stale.json').write_text('{}')
+    with pytest.raises(fi.ForwardDataError, match='empty'):
+        fi.build(branch, tmp_path / 'w', '2024-04', '2024-04', SYMBOLS)

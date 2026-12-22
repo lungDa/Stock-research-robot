@@ -34,6 +34,7 @@ jobs:
           cache-dependency-path: requirements-forward.txt
       # Exact versions frozen with the registration; nothing else is installed.
       - run: pip install --disable-pip-version-check --no-deps -r requirements-forward.txt
+      - run: pip check
       - name: Check out the data branch (created empty on the first run)
         env:
           TOKEN: ${{ github.token }}
