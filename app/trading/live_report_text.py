@@ -61,6 +61,18 @@ def format_report(report, verdict=None):
             word = "買" if f["side"] == "buy" else "賣"
             close = f"收盤 {Decimal(f['close']):,.2f}｜{_bps(f['slippage_vs_close_bps'])}" if f.get("close") else "沒有收盤價可比"
             lines.append(f"{f['date'][5:]} {f['symbol']} {word} {f['shares']:,} 股 均價 {Decimal(f['average']):,.2f}｜{close}")
+    sim = report.get("simulation") or {}
+    if sim.get("settled_orders"):
+        o = sim["outcomes"]
+        line = (f"模擬對照（分鐘線觸價模型）：可比 {sim['paired_orders']}/{sim['settled_orders']} 筆"
+                f"｜都成交 {o['both_filled']}｜部分 {o['partial']}｜穿價未成 {o['through_unfilled']}"
+                f"｜觸價未成 {o['touched_unfilled']}｜未觸價 {o['not_touched']}")
+        if o["filled_not_touched"]:
+            line += f"｜未觸價卻成交 {o['filled_not_touched']}（待查）"
+        lines.append(line)
+        vw = sim.get("value_weighted_fill_vs_vwap_bps") or {}
+        if vw.get("buy") is not None or vw.get("sell") is not None:
+            lines.append(f"成交均價對當日均價：買 {_bps(vw.get('buy'))}｜賣 {_bps(vw.get('sell'))}（正＝較好）")
     prices = report["execution"].get("close_prices")
     if prices in ("partial", "unavailable"):
         lines.append("收盤價" + ("部分讀取失敗" if prices == "partial" else "暫時讀不到") + "，滑價只算讀到的部分。")

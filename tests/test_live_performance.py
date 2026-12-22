@@ -282,3 +282,77 @@ def test_recent_fills_follow_settlement_order_within_a_session():
                                      intent('r3', symbol='0050', state='holding')], [a, b, c], owner=OWNER)
     assert [f['symbol'] for f in report['recent_fills']] == ['1101', '2330', '0050']
     assert all('_at' not in f for f in report['recent_fills'])
+
+
+def _bars(day, low, high, vwap, symbol='2330', market='TW'):
+    return {(market, day, symbol): {'low': low, 'high': high, 'vwap': vwap}}
+
+
+def test_simulated_touch_fill_pairs_with_real_fills(monkeypatch):
+    """06: buy at limit L counts as touched when the day's low reached L, through when it went below."""
+    from app.day_trader import intraday
+    monkeypatch.setattr(intraday, 'complete', lambda summary, day: bool(summary))
+    rows = [order('s1', 'buy', '2026-12-01', 1000, 100, 1000, 99800),   # through, filled
+            order('s1', 'sell', '2026-12-02', 1000, 110, 0, 0),          # high 110: touched, not filled
+            order('s1', 'sell', '2026-12-03', 1000, 110, 0, 0),          # high 109: not touched
+            order('s1', 'sell', '2026-12-04', 1000, 110, 0, 0),          # no bars stored
+            order('s1', 'buy', '2026-12-04', 100, 100, 0, 0, board='odd')]
+    bars = {**_bars('2026-12-01', 99.5, 101, 100.2), **_bars('2026-12-02', 105, 110, 107),
+            **_bars('2026-12-03', 104, 109, 106)}
+    report = build_live_performance([intent('s1', state='holding')], rows, owner=OWNER, bars=bars)
+    sim = report['simulation']
+    assert sim['outcomes']['both_filled'] == 1 and sim['outcomes']['touched_unfilled'] == 1
+    assert sim['outcomes']['not_touched'] == 1 and sim['outcomes']['no_bars'] == 1
+    assert sim['outcomes']['unsupported'] == 1
+    assert sim['paired_orders'] == 3 and sim['settled_orders'] == 5
+    # Paid 99.80 vs VWAP 100.20 on a buy: better for us, positive.
+    assert sim['value_weighted_fill_vs_vwap_bps']['buy'] == pytest.approx(0.4 / 100.2 * 10000)
+    assert sim['value_weighted_fill_vs_vwap_bps']['sell'] is None
+    assert [r['outcome'] for r in sim['recent']][0] == 'both_filled'
+
+
+def test_simulation_flags_fill_without_touch_and_skips_refused_orders(monkeypatch):
+    from app.day_trader import intraday
+    monkeypatch.setattr(intraday, 'complete', lambda summary, day: bool(summary))
+    refused = order('t1', 'buy', '2026-12-02', 1000, 50, 0, 0)
+    refused.report_status = 10
+    rows = [order('t1', 'buy', '2026-12-01', 1000, 50, 1000, 50000), refused]
+    bars = {**_bars('2026-12-01', 50.5, 52, 51), **_bars('2026-12-02', 49, 52, 51)}
+    sim = build_live_performance([intent('t1', state='holding')], rows, owner=OWNER, bars=bars)['simulation']
+    assert sim['outcomes']['filled_not_touched'] == 1 and sim['outcomes']['not_live'] == 1
+    assert sim['paired_orders'] == 1
+
+
+def test_simulation_is_empty_without_bars():
+    rows = [order('u9', 'buy', '2026-12-01', 1000, 100, 1000, 99800)]
+    sim = build_live_performance([intent('u9', state='holding')], rows, owner=OWNER)['simulation']
+    assert sim['settled_orders'] == 0 and sim['recent'] == []
+
+
+def test_session_bars_reads_summary_keys_for_regular_orders():
+    from app.trading.live_performance import session_bars
+    two = Row(id='v1', owner=OWNER, state='done', payload=json.dumps({'symbol': '6488', 'market': 'TWO'}))
+    rows = [order('v1', 'buy', '2026-12-01', 1000, 100, 1000, 99800, symbol='6488'),
+            order('v1', 'buy', '2026-12-01', 10, 100, 10, 998, board='odd', symbol='6488'),
+            order('v1', 'sell', '2026-12-02', 1000, 100, 0, 0, state='accepted', symbol='6488')]
+    asked = []
+
+    def read_many(keys):
+        asked.extend(keys)
+        return {k: {'low': 1} for k in keys}
+    out = session_bars([two], rows, OWNER, read_many=read_many)
+    assert list(out) == [('TWO', '2026-12-01', '6488')]
+    assert len(asked) == 1 and '6488.TWO' in asked[0]
+
+
+def test_report_text_shows_simulation_lines(monkeypatch):
+    from app.day_trader import intraday
+    from app.trading.live_report_text import format_report
+    monkeypatch.setattr(intraday, 'complete', lambda summary, day: bool(summary))
+    rows = [order('w1', 'buy', '2026-12-01', 1000, 100, 1000, 99800)]
+    report = build_live_performance([intent('w1', state='holding')], rows, owner=OWNER,
+                                    bars=_bars('2026-12-01', 99.5, 101, 100.2))
+    text = format_report(report)
+    assert '模擬對照（分鐘線觸價模型）：可比 1/1 筆｜都成交 1' in text
+    assert '成交均價對當日均價：買 +39.9 bps｜賣 —（正＝較好）' in text
+    assert '模擬對照' not in format_report(build_live_performance([intent('w1', state='holding')], rows, owner=OWNER))
