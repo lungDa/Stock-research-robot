@@ -131,13 +131,56 @@ def _close_slippage_bps(side, close, avg):
     return diff / close * 10000
 
 
-def build_live_performance(intents, orders, *, owner, sectors=None, closes=None, events_after=None):
+SIM_OUTCOMES = ("both_filled", "partial", "not_touched", "touched_unfilled", "through_unfilled",
+                "filled_not_touched", "not_live", "no_bars", "unsupported")
+NOT_LIVE_STATUS = (10, 30)  # Broker refused / deleted (App or LINE cancel): never a full session on the book.
+
+
+def _simulate(o, side, summary, session):
+    """06: one settled order against a touch-fill model on that session's 1-minute summary.
+
+    Buy at limit L: the day's low reached L ("touched"), or went below it ("through", the
+    stronger sign it should have filled). Sell mirrors it with the high. The baseline price
+    is L itself: the ledger keeps no placement time, so the day's open or low may come from
+    before the order was live. Odd-lot orders have no matching bars (regular board only).
+    Returns (outcome, vwap Decimal or None)."""
+    from app.day_trader import intraday as minute
+    if o.board != "regular":
+        return "unsupported", None
+    if not o.filled and o.report_status in NOT_LIVE_STATUS:
+        return "not_live", None
+    if not minute.complete(summary, session):
+        return "no_bars", None
+    low, high, vwap = (_dec(str(summary.get(k))) for k in ("low", "high", "vwap"))
+    limit = Decimal(o.price)
+    if low is None or high is None or low <= 0 or high < low:
+        return "no_bars", None
+    touched = low <= limit if side == "buy" else high >= limit
+    through = low < limit if side == "buy" else high > limit
+    if o.filled:
+        if not touched:
+            return "filled_not_touched", vwap   # To look into: bars and report disagree.
+        return ("both_filled" if o.filled >= o.shares else "partial"), vwap
+    if not touched:
+        return "not_touched", vwap
+    return ("through_unfilled" if through else "touched_unfilled"), vwap
+
+
+def _vwap_bps(side, vwap, avg):
+    """Average fill against the session VWAP; positive = better for us (same sign as the limit check)."""
+    diff = (vwap - avg) if side == "buy" else (avg - vwap)
+    return diff / vwap * 10000
+
+
+def build_live_performance(intents, orders, *, owner, sectors=None, closes=None, events_after=None, bars=None):
     """intents: rows with id, owner, payload (JSON), state; orders: rows of live_orders.
 
     Every intent is validated and its book rebuilt first; only a fully valid intent
     contributes to any figure, so one bad intent is listed in anomalies and the rest
     of the report still stands.
 
+    bars: {(market, "YYYY-MM-DD", code): 1-minute session summary} (app.day_trader.intraday),
+    used only to pair each settled order with a simulated touch fill (see _simulate).
     closes: {(market, "YYYY-MM-DD"): {code: Decimal close}} official session closes, used
     only to pair each settled fill with its session close (see _close_slippage_bps).
 
@@ -145,6 +188,9 @@ def build_live_performance(intents, orders, *, owner, sectors=None, closes=None,
     day (the owner's entry-risk reset); every other figure is unchanged."""
     sectors = sectors or {}
     closes = closes or {}
+    sim = {o: 0 for o in SIM_OUTCOMES}
+    vs_vwap = {"buy": [], "sell": []}
+    sim_recent = []
     mine = {}
     for row in intents:
         if row.owner != owner:
@@ -187,6 +233,18 @@ def build_live_performance(intents, orders, *, owner, sectors=None, closes=None,
         for o in rows:
             if o.state != "closed":
                 continue
+            if bars is not None and isinstance(o.trade_date, str):
+                outcome, vwap = _simulate(o, o.side, bars.get((_market(intent), o.trade_date, o.symbol)),
+                                          o.trade_date)
+                sim[outcome] += 1
+                pair = {"date": o.trade_date, "_at": float(getattr(o, "updated_at", 0) or 0), "symbol": o.symbol,
+                        "side": o.side, "limit": str(Decimal(o.price)), "filled": o.filled, "shares": o.shares,
+                        "outcome": outcome, "vwap": str(vwap) if vwap else None, "fill_vs_vwap_bps": None}
+                if o.filled and vwap:
+                    avg = Decimal(o.filled_value) / o.filled
+                    pair["fill_vs_vwap_bps"] = float(_vwap_bps(o.side, vwap, avg))
+                    vs_vwap[o.side].append((Decimal(o.filled_value), _vwap_bps(o.side, vwap, avg)))
+                sim_recent.append(pair)
             submitted[o.side] += o.shares
             filled_total[o.side] += o.filled
             if o.filled:
@@ -261,6 +319,18 @@ def build_live_performance(intents, orders, *, owner, sectors=None, closes=None,
                       "slippage_basis": "average_fill_vs_official_session_close_positive_is_worse"},
         # Session, then when the row was settled (the ledger keeps no fill time); the sort key
         # is dropped from the output.
+        "simulation": {
+            "model": "touch_fill_at_limit_on_session_1m_bars",
+            "basis": "no_placement_time_day_low_high_may_precede_the_order",
+            "outcomes": sim,
+            "paired_orders": sum(sim[k] for k in SIM_OUTCOMES if k not in ("not_live", "no_bars", "unsupported")),
+            "settled_orders": sum(sim.values()),
+            "value_weighted_fill_vs_vwap_bps": {
+                side: (float(sum(v * b for v, b in vs_vwap[side]) / sum(v for v, _ in vs_vwap[side]))
+                       if vs_vwap[side] else None) for side in ("buy", "sell")},
+            "recent": [{k: v for k, v in r.items() if k != "_at"} for r in
+                       sorted(sim_recent, key=lambda r: (r["date"], r["_at"], r["symbol"], r["side"]))[-RECENT_FILLS:]],
+        },
         "recent_fills": [{k: v for k, v in r.items() if k != "_at"} for r in
                          sorted(recent, key=lambda r: (r["date"], r["_at"], r["symbol"], r["side"]))[-RECENT_FILLS:]],
         "unsettled_intents": unsettled,
@@ -315,6 +385,34 @@ def session_closes(intents, orders, owner, read_many=None):
     return out, ("ok" if not failed else "unavailable" if failed == batches else "partial")
 
 
+def session_bars(intents, orders, owner, read_many=None):
+    """{(market, day, code): 1-minute summary} for this owner's settled regular-board orders,
+    from what jobs.spark_intraday stores (it also fetches live-order symbols). Missing = no pair."""
+    from app.day_trader import intraday as minute
+    if read_many is None:
+        from app.db import get_many
+
+        def read_many(keys):
+            return get_many(keys, timeout_seconds=CLOSE_READ_SECONDS)
+    markets = {}
+    for row in intents:
+        if row.owner == owner:
+            try:
+                markets[row.id] = _market(json.loads(row.payload))
+            except (TypeError, ValueError, AttributeError):
+                continue
+    wanted = sorted({(markets[o.intent_id], o.trade_date, o.symbol) for o in orders
+                     if o.intent_id in markets and o.state == "closed" and o.board == "regular"
+                     and isinstance(o.trade_date, str) and ISO_DAY.fullmatch(o.trade_date)})
+    out = {}
+    for start in range(0, len(wanted), CLOSE_KEYS_PER_READ):
+        batch = wanted[start:start + CLOSE_KEYS_PER_READ]
+        keys = {item: minute.summary_key(item[1], f"{item[2]}.{item[0]}") for item in batch}
+        docs = read_many(list(keys.values()))
+        out.update({item: docs.get(key) for item, key in keys.items() if docs.get(key)})
+    return out
+
+
 def read_live_performance(owner, sectors=None, *, with_closes=False):
     """One verified snapshot; no figures at all if the ledger fails its integrity check."""
     from app.trading import live_ledger as ledger
@@ -329,7 +427,13 @@ def read_live_performance(owner, sectors=None, *, with_closes=False):
             closes, status = session_closes(intents, orders, owner)
         except Exception:
             closes, status = None, "unavailable"  # Prices are optional: the ledger figures still stand.
-    report = build_live_performance(intents, orders, owner=owner, sectors=sectors, closes=closes)
+    bars = None
+    if with_closes:
+        try:
+            bars = session_bars(intents, orders, owner)
+        except Exception:
+            bars = {}  # Optional too: the simulation then reports every order as no_bars.
+    report = build_live_performance(intents, orders, owner=owner, sectors=sectors, closes=closes, bars=bars)
     if status is not None:
         report["execution"]["close_prices"] = status
     return report

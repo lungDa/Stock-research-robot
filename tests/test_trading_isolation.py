@@ -12,6 +12,7 @@ ORDER_MODULES = {'app.providers.yuanta_spark_orders', 'app.trading.live_executor
 ORDER_IMPORTERS = {
     'app/providers/yuanta_spark.py',   # validates inside the provider
     'app/trading/live_executor.py',    # the executor
+    'app/trading/live_reconciliation.py',  # the executor's report reconciliation (moved from it)
     'app/api/trade.py',                # signs confirmed cards into the ledger
     'app/channels/commands.py',        # LINE 查單 / 取消
     'app/db.py',                       # registers the ledger tables
@@ -19,6 +20,7 @@ ORDER_IMPORTERS = {
     'jobs/trade_wake.py',              # reads the ledger to decide when to wake
     'jobs/ledger_check.py',            # daily keyed ledger check (read only)
     'app/trading/live_performance.py', # read-only performance report (one verified snapshot)
+    'jobs/spark_intraday.py',          # reads live-order symbols (no key) to fetch their 1-minute bars
 }
 
 

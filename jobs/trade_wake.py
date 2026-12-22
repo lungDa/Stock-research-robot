@@ -47,17 +47,10 @@ def next_target(now, is_session, has_work=lambda day: True, horizon=60):
 
 
 def dispatch(workflow, env):  # pragma: no cover - calls GitHub
-    import requests
-    token = env.get('GITHUB_TOKEN', '').strip()
-    repo = env.get('GITHUB_REPOSITORY', '').strip()
-    if not token or not repo:
-        raise RuntimeError('not_configured')
-    reply = requests.post(f'https://api.github.com/repos/{repo}/actions/workflows/{workflow}/dispatches',
-                          json={'ref': 'main'}, timeout=(5, 15),
-                          headers={'Authorization': 'Bearer ' + token, 'Accept': 'application/vnd.github+json',
-                                   'X-GitHub-Api-Version': '2022-11-28'})
-    if reply.status_code != 204:
-        raise RuntimeError(f'http_{reply.status_code}')
+    from jobs.github_dispatch import post
+    status = post(workflow, env)
+    if status != 204:
+        raise RuntimeError(f'http_{status}')
 
 
 def keyless_has_work(day):

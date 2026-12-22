@@ -267,3 +267,20 @@ def test_incomplete_reason_codes_name_the_failed_check():
     bad = bars(); bad[5] = {**bad[5], 'volume_raw': -1}
     assert minute.summarize_why(bad, day) == (None, 'bad_value')
     assert minute.summarize_why([{'time': 'x'}], day) == (None, 'bad_row')
+
+
+def test_order_symbols_puts_live_orders_first_and_skips_bad_rows():
+    import json
+    from types import SimpleNamespace as Row
+    from jobs import spark_intraday as job
+    orders = [Row(symbol='6488', intent_id='a'), Row(symbol='2330', intent_id='b'),
+              Row(symbol='bad;', intent_id='c'), Row(symbol='2330', intent_id='b'), Row(symbol='1101', intent_id='x'),
+              Row(symbol='2603', intent_id='n')]
+    payloads = {'a': json.dumps({'market': 'TWO'}), 'b': json.dumps({}), 'c': '{}', 'n': 'null'}
+
+    def read_intent(i):
+        if i not in payloads:
+            raise LookupError(i)
+        return Row(payload=payloads[i])
+    assert job.order_symbols('2026-12-01', lambda day: orders, read_intent) == ['6488.TWO', '2330.TW']
+    assert job.order_symbols('2026-12-01', lambda day: 1 / 0, read_intent) == []
