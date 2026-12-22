@@ -88,3 +88,14 @@ def test_direct_database_url_readers_apply_the_exact_ref_check():
                 assert 'main_only_secrets()' in text, path
                 readers.add(path.name)
     assert readers == {'diagnose_tw_cooldowns.py'}
+
+
+def test_branch_run_with_allow_production_db_gets_a_read_only_session():
+    from app.db import postgres_connect_args
+    base = {'GITHUB_ACTIONS': 'true', 'ALLOW_PRODUCTION_DB': 'true'}
+    assert postgres_connect_args({**base, 'GITHUB_REF': 'refs/heads/claude/x'})['options'] == \
+        '-c default_transaction_read_only=on'
+    assert postgres_connect_args({**base, 'GITHUB_REF': 'refs/heads/Main'})['options'].endswith('read_only=on')
+    assert 'options' not in postgres_connect_args({**base, 'GITHUB_REF': 'refs/heads/main'})
+    assert 'options' not in postgres_connect_args({'GITHUB_ACTIONS': 'true', 'GITHUB_REF': 'refs/heads/main'})
+    assert 'options' not in postgres_connect_args({})  # Render and local runs.

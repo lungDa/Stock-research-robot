@@ -10,6 +10,18 @@ if __import__('os').environ.get('PRODUCTION_DB_REQUIRED') == 'true' and not url.
     # withheld unless allow_production_db is ticked; stop here instead of silently using SQLite,
     # which would make a branch run look like a passing check (fixed text only: public logs).
     raise RuntimeError('production database not provided to this run (branch run without allow_production_db)')
+def postgres_connect_args(env=None):
+    """A branch run that ticked allow_production_db gets a read-only database session: it can
+    read production data to check a fix, but cannot write to it (writes, leases and DDL fail).
+    Only an exact main run writes."""
+    env = __import__('os').environ if env is None else env
+    args = {'connect_timeout': 5}
+    if (env.get('ALLOW_PRODUCTION_DB') == 'true' and env.get('GITHUB_ACTIONS') == 'true'
+            and env.get('GITHUB_REF') != 'refs/heads/main'):
+        args['options'] = '-c default_transaction_read_only=on'
+    return args
+
+
 if url.startswith('sqlite'):
     # hide_parameters keeps bound values (user ids, message text) out of tracebacks in public CI logs.
     engine = create_engine(url, pool_pre_ping=True, hide_parameters=True, connect_args={'check_same_thread': False})
@@ -23,7 +35,7 @@ else:
         pool_timeout=5,
         pool_recycle=300,
         pool_use_lifo=True,
-        connect_args={'connect_timeout': 5},
+        connect_args=postgres_connect_args(),
     )
 Session=sessionmaker(engine,expire_on_commit=False)
 class Base(DeclarativeBase): pass
