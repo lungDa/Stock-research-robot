@@ -124,3 +124,41 @@ def test_catalog_cache_is_shared_without_another_provider_request(monkeypatch, s
     result = history.run(['2330.TW','2317.TW'])
     assert fetch.call_count == 1
     assert all(row['state']=='updated' for row in result['symbols'].values())
+
+
+def test_repeated_contract_failure_backs_off_and_names_the_check(monkeypatch, stored_calendar):
+    """A response that fails the same check (e.g. a 0 price on a no-trade day) is not retried
+    hourly forever: 1 h, 6 h, 24 h, then 72 h. The result names which check failed."""
+    import time
+    monkeypatch.setenv('FINMIND_TOKEN', 'fixture')
+    monkeypatch.setattr(history, 'local_now', lambda: datetime(2025, 1, 6, 19, tzinfo=TAIPEI))
+    zero = {'date': '2020-01-07', 'stock_id': '1213', 'open': '0', 'close': '0'}
+    fetch = Mock(return_value={'status': 200, 'data': [zero]})
+    monkeypatch.setattr(history, 'fetch_json', fetch)
+    key = history.STAGING + '1213.TW:' + history.DATASET
+    clock = [time.time()]
+    monkeypatch.setattr(history.time, 'time', lambda: clock[0])
+    waits = []
+    for _ in range(5):
+        row = history.run(['1213.TW'])['symbols']['1213.TW']
+        assert row['state'] == 'failed' and row['error_code'] == 'contract'
+        assert '無成交日' in row['reason']
+        state = get(key)
+        waits.append(round((state['next_attempt'] - clock[0]) / 3600))
+        clock[0] = state['next_attempt'] + 1
+    assert waits == [1, 6, 24, 72, 72] and fetch.call_count == 5
+
+
+def test_network_failure_keeps_the_hourly_retry(monkeypatch, stored_calendar):
+    import requests
+    import time
+    monkeypatch.setenv('FINMIND_TOKEN', 'fixture')
+    monkeypatch.setattr(history, 'local_now', lambda: datetime(2025, 1, 6, 19, tzinfo=TAIPEI))
+    monkeypatch.setattr(history, 'fetch_json', Mock(side_effect=requests.Timeout()))
+    key = history.STAGING + '1213.TW:' + history.DATASET
+    put(key, {'contract_failures': 2})
+    row = history.run(['1213.TW'])['symbols']['1213.TW']
+    state = get(key)
+    assert row['error_code'] == 'timeout' and 'repeats' not in row
+    assert state['contract_failures'] == 2  # Kept: a later contract failure still waits 24 h.
+    assert round((state['next_attempt'] - time.time()) / 3600) == 1
