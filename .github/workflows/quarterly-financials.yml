@@ -5,6 +5,10 @@ name: MOPS quarterly income summaries
 on:
   workflow_dispatch:
     inputs:
+      allow_production_db:
+        description: 'Branch runs only: use the production database (LINE stays off outside main)'
+        type: boolean
+        default: false
       max_requests:
         description: '本輪最多下載幾份季報彙總（冷啟動共 26 份）'
         required: false
@@ -22,7 +26,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
-      DATABASE_URL: ${{ secrets.DATABASE_URL }}
+      DATABASE_URL: ${{ (github.ref == 'refs/heads/main' || inputs.allow_production_db == true) && secrets.DATABASE_URL || '' }}
+      PRODUCTION_DB_REQUIRED: 'true'
+      ALLOW_PRODUCTION_DB: ${{ inputs.allow_production_db == true && 'true' || '' }}
       USER_TOKENS_JSON: ${{ secrets.USER_TOKENS_JSON }}
       MAX_REQUESTS: ${{ inputs.max_requests || '8' }}
     steps:

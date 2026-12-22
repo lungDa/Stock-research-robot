@@ -1,6 +1,11 @@
 name: V2.6 Taiwan financial background backfill
 on:
   workflow_dispatch:
+    inputs:
+      allow_production_db:
+        description: 'Branch runs only: use the production database (LINE stays off outside main)'
+        type: boolean
+        default: false
   schedule:
     # Every 30 minutes, offset from :00/:30 where GitHub drops the most scheduled runs.
     - cron: '3,33 * * * *'
@@ -16,7 +21,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     env:
-      DATABASE_URL: ${{ secrets.DATABASE_URL }}
+      DATABASE_URL: ${{ (github.ref == 'refs/heads/main' || inputs.allow_production_db == true) && secrets.DATABASE_URL || '' }}
+      PRODUCTION_DB_REQUIRED: 'true'
+      ALLOW_PRODUCTION_DB: ${{ inputs.allow_production_db == true && 'true' || '' }}
       USER_TOKENS_JSON: ${{ secrets.USER_TOKENS_JSON }}
       FINMIND_TOKEN: ${{ secrets.FINMIND_TOKEN }}
       SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}

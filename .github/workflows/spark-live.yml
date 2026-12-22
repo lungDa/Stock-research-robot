@@ -53,11 +53,12 @@ jobs:
           YUANTA_SPARK_PASSWORD: ${{ secrets.YUANTA_SPARK_PASSWORD }}
           YUANTA_SPARK_PFX_B64: ${{ secrets.YUANTA_SPARK_PFX_B64 }}
           YUANTA_SPARK_PFX_PASSWORD: ${{ secrets.YUANTA_SPARK_PFX_PASSWORD }}
-          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_URL: ${{ github.ref == 'refs/heads/main' && secrets.DATABASE_URL || '' }}
+          PRODUCTION_DB_REQUIRED: 'true'
           YUANTA_SPARK_ALLOW_PROD_ORDERS: ${{ vars.YUANTA_SPARK_ALLOW_PROD_ORDERS }}
           TRADE_SIGNING_KEY: ${{ secrets.TRADE_SIGNING_KEY }}
           TRADE_OWNER_LINE_ID: ${{ secrets.TRADE_OWNER_LINE_ID }}
-          LINE_CHANNEL_ACCESS_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
+          LINE_CHANNEL_ACCESS_TOKEN: ${{ github.ref == 'refs/heads/main' && secrets.LINE_CHANNEL_ACCESS_TOKEN || '' }}
           SPARK_MAX_SHARES_PER_ORDER: ${{ vars.SPARK_MAX_SHARES_PER_ORDER }}
           SPARK_MAX_NOTIONAL_PER_ORDER: ${{ vars.SPARK_MAX_NOTIONAL_PER_ORDER }}
           SPARK_MAX_ORDERS_PER_DAY: ${{ vars.SPARK_MAX_ORDERS_PER_DAY }}

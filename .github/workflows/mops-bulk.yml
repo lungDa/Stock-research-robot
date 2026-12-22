@@ -9,6 +9,10 @@ name: MOPS all-market annual backfill
 on:
   workflow_dispatch:
     inputs:
+      allow_production_db:
+        description: 'Branch runs only: use the production database (LINE stays off outside main)'
+        type: boolean
+        default: false
       max_requests:
         description: '本輪最多送出幾個請求（冷啟動約 59 份報表，年底收盤找日期可能多幾次）'
         required: false
@@ -30,7 +34,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
-      DATABASE_URL: ${{ secrets.DATABASE_URL }}
+      DATABASE_URL: ${{ (github.ref == 'refs/heads/main' || inputs.allow_production_db == true) && secrets.DATABASE_URL || '' }}
+      PRODUCTION_DB_REQUIRED: 'true'
+      ALLOW_PRODUCTION_DB: ${{ inputs.allow_production_db == true && 'true' || '' }}
       USER_TOKENS_JSON: ${{ secrets.USER_TOKENS_JSON }}
       MAX_REQUESTS: ${{ inputs.max_requests || '16' }}
     steps:

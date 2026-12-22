@@ -45,10 +45,12 @@ jobs:
           python -m pip install -q "sqlalchemy>=2.0,<3" "psycopg[binary]>=3.2,<4" "python-dotenv>=1,<2" "requests>=2.32,<3"
       - name: Validate shared database
         env:
-          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_URL: ${{ github.ref == 'refs/heads/main' && secrets.DATABASE_URL || '' }}
+          PRODUCTION_DB_REQUIRED: 'true'
         run: python -c "import os; assert os.environ.get('DATABASE_URL','').startswith(('postgres','postgresql'))"
       - name: Wait for the ranking slot and start the push
         env:
-          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_URL: ${{ github.ref == 'refs/heads/main' && secrets.DATABASE_URL || '' }}
+          PRODUCTION_DB_REQUIRED: 'true'
           GITHUB_TOKEN: ${{ github.token }}
         run: python -m jobs.ranking_wake
