@@ -259,6 +259,7 @@ def ranking_snapshots(target):
 WORKER_KEY='recommendations:worker'
 WORKER_TTL=840      # Renewed at each stage and before every push, so it only bounds crash recovery.
 TOP10_BUDGET=480    # Seconds for Top 10 (building and sending).
+EARLY_RECHECK_SECONDS=120  # Early run with incomplete market data: look again this often until the slot.
 FOUR_BUDGET=240     # Seconds for the four-mode report, counted from when it starts. Both slots of
                     # an auto run stay inside the 27-minute job timeout.
 # Errors that stop the whole run: the other report must not keep sending either.
@@ -443,11 +444,31 @@ def run(slot,dry_run=True,now=None,catch_up=False,*,observe_top10_acceptance=Non
             except Exception:
                 complete=True  # The reports fetch again and keep their own error handling.
                 shared.clear()
+            checks=1
+            while not complete and local_now().astimezone(TAIPEI)<slot_start:
+                # Evening data may still be arriving: look again every EARLY_RECHECK_SECONDS and
+                # build as soon as both markets are in (pushes still wait for the slot). Each look
+                # is one bounded fetch; a run that is still short at the slot builds from what
+                # is there then, as before.
+                left=(slot_start-local_now().astimezone(TAIPEI)).total_seconds()
+                if not dry_run:
+                    worker.renew()
+                sleep(max(1,min(EARLY_RECHECK_SECONDS,left)))
+                shared.clear()
+                if local_now().astimezone(TAIPEI)>=slot_start:
+                    break
+                checks+=1
+                try:
+                    complete=_snapshots_complete(market_rows(),target)
+                except Exception:
+                    complete=True
+                    shared.clear()
             if not complete:
-                # Evening data may still be arriving: build from what is there at the slot instead.
                 hold_for_slot()
                 shared.clear()
-                print({'stage':'ranking_early','skipped':'incomplete_market_data'},flush=True)
+                print({'stage':'ranking_early','skipped':'incomplete_market_data','checks':checks},flush=True)
+            elif checks>1:
+                print({'stage':'ranking_early','ready_after_checks':checks},flush=True)
         for stage,budget,work in (('top10',TOP10_BUDGET,lambda deadline:_run_top10(
                                         users,today,slot,target,now,dry_run,deadline,market_rows,send_or_hold,
                                         require_current_window,top10_out)),
