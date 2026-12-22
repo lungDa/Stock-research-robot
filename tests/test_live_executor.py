@@ -1777,3 +1777,21 @@ def test_report_matching_moved_unchanged():
         assert lx.Executor.mismatch(order, row, 'A1', 'TW') == lm.mismatch(order, row, 'A1', 'TW') == code
     trade = {'CompanyNo': '2330', 'MarketNo': '1', 'Account': 'A1', 'BS': 'B', 'OrderType': '0', 'OPrice': '50'}
     assert lx.Executor.trade_mismatch(order, trade, 'A1', 'TW') is lm.trade_mismatch(order, trade, 'A1', 'TW') is False
+
+
+def test_reconciliation_moved_unchanged():
+    """Split step 3: reconcile/account live in live_reconciliation; Executor inherits them as they were."""
+    import ast
+    import subprocess
+    from pathlib import Path
+    from app.trading import live_reconciliation as lr
+    assert issubclass(lx.Executor, lr.ReconciliationMixin)
+    assert lx.Executor.reconcile is lr.ReconciliationMixin.reconcile
+    assert lx.Executor.account is lr.ReconciliationMixin.account
+    assert lx.TERMINAL_STATUS is lr.TERMINAL_STATUS and lx.ORDER_NO is lr.ORDER_NO
+    assert lx.SETTLE_STABLE is lr.SETTLE_STABLE
+    tree = ast.parse(Path(lr.__file__).read_text(encoding='utf-8'))
+    imported = {n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)}
+    imported |= {a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
+    assert imported == {'json', 're', 'datetime', 'decimal', 'app.trading', 'app.trading.live_calculations'}
+    assert 'live_executor' not in Path(lr.__file__).read_text(encoding='utf-8').split('"""', 2)[2]  # No cycle.
