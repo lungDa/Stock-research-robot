@@ -374,3 +374,55 @@ def test_staged_repair_reuses_participation_cap(staged_repair):
     assert repaired["evidence"]["recipe"] == previous["evidence"]["recipe"]
     assert repaired["volume_stress"]["minimum_reported_volume_per_bar"] == 100000
     assert repaired["status"] == "insufficient_oos_coverage"
+
+
+def test_v2_pooled_recipe_has_its_own_evidence_id_and_v1_id_is_unchanged(evidence):
+    v1 = gate.report(evidence, SYMBOLS, MONTHS, **WINDOW)
+    explicit = gate.report(evidence, SYMBOLS, MONTHS, peer_rule="each", **WINDOW)
+    v2 = gate.report(evidence, SYMBOLS, MONTHS, peer_rule="pooled", **WINDOW)
+    assert v1 == explicit and "peer_rule" not in v1["evidence"]["recipe"]
+    assert v2["evidence"]["recipe"]["peer_rule"] == "pooled"
+    assert v2["evidence"]["id"] != v1["evidence"]["id"]
+    assert v2["out_of_sample"]["ranking_method"] == "pooled_mean_net_bps"
+    assert all("evaluated_folds_single_active_peer" in c for c in v2["test_coverage_by_symbol"].values())
+    with pytest.raises(ValueError):
+        gate.report(evidence, SYMBOLS, MONTHS, peer_rule="any", **WINDOW)
+
+
+def test_v2_keeps_fold_diagnostics_without_performance_when_short(evidence):
+    r = gate.report(evidence, SYMBOLS, MONTHS, peer_rule="pooled", **{**WINDOW, "min_test_trades": 4})
+    assert r["status"] == "insufficient_oos_coverage" and "out_of_sample" not in r
+    fold = r["peer_training_by_fold"][0]["held_out"]["2330.TW"]
+    assert {"status", "train_trades_by_symbol", "total_peer_train_trades", "active_peer_count"} <= set(fold)
+    assert "net_twd" not in json.dumps(r) and "comparison" not in json.dumps(r)
+
+
+def test_registered_v2_below_v1_maximal_trades_is_blocked_as_an_error(evidence, monkeypatch):
+    monkeypatch.setattr(gate, "V2_REGISTERED", {"symbols": sorted(SYMBOLS), "months": MONTHS})
+    monkeypatch.setattr(gate, "V1_MAXIMAL_TRADES", {"2303.TW": 1, "2330.TW": 99})
+    for name, value in (("DEFAULT_TRAIN_SESSIONS", 1), ("DEFAULT_TEST_SESSIONS", 1),
+                        ("DEFAULT_MIN_TRAIN_TRADES", 1), ("DEFAULT_MIN_TEST_FOLDS", 3), ("DEFAULT_MIN_TEST_TRADES", 3)):
+        monkeypatch.setattr(gate, name, value)
+    r = gate.report(evidence, SYMBOLS, MONTHS, peer_rule="pooled", **WINDOW)
+    assert r["status"] == "evaluation_blocked" and r["below_v1_maximal_trades"] == {"2330.TW": 3}
+    assert "out_of_sample" not in r
+    # v1 runs are never subject to this check.
+    assert gate.report(evidence, SYMBOLS, MONTHS, **WINDOW)["status"] == "descriptive_report_ready"
+
+
+def test_registered_v2_months_match_the_workflow_preset():
+    # Plain-text read: the CI image has no YAML library.
+    import re
+    text = Path(".github/workflows/day-trader-evidence.yml").read_text(encoding="utf-8")
+    block = re.search(r"MAXIMAL_MONTHS: >-\n((?:\s{8}\S.*\n)+)", text).group(1)
+    assert block.split() == gate.V2_REGISTERED["months"]
+    assert re.search(r"SYMBOLS: '([^']+)'", text).group(1).split() == gate.V2_REGISTERED["symbols"]
+
+
+def test_staged_repair_keeps_the_v2_peer_rule(staged_repair):
+    from scripts import verify_staged_twse_backfill as tool
+    previous, active, stage, keep = staged_repair
+    prior = gate.report(active, SYMBOLS, MONTHS, peer_rule="pooled", **WINDOW)
+    r = tool.verify_backfill(prior, active, stage, existing_originals=keep)
+    assert r["evidence"]["recipe"] == prior["evidence"]["recipe"]
+    assert r["evidence"]["recipe"]["peer_rule"] == "pooled"

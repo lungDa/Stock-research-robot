@@ -101,6 +101,10 @@ def render_summary(report):
     if not isinstance(key, str) or not re.fullmatch(r"[0-9a-f]{64}", key):
         raise ValueError("invalid evidence ID")
 
+    peer_rule = recipe.get("peer_rule", "each")   # older reports predate v2
+    if peer_rule not in ("each", "pooled"):
+        raise ValueError("unknown peer rule")
+
     title, action = STATUS[status]
     lines = [
         "# 股海燈塔｜跨股驗證摘要",
@@ -112,6 +116,16 @@ def render_summary(report):
         f"- 通過核對的共同交易日：{len(set(common))} 日",
         f"- 驗證編號：`{key[:12]}`（完整編號見原始 JSON）",
     ]
+    if peer_rule == "pooled":
+        lines += [
+            "- 設計：v2（同儕訓練交易合計門檻、每筆交易等權排名），與 v1 分開報告",
+            "",
+            "v2 規則是在看過 v1 的棄權原因後提出，月份與 v1 最大視窗相同，資料已參與規則設計；"
+            "結果只屬探索性、描述性研究，不是獨立樣本外確認，也不能作為實盤依據。",
+        ]
+
+    if status == "evaluation_blocked" and report.get("reason") == "below_v1_maximal_trades":
+        lines += ["", "v2 的配對交易數低於 v1 最大視窗，依事先登記視為資料或程式異常，不作研究結論。"]
 
     if status == "input_blocked":
         blockers = checks.get("blockers")
@@ -147,8 +161,11 @@ def render_summary(report):
             passes = folds >= min_folds and trades >= min_trades
             all_pass = all_pass and passes
             state = "達門檻" if passes else "未達門檻"
+            single = row.get("evaluated_folds_single_active_peer")
             ceiling = row.get("matched_test_trades_upper_bound")
             extra = (f"；含棄權窗口的訊號上限 {ceiling} 筆" if type(ceiling) is int and ceiling >= trades else "")
+            if peer_rule == "pooled" and type(single) is int and 0 <= single <= folds:
+                extra += f"；其中 {single} 個窗口只有一檔同儕有訓練交易"
             lines.append(f"- {symbol}：{folds} 個窗口、{trades} 筆交易（{state}{extra}）")
         if all_pass != (status == "descriptive_report_ready"):
             raise ValueError("evidence status does not match stock coverage")

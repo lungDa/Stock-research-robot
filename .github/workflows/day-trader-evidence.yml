@@ -9,11 +9,11 @@ on:
         required: false
         default: ''
       window:
-        description: 'default = first pre-registered window; maximal = second pre-registered window (whole archive)'
+        description: 'default / maximal = v1 pre-registered windows; v2_pooled = v2 design (pooled peer training), maximal months, see docs/DAY_TRADER_INTEGRATION.md'
         required: false
         default: 'default'
         type: choice
-        options: [default, maximal]
+        options: [default, maximal, v2_pooled]
 permissions:
   contents: read
 concurrency:
@@ -60,7 +60,13 @@ jobs:
         timeout-minutes: 15
         run: |
           preset="$DEFAULT_MONTHS"
-          if [ "$WINDOW" = "maximal" ]; then preset="$MAXIMAL_MONTHS"; fi
+          if [ "$WINDOW" = "maximal" ] || [ "$WINDOW" = "v2_pooled" ]; then preset="$MAXIMAL_MONTHS"; fi
+          if [ "$WINDOW" = "v2_pooled" ] && [ -n "$INPUT_MONTHS" ]; then
+            echo "v2_pooled is pre-registered with fixed months; custom months are refused"; exit 1
+          fi
+          peer_rule=each
+          if [ "$WINDOW" = "v2_pooled" ]; then peer_rule=pooled; fi
+          echo "PEER_RULE=$peer_rule" >> "$GITHUB_ENV"
           months="${INPUT_MONTHS:-$preset}"
           echo "MONTHS=$months" >> "$GITHUB_ENV"
           python -m scripts.fetch_twse_evidence_inputs ./evidence-data --symbols $SYMBOLS --months $months
@@ -72,7 +78,7 @@ jobs:
           set +e
           python -m scripts.report_cross_symbol_evidence ./evidence-data \
             --symbols $SYMBOLS --months $MONTHS \
-            --raw-manifest ./evidence-data/originals/batch.json > evidence-report.json
+            --raw-manifest ./evidence-data/originals/batch.json --peer-rule "$PEER_RULE" > evidence-report.json
           status=$?
           set -e
           echo "evidence exit code: $status (0 ready, 2 input blocked, 3 insufficient coverage, 4 evaluation blocked)"
@@ -89,15 +95,21 @@ jobs:
             echo "**執行結果：$label**（exit $status，commit ${GITHUB_SHA::7}，run ${GITHUB_RUN_ID}）"
             echo
             echo "視窗：${WINDOW:-default}$([ -n "$INPUT_MONTHS" ] && echo '（自訂月份，探索性）')；月份：$MONTHS"
-            if [ "$WINDOW" = "maximal" ]; then echo "此視窗包含先前已檢視的月份，不是新的獨立樣本外證據。"; fi
+            if [ "$WINDOW" = "maximal" ] || [ "$WINDOW" = "v2_pooled" ]; then echo "此視窗包含先前已檢視的月份，不是新的獨立樣本外證據。"; fi
             echo
           } >> "$GITHUB_STEP_SUMMARY"
           python -m scripts.summarize_cross_symbol_evidence evidence-report.json | tee evidence-summary.md
           cat evidence-summary.md >> "$GITHUB_STEP_SUMMARY"
+          if [ "$WINDOW" = "v2_pooled" ] && [ "$status" = "0" ]; then
+            python -m scripts.v2_registered_metrics evidence-report.json > v2-metrics.md
+            cat v2-metrics.md   # also in the job log
+            cat v2-metrics.md >> evidence-summary.md
+            cat v2-metrics.md >> "$GITHUB_STEP_SUMMARY"
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: day-trader-evidence
+          name: day-trader-evidence-${{ inputs.window || 'default' }}-${{ github.run_id }}
           path: |
             evidence-report.json
             evidence-summary.md

@@ -189,3 +189,85 @@ def test_participation_requires_bounded_integer_bps(bad):
 
 def test_participation_rounds_required_volume_up():
     assert cross.minimum_bar_volume(3333) == 3001
+
+
+# --- v2 (peer_rule="pooled", pre-registered 2026-12-21) ---------------------
+
+def _peer_counts_case(monkeypatch, counts_a, counts_b, rule, peers=2):
+    """C held out; A and B (and D) train with the given numbers of trades."""
+    _mock_engine(monkeypatch)
+    train_day, test_day = _dates(2)
+    D = "2412.TW"
+    counts = [counts_a, counts_b] + ([0] if peers == 3 else [])
+    names = [A, B] + ([D] if peers == 3 else [])
+    sessions = {name: {train_day: [(0, 10, 100)] * n, test_day: []} for name, n in zip(names, counts)}
+    sessions[C] = {train_day: [], test_day: [(0, 5, 100)]}
+    r = cross.cross_symbol_walk_forward(sessions, train_sessions=1, test_sessions=1,
+                                        min_train_trades=5, peer_rule=rule)
+    return r, r["folds"][0]["held_out_results"][C]
+
+
+@pytest.mark.parametrize("a,b,each,pooled", [
+    (5, 5, True, True), (8, 2, False, True), (10, 0, False, True),
+    (9, 0, False, False), (4, 5, False, False)])
+def test_pooled_rule_sums_peer_trades_against_min_times_peers(monkeypatch, a, b, each, pooled):
+    for rule, expected in (("each", each), ("pooled", pooled)):
+        _, target = _peer_counts_case(monkeypatch, a, b, rule)
+        assert (target["status"] != "insufficient_peer_training_trades") is expected
+
+
+def test_pooled_denominator_counts_peers_without_trades(monkeypatch):
+    # Three peers (one with none) need 15 in total: 10 + 4 + 0 is short.
+    r, target = _peer_counts_case(monkeypatch, 10, 4, "pooled", peers=3)
+    assert target["status"] == "insufficient_peer_training_trades"
+    assert target["total_peer_train_trades"] == 14 and target["active_peer_count"] == 2
+    assert r["min_total_peer_train_trades"] == 15
+    r, target = _peer_counts_case(monkeypatch, 10, 0, "pooled")
+    assert target["active_peer_count"] == 1 and target["largest_peer_trade_share"] == "1.0000"
+    assert r["peer_rule"] == "pooled" and r["ranking_method"] == "pooled_mean_net_bps"
+    assert "below_minimum_train_symbols" not in target and "min_train_trades_per_peer" not in r
+
+
+def test_pooled_ranking_weights_every_trade_equally(monkeypatch):
+    """Peers: 8 trades at +1 bps and 2 at -1 bps for the alternative.
+    Stock-equal ranking gives 0 (baseline wins the tie); trade-weighted
+    gives +0.6 bps, so the alternative is chosen."""
+    _mock_engine(monkeypatch)
+    train_day, test_day = _dates(2)
+    sessions = {A: {train_day: [(0, 100, 1000)] * 8, test_day: []},
+                B: {train_day: [(0, -100, 1000)] * 2, test_day: []},
+                C: {train_day: [], test_day: [(0, 5, 100)]}}
+    each = cross.cross_symbol_walk_forward(sessions, train_sessions=1, test_sessions=1, min_train_trades=1)
+    pooled = cross.cross_symbol_walk_forward(sessions, train_sessions=1, test_sessions=1,
+                                             min_train_trades=1, peer_rule="pooled")
+    assert each["folds"][0]["held_out_results"][C]["selected_strategy"] == BASELINE
+    target = pooled["folds"][0]["held_out_results"][C]
+    assert target["selected_strategy"] == ALT and Decimal(target["peer_training_score_bps"]) == Decimal("0.6")
+
+
+def test_default_rule_is_v1_and_unknown_rule_is_refused(monkeypatch):
+    _mock_engine(monkeypatch)
+    train_day, test_day = _dates(2)
+    sessions = {A: {train_day: [(0, 1, 100)] * 3, test_day: [(0, 1, 100)]},
+                B: {train_day: [(0, 1, 100)] * 3, test_day: [(0, 1, 100)]}}
+    settings = {"train_sessions": 1, "test_sessions": 1, "min_train_trades": 2}
+    assert (cross.cross_symbol_walk_forward(sessions, **settings)
+            == cross.cross_symbol_walk_forward(sessions, peer_rule="each", **settings))
+    with pytest.raises(ValueError):
+        cross.cross_symbol_walk_forward(sessions, peer_rule="any", **settings)
+
+
+def test_every_fold_v1_evaluates_v2_also_evaluates(monkeypatch):
+    _mock_engine(monkeypatch)
+    import random
+    rng = random.Random(7)
+    days = _dates(30)
+    sessions = {s: {d: [(rng.randint(-50, 50), rng.randint(-50, 50), 100)] * rng.choice([0, 0, 1, 2]) for d in days}
+                for s in (A, B, C)}
+    settings = {"train_sessions": 5, "test_sessions": 2, "min_train_trades": 2}
+    each = cross.cross_symbol_walk_forward(sessions, **settings)
+    pooled = cross.cross_symbol_walk_forward(sessions, peer_rule="pooled", **settings)
+    for f1, f2 in zip(each["folds"], pooled["folds"]):
+        for s in (A, B, C):
+            if f1["held_out_results"][s]["status"] != "insufficient_peer_training_trades":
+                assert f2["held_out_results"][s]["status"] != "insufficient_peer_training_trades"

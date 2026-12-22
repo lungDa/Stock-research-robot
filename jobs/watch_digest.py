@@ -12,6 +12,15 @@ from app.services.grade_text import grade_text
 from app.services import line_cards
 
 
+WAIT_UNTIL = (19, 10)   # After this the report goes out as it is, old dates labelled.
+
+
+def stale_taiwan(rows, symbols, day):
+    """True when a tracked Taiwan symbol has no quote for ``day`` yet."""
+    return any(symbol.endswith(('.TW', '.TWO')) and (rows.get(symbol) or {}).get('date') != str(day)
+               for symbol in symbols)
+
+
 def facts(user, day, symbols, rows=None):
     """Per-symbol data shared by the text report and the cards."""
     if rows is None:
@@ -106,7 +115,12 @@ def run(now=None):
                 if not state:
                     rows = {row['symbol']: row for row in assistant.personal_ratings(user)}
                     # Send the scheduled report with actual dates and missing-data labels.
-                    # Do not wait until 22:30 for an unavailable market feed.
+                    # Do not wait until 22:30 for an unavailable market feed; but before
+                    # WAIT_UNTIL, hold it for today's Taiwan quotes (Daily, started by
+                    # ranking-wake at 18:20, may still be running: 2026-12-21 went out stale).
+                    if (now.hour, now.minute) < WAIT_UNTIL and stale_taiwan(rows, symbols, day):
+                        waiting += 1
+                        continue
                 if remaining is None:
                     remaining = quota()
                 before = remaining
