@@ -381,3 +381,36 @@ def test_complete_primary_replaces_stale_no_close_in_diagnostics(monkeypatch):
     monkeypatch.setattr(provider, 'snapshot', lambda m, **k: {'2330': quote('2330'), '_meta': {'complete': True}} if m == 'TW' else {'_meta': {}})
     snaps = recommend.ranking_snapshots(DAY)
     assert missing_price_reason(snaps['TW'], '2412', DAY, {'2412': {}}) == ('absent_from_snapshot', 'in_registry')
+
+
+def test_target_is_read_on_listed_years_across_both_markets():
+    """BOSS 2026-12-22: the 95% target uses listed years only; the old ratio stays alongside."""
+    now = 1_800_000_000
+    rows = {'2330.TW': {'six_known': 27, 'six_expected': 31, 'missing_by_factor': {'cash_dividend_years': 3},
+                        'pre_listing': {'expected': 3, 'missing': 3}},
+            '6488.TWO': {'six_known': 25, 'six_expected': 31, 'missing_by_factor': {'eps': 6},
+                         'pre_listing': {'expected': 6, 'missing': 5}},
+            '1101.TW': {'six_known': 31, 'six_expected': 31, 'missing_by_factor': {}}}  # No listing split.
+    summary = accumulate({}, list(rows), rows, 2026, now, True)['summary']
+    assert summary['target_ratio'] == 0.95 and summary['target_basis'] == 'listed_years'
+    assert summary['listing_known_symbols'] == 2
+    # TW 2330: 27 known of 31, 3 pre-listing all missing -> 27/28. TWO 6488: 25-1 of 31-6 -> 24/25.
+    assert (summary['listed_years_known_items'], summary['listed_years_expected_items']) == (27 + 24, 28 + 25)
+    assert summary['coverage_ratio_listed_years'] == round(51 / 53, 4)
+    assert summary['coverage_ratio_audited'] == round(83 / 93, 4)  # Old full-denominator figure kept.
+    empty = accumulate({}, ['1101.TW'], {'1101.TW': rows['1101.TW']}, 2026, now, True)['summary']
+    assert empty['coverage_ratio_listed_years'] is None  # No listing split anywhere: unknown, not 100%.
+    # A split whose every year is pre-listing leaves no listed-year denominator: unknown too.
+    only_pre = {'9999.TW': {'six_known': 0, 'six_expected': 4, 'missing_by_factor': {'eps': 4},
+                            'pre_listing': {'expected': 4, 'missing': 4}}}
+    assert accumulate({}, list(only_pre), only_pre, 2026, now, True)['summary']['coverage_ratio_listed_years'] is None
+
+
+def test_daily_history_keeps_the_listed_years_ratio():
+    from jobs.v26_market_coverage import daily_history
+    summary = {'market_complete': True, 'universe_verified': True, 'coverage_ratio_market': 0.93,
+               'coverage_ratio_listed_years': 0.985,
+               'markets': {'TW': {'coverage_ratio_audited': 0.92, 'coverage_ratio_listed_years': 0.987}}}
+    day = daily_history({}, summary, '2026-12-22')['days'][-1]
+    assert day['coverage_ratio_listed_years'] == 0.985
+    assert day['markets']['TW']['coverage_ratio_listed_years'] == 0.987
