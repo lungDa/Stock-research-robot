@@ -192,7 +192,8 @@ def run(env=None, *, ctx=None, session_factory=None, symbols=None, clock=time.mo
                         reasons = result.setdefault('incomplete_reasons', {})  # Fixed codes, counts only.
                         reasons[why] = reasons.get(why, 0) + 1
                         thin = minute.summarize_thin(bars, day.isoformat()) if why == 'few_bars' else None
-                        if thin is not None and ctx['now']().time() >= minute.THIN_AFTER:
+                        # Only a clean read is final: rejected provider rows could be what made it short.
+                        if thin is not None and not rejected and ctx['now']().time() >= minute.THIN_AFTER:
                             # Final: stored and labelled, never ranked, not fetched again today.
                             thin['fetched_at'] = time.time()
                             ctx['put_many']({minute.thin_key(day.isoformat(), symbol): thin})

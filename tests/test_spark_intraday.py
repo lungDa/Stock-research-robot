@@ -319,3 +319,16 @@ def test_thin_record_needs_the_same_day_and_few_bars():
     broken = bars(count=50)
     broken[3] = {**broken[3], 'close': -1}
     assert minute.summarize_thin(broken, '2026-12-15') is None
+
+
+def test_short_session_with_rejected_rows_is_retried(monkeypatch):
+    _fake_spark(monkeypatch)
+
+    class Rejecting(FakeSession):
+        def kline(self, symbol, period, start, end):
+            return bars(start.isoformat(), 100), 3
+    stored = {}
+    late = {**ctx(stored, []), 'now': lambda: datetime(2026, 12, 15, 15, 0, tzinfo=TAIPEI)}
+    job.run({}, ctx=late, session_factory=Rejecting, symbols=['6488.TWO'])
+    assert not any(':thin:' in k for k in stored)
+    assert stored['spark:intraday:failed:2026-12-15'] == {'symbols': ['6488.TWO']}

@@ -456,8 +456,8 @@ def _gap_lines(user):
         return ''
     lines = [f"{assistant.display_symbol(symbol)}：" + '、'.join(GAP_LABELS.get(c, '日線其他缺口' if str(c).startswith('month:')
                                                                    else '其他缺口') for c in codes)
-             for symbol, codes in sorted(gaps.items())[:15] if isinstance(codes, list)]
-    return f"\n追蹤清單缺漏（行情日 {report.get('as_of') or '未記錄'}）：\n" + '\n'.join(lines)
+             for symbol, codes in sorted(gaps.items()) if isinstance(codes, list)][:30]   # Watchlist cap.
+    return f"\n追蹤清單缺漏 {len(lines)} 檔（行情日 {report.get('as_of') or '未記錄'}）：\n" + '\n'.join(lines)
 
 
 _ALERT_HELP = '設定：股價提醒 2330 上限 1000 下限 900\n查詢：查股價提醒\n取消：股價提醒 2330 取消'
