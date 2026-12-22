@@ -166,7 +166,7 @@ def workflow_ran_since(workflow, since, env, ignore):  # pragma: no cover - call
 
 def run(env=None, *, clock=time.time, sleep=time.sleep, session=None, read=None, write=None, send=dispatch,
         finished_run=run_finished, reserve=None, used=None, claim=None, daily_since=daily_ran_since,
-        intraday_since=intraday_ran_since, ledger_since=ledger_ran_since):
+        intraday_since=intraday_ran_since, ledger_since=ledger_ran_since, watch=None):
     env = os.environ if env is None else env
 
     def now():
@@ -304,7 +304,7 @@ def run(env=None, *, clock=time.time, sleep=time.sleep, session=None, read=None,
         return mark + (RESULT_WAIT if running else RETRY_EVERY)
 
     def result(name, **extra):
-        daily = {k: state[k] for k in ('daily', 'intraday', 'ledger') if state[k]}
+        daily = {k: state[k] for k in ('daily', 'intraday', 'ledger', 'watch') if state.get(k) is not None}
         return {'state': name, 'dispatched': dispatched, 'dispatch_errors': errors, **daily, **extra}
 
     daily_at, daily_last = at(DAILY_AT), at(DAILY_LAST)
@@ -381,6 +381,14 @@ def run(env=None, *, clock=time.time, sleep=time.sleep, session=None, read=None,
         state['relay_failed'] = True     # Keep going; try once more near the end of this run.
         return None
 
+    # Item 15: once a day, check the previous session's scheduled work (GitHub reads plus a few
+    # database reads and one write, only at the start of a run; see jobs/schedule_watch.py).
+    if watch is None:
+        from jobs.schedule_watch import check_previous as watch
+    try:
+        state['watch'] = watch(today, clock(), session=session, read=read, claim=claim, write=write, env=env)
+    except Exception:
+        state['watch'] = 'error'
     if closed_today():
         return result('closed')
     while True:
