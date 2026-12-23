@@ -824,7 +824,7 @@ start in December 2026. No untouched past data can meet the gate.
 | Train / test | 20 / 5 common sessions, both inside the cohort |
 | Abstain | peers' summed baseline training trades < 5 x peers (10 for 2 peers), as v2 |
 | Gate | every stock: 3 valid folds **and** 20 matched trades; no pooling across stocks |
-| Evaluation | once, after the 2028-06 sessions are collected and verified (planned 2028-07) |
+| Evaluation | once, from a data checkout that already holds a run started on or after 2028-07-12 00:00 Taipei; only runs started before the cutoff 2028-07-11 00:00 Taipei count |
 | `tradable` | False |
 
 Data and verification:
@@ -841,7 +841,9 @@ Data and verification:
 - A session is stored only when complete: every 5-minute bar from 09:00 to 13:20 (13:25
   optional), no duplicates, finite prices. Incomplete downloads are kept as originals and logged
   as `incomplete`; a later complete download can still become the first copy.
-- Sessions are verified against the TWSE `STOCK_DAY` closes with the existing preflight rules,
+- Sessions are verified against the TWSE `STOCK_DAY` reports with the existing preflight rules
+  (first bar's open equals the official open, all bars inside the official low/high, positive
+  volume after the opening bar),
   using for each month the last report retrieved after that month ended (the collector fetches
   the previous month again during the first 10 days of each month). Rejected sessions are counted
   and published, never hand-picked.
@@ -852,6 +854,52 @@ Data and verification:
   and its commit recorded here **before 2027-01-01**. If that slips, the cohort start moves to the
   first month that begins after the adapter commit, and the end moves by the same amount. The
   same commit freezes the dependency versions and the conflict and verification selection rules.
+
+Input adapter (added 2026-12-23, before the cohort):
+
+- `scripts/forward_evidence_inputs.py` rebuilds, from the data branch, exactly the inputs the
+  existing pipeline reads: one `<code>.csv` per stock (cohort sessions only, concatenated in date
+  order, same columns and bar start times as the pinned archive) and, per stock and month, the
+  governing TWSE report with a `batch.json` for the existing `import-batch`.
+- Selection is mechanical: a session counts only if its file matches the first `bars` manifest
+  entry for that stock and date, re-checked for its own date, Taipei time, the exact 09:00..13:20
+  grid (13:25 optional), finite values and the manifest row count; an unlisted, changed or
+  malformed file, a second `bars` entry, a manifest not named after its single timezone-aware
+  retrieval time, or two runs at the same time stops the build. The governing report is the last
+  retrieval made on or after the first day of the next month (Taipei); a tie stops the build; a
+  month without one is left out, so the existing preflight blocks it.
+- Cutoff: only manifest entries from collection runs that started (the run's retrieval time)
+  before 00:00 Taipei on day 11 of the month after the last cohort month count (2028-07-11 for
+  this cohort; the collector re-fetches the previous month on days 1-10). The registered run also
+  needs the data checkout to hold a run that started at least one day after the cutoff, so every
+  counted run (15-minute job limit) has already been pushed; the collection workflow must keep
+  running until then. Because the branch is append-only, every evaluation after that gives the same
+  inputs; the runner prints the data branch commit it read. The integrity checks cover the whole
+  branch, later runs included: a damaged branch gives no evidence.
+- `scripts/report_forward_evidence.py` runs build, import, and the unchanged
+  `report_cross_symbol_evidence` with `--peer-rule pooled`, the three stocks, the 18 cohort months
+  and the v2 defaults. It accepts the rebuilt archive hashes through
+  `check_intraday_slippage.forward_archive_hashes` (same three stocks only, pinned hashes restored
+  afterwards). It refuses to evaluate the cohort before the cutoff; `--pipeline-check` works only
+  on months before 2027-01.
+- Equivalence is tested (`tests/test_forward_evidence_inputs.py`): sessions written by the
+  collector and rebuilt by the adapter give the same `out_of_sample` result as the same bars fed
+  through the historical archive path (byte-identical archive, 13:25 bars included), and each
+  blocking rule above has a test.
+- Collector dependencies are pinned exactly in `requirements-forward.txt` (Python 3.13,
+  installed with `--no-deps`, then `pip check`). A version may change only to restore a broken collection, with the
+  same tests passing, and the change is recorded here.
+- Adapter frozen on 2026-12-23 at branch commit `eb8b415e52275139acdafaa6dccf20c43b86589d` (Codex review rounds 1-4,
+  last LGTM; reviews/2026-12-23-daytrader-adapter-r*.log in the project files). A squash merge
+  changes the commit id, so the frozen files are also pinned by content, and
+  `tests/test_forward_registration.py` fails if any of them changes:
+
+  | Frozen file | SHA-256 |
+  | --- | --- |
+  | `scripts/collect_forward_bars.py` | `17f21b9c9d0e3959f34dab49c452236092bd952779fe65d0605c5d2dc9e02ae6` |
+  | `scripts/forward_evidence_inputs.py` | `524054351813814709751da00df4db2ee79f2b83f218c67f5120fa09120227d5` |
+  | `scripts/report_forward_evidence.py` | `e6a747b30997a9604258065256dfbef864c5914d2362473deb2be8fc19960de8` |
+  | `requirements-forward.txt` | `13bc2359df72779a3214b22c6f140820ccd3d13db59c59e5b5c6e616a9b6804f` |
 
 Reading rules (same as v2): `input_blocked` / `evaluation_blocked` = no conclusion;
 `insufficient_oos_coverage` = stop, no extension; `descriptive_report_ready` = compare each stock's

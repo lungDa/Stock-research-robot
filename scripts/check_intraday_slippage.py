@@ -3,7 +3,9 @@ import argparse
 import csv
 import hashlib
 import json
+import re
 from collections import defaultdict
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
@@ -18,6 +20,23 @@ ARCHIVE_SHA256 = {
     '2330': '1c5096469616f42522e22e4993a5630c06b8221dbdc96dbc25c455a97d363ba7',
     '2303': '659747466b9235be7509241ce135d70574bc8f7f2207d472e33c31ea351d6fe6',
 }
+
+
+@contextmanager
+def forward_archive_hashes(hashes):
+    """Forward validation only (scripts/report_forward_evidence.py): while inside, accept the
+    archives that scripts/forward_evidence_inputs.py rebuilt and verified from the data branch
+    instead of the pinned ones. Same three stocks only; the pinned hashes are always restored."""
+    if set(hashes) != set(ARCHIVE_SHA256) or not all(
+            isinstance(v, str) and re.fullmatch(r'[0-9a-f]{64}', v) for v in hashes.values()):
+        raise ValueError('forward archives must cover exactly the pinned stocks with SHA-256 hashes')
+    saved = dict(ARCHIVE_SHA256)
+    ARCHIVE_SHA256.update(hashes)
+    try:
+        yield
+    finally:
+        ARCHIVE_SHA256.clear()
+        ARCHIVE_SHA256.update(saved)
 
 
 SESSION_OPEN = time(9)
