@@ -269,3 +269,42 @@ def test_real_rebuild_keeps_a_close_conflict_pending_until_it_clears(monkeypatch
     put('quote:9989.TW', {'symbol': '9989.TW', 'date': day, 'price': 10.0, 'history_cache_stamp': now + 3600})
     result = job.run()
     assert result['rebuild_outcomes'] == {'up_to_date': 1} and result['state'] == 'finished'
+
+
+def test_routine_expiry_left_over_is_not_pending_and_does_not_keep_the_run_partial(monkeypatch):
+    """12-23 Daily: 'pending': 14 with by_priority {'3': 8}. Every one of those was the ordinary
+    re-check of a month that already held its sessions, reported as if data were missing.
+    Leftover rank 3 work is routine_due; pending counts real gaps (ranks 0-2) only."""
+    now, today, plan, want, served, calls, rebuilt, seed = _setup(monkeypatch, '9990.TW', want_for_current=False)
+    for first in plan:   # Complete months, all past their expiry.
+        seed(first, [first.isoformat()], now - 8 * 86400)
+        served[f'{first:%Y%m}'] = [first.isoformat()]
+    monkeypatch.setattr(job, 'MAX_REQUESTS', 1)
+    result = job.run()
+    assert result['attempted'] == 1 and result['by_priority'] == {'3': 1}
+    assert result['pending'] == 0 and result['routine_due'] == 3
+    assert result['state'] == 'finished'
+
+
+def test_a_real_gap_left_over_is_still_pending(monkeypatch):
+    now, today, plan, want, served, calls, rebuilt, seed = _setup(monkeypatch, '9989.TW', want_for_current=False)
+    for first in plan[2:]:
+        seed(first, [first.isoformat()], now)
+    monkeypatch.setattr(job, 'MAX_REQUESTS', 1)   # Two months missing (rank 2), one fetched.
+    served[f'{plan[0]:%Y%m}'] = [plan[0].isoformat()]
+    result = job.run()
+    assert result['pending'] == 1 and result['state'] == 'partial'
+
+
+def test_an_expired_month_still_missing_its_session_stays_pending_when_not_reached(monkeypatch):
+    """Codex: rank 3 also covers an expired month fetched after the close that still lacks the
+    expected session; left over, that is a real gap, not a routine re-check."""
+    now, today, plan, want, served, calls, rebuilt, seed = _setup(monkeypatch, '9988.TW')
+    monkeypatch.setattr(job, 'published_at', lambda day: now - 3 * 3600)
+    seed(plan[0], ['2000-01-01'], now - 2 * 3600)          # after the close, lacks want, expired
+    for first in plan[1:]:
+        seed(first, [first.isoformat()], now)
+    monkeypatch.setattr(job, 'MAX_REQUESTS', 0)
+    result = job.run()
+    assert result['attempted'] == 0 and result['pending'] == 1 and result['routine_due'] == 0
+    assert result['state'] == 'partial'
