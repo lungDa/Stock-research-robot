@@ -803,3 +803,64 @@ both the selected exit and the baseline. The 20-bar breakout entry, as
 modeled, did not make money on these three stocks over 2024-02 to 2026-03.
 Per the stopping rules this research line ends here; this result is
 exploratory and is not a basis for live trading.
+
+### v2 forward validation (registered 2026-12-23, before any forward data exists)
+
+Chosen by BOSS on 2026-12-23 after the v2 result above: validate the **unchanged** v2 rule on
+data that did not exist when it was designed. This is an independent replication attempt, not
+an extension of the v1/v2 sample. Design reviewed with Codex before registration
+(reviews/2026-12-23-daytrader-oos-pre.log in the project files).
+
+Why forward: the pinned 5-minute archive (voidful/tw_stocker) stops at 2026-04-01, Yahoo keeps
+only about 60 days of 5-minute bars (about 4 v2 trades per stock), and our own SPARK minute bars
+start in December 2026. No untouched past data can meet the gate.
+
+| Item | Fixed now |
+| --- | --- |
+| Rule | v2 exactly as registered above (`peer_rule=pooled`, ranking `pooled_mean_net_bps`, signal, exit candidates, costs, fills unchanged) |
+| Rule reference commit | `ca4f69d38506fea5b26b22c3f4f14320a3ce9fac` (main on 2026-12-23) |
+| Stocks | 2002, 2303, 2330 |
+| Registered cohort | sessions from 2027-01-01 through 2028-06-30 |
+| Train / test | 20 / 5 common sessions, both inside the cohort |
+| Abstain | peers' summed baseline training trades < 5 x peers (10 for 2 peers), as v2 |
+| Gate | every stock: 3 valid folds **and** 20 matched trades; no pooling across stocks |
+| Evaluation | once, after the 2028-06 sessions are collected and verified (planned 2028-07) |
+| `tradable` | False |
+
+Data and verification:
+
+- Source: Yahoo Finance 5-minute OHLCV (`yfinance`, `auto_adjust=False`, no pre/post market) for
+  `<code>.TW`, collected by `.github/workflows/day-trader-forward.yml` (`scripts/collect_forward_bars.py`).
+  One source for the whole cohort; no switching.
+- Stored append-only on the branch `data/day-trader-forward`: every download as received, one
+  normalized file per completed session (Taipei timestamps), every distinct TWSE `STOCK_DAY`
+  report, and one new manifest file per run (`manifests/*.jsonl`) with SHA-256, retrieval time
+  and collector commit. The push only ever adds files. A stored
+  session is never rewritten; a differing later download is logged as a conflict and the first
+  copy is used. The job fails rather than change or delete a stored file.
+- A session is stored only when complete: every 5-minute bar from 09:00 to 13:20 (13:25
+  optional), no duplicates, finite prices. Incomplete downloads are kept as originals and logged
+  as `incomplete`; a later complete download can still become the first copy.
+- Sessions are verified against the TWSE `STOCK_DAY` closes with the existing preflight rules,
+  using for each month the last report retrieved after that month ended (the collector fetches
+  the previous month again during the first 10 days of each month). Rejected sessions are counted
+  and published, never hand-picked.
+- No application database access, secrets, orders or LINE messages.
+- Collection before 2027-01-01 only tests the pipeline and is not part of the cohort.
+- The input adapter that feeds these files to the unchanged evaluator (the current pipeline
+  only accepts the pinned archive hashes) must be committed, tested on the historical fixtures
+  and its commit recorded here **before 2027-01-01**. If that slips, the cohort start moves to the
+  first month that begins after the adapter commit, and the end moves by the same amount. The
+  same commit freezes the dependency versions and the conflict and verification selection rules.
+
+Reading rules (same as v2): `input_blocked` / `evaluation_blocked` = no conclusion;
+`insufficient_oos_coverage` = stop, no extension; `descriptive_report_ready` = compare each stock's
+selected-exit minus baseline net TWD at 10 bps per side: all three > 0 consistent descriptive
+improvement, mixed no cross-stock evidence, all <= 0 no improvement. Absolute net P&L and the
+0/5/10 bps cases are always shown. An improvement alone does not show profitability and is not a
+basis for live trading.
+
+Not allowed: looking at interim performance, adding earlier data to the cohort, changing the
+source, removing sessions by hand, changing the window, stocks, thresholds, ranking or slippage
+case, retuning anything, or picking between v1 and v2 afterwards. A technical failure may be
+re-run with the same spec.
