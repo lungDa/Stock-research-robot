@@ -26,6 +26,12 @@ from app.providers import year_end_close as yc
 STATE_KEY = 'mops_bulk:state'
 COOLDOWN_KEY = 'mops_bulk:cooldown'
 SNAPSHOT_KEY = 'mops_bulk:snap:{report}:{market}:{year}'
+# Cash dividends paid from the XBRL archive, kept apart from the tifrs snapshot (which only
+# promotes the FCF pair) and only checked against mopsfin for now: nothing reads them yet.
+DIVIDEND_KEY = 'mops_bulk:dividends:{year}'
+DIVIDEND_AUDIT_KEY = 'mops_bulk:dividend_audit:{year}'
+AUDIT_MIN_COMPARED = 30
+AUDIT_AGREE_SHARE = 0.95
 LEASE_KEY = 'mops_bulk'
 # Every writer of financial:official:* holds this lease while it read-modify-writes.
 WRITE_LEASE_KEY = 'annual:worker'
@@ -299,6 +305,65 @@ def collect(snapshots, allowed=None):
                 for field in PAIR:
                     retract.setdefault((suffix, year, field), set()).update(codes)
     return updates, retract
+
+
+def shadow_dividends(year, dividends, allowed, db, now, today):
+    """Keep the archive's cash dividends paid as their own accepted snapshot and compare them
+    with mopsfin's per-company values (cashflow:official). Counts only; writes no financial row.
+
+    A smaller archive than the last accepted one (below KEEP_SHARE) is not promoted, so a
+    partial download can never later withdraw values."""
+    if not isinstance(dividends, dict):
+        return {'status': 'no_dividends'}
+    key = DIVIDEND_KEY.format(year=year)
+    previous = (db['get'](key, {}) or {}).get('data') or {}
+    if len(dividends) < MIN_CODES:
+        return {'status': 'too_few', 'codes': len(dividends)}
+    if previous and len(dividends) < KEEP_SHARE * len(previous):
+        return {'status': 'shrank', 'codes': len(dividends), 'previous': len(previous)}
+    db['put'](key, {'schema': 1, 'at': now, 'as_of': str(today), 'data': dividends})
+    out = {'status': 'stored', 'codes': len(dividends), **audit_dividends(year, dividends, allowed, db)}
+    db['put'](DIVIDEND_AUDIT_KEY.format(year=year), {'at': now, **out})
+    return out
+
+
+def audit_dividends(year, dividends, allowed, db):
+    """Agreement with mopsfin, by concept. mopsfin stores TWD thousands x 1000 as a positive
+    outflow, so a difference up to 1,000 TWD or 1% counts as agreement."""
+    if isinstance(allowed, _AllCodes):
+        return {'verdict': 'insufficient', 'compared': 0}
+    markets = market_map({}, allowed)
+    symbols = {code: f'{code}.{markets[code]}' for code in dividends if markets.get(code)}
+    keys = ['cashflow:official:' + s for s in symbols.values()]
+    docs = {}
+    for at in range(0, len(keys), 80):
+        docs.update(db['get_many'](keys[at:at + 80]))
+    by_concept = {}
+    for code, symbol in symbols.items():
+        row = (docs.get('cashflow:official:' + symbol) or {}).get('rows', {}).get(str(year)) or {}
+        theirs = row.get('cash_dividends_paid')
+        if type(theirs) not in (int, float) or row.get('currency') not in (None, 'TWD'):
+            continue
+        ours = dividends[code]['paid']
+        concept = 'operating' if str(dividends[code].get('concept', '')).endswith('OperatingActivities') else 'financing'
+        bucket = by_concept.setdefault(concept, {'compared': 0, 'agree': 0, 'zero_mismatch': 0, 'disagree': 0})
+        bucket['compared'] += 1
+        if abs(ours - theirs) <= max(1000, 0.01 * max(abs(ours), abs(theirs))):
+            bucket['agree'] += 1
+        elif (ours == 0) != (theirs == 0):
+            bucket['zero_mismatch'] += 1
+        else:
+            bucket['disagree'] += 1
+    compared = sum(b['compared'] for b in by_concept.values())
+    agree = sum(b['agree'] for b in by_concept.values())
+    if compared < AUDIT_MIN_COMPARED:
+        verdict = 'insufficient'
+    else:
+        # Every concept with enough comparisons must agree on its own, not only pooled.
+        verdict = 'pass' if agree >= AUDIT_AGREE_SHARE * compared and all(
+            b['agree'] >= AUDIT_AGREE_SHARE * b['compared'] for b in by_concept.values()
+            if b['compared'] >= 10) else 'fail'
+    return {'verdict': verdict, 'compared': compared, 'agree': agree, 'by_concept': by_concept}
 
 
 def merge_pair(row, fields, counters):
@@ -603,8 +668,10 @@ def run(seconds=1200, max_requests=60, db=None, fetch=None, now=None, today=None
                 continue
             audit = {}
             if report == 'tifrs':
-                # Dividends paid are parsed for the dry-run audit but not stored or written yet:
-                # the stored snapshot stays exactly as before.
+                result.setdefault('dividend_audit', {})[str(year)] = shadow_dividends(
+                    year, data.get('dividends'), allowed, db, now, today)
+                # Dividends paid are kept apart (shadow_dividends above); the stored tifrs
+                # snapshot stays exactly as before.
                 audit = {k: v for k, v in data.get('stats', {}).items() if k.startswith('dividend')}
                 data = {k: v for k, v in data.items() if k != 'dividends'}
                 data['stats'] = {k: v for k, v in data.get('stats', {}).items() if k not in audit}
