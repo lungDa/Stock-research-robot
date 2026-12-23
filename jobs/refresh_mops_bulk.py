@@ -321,9 +321,10 @@ def shadow_dividends(year, dividends, allowed, db, now, today):
         return {'status': 'too_few', 'codes': len(dividends)}
     if previous and len(dividends) < KEEP_SHARE * len(previous):
         return {'status': 'shrank', 'codes': len(dividends), 'previous': len(previous)}
-    db['put'](key, {'schema': 1, 'at': now, 'as_of': str(today), 'data': dividends})
     out = {'status': 'stored', 'codes': len(dividends), **audit_dividends(year, dividends, allowed, db)}
-    db['put'](DIVIDEND_AUDIT_KEY.format(year=year), {'at': now, **out})
+    # Snapshot and its verdict together: never a new snapshot next to an older verdict.
+    db['put_many']({key: {'schema': 1, 'at': now, 'as_of': str(today), 'data': dividends},
+                    DIVIDEND_AUDIT_KEY.format(year=year): {'at': now, **out}})
     return out
 
 
@@ -668,8 +669,11 @@ def run(seconds=1200, max_requests=60, db=None, fetch=None, now=None, today=None
                 continue
             audit = {}
             if report == 'tifrs':
-                result.setdefault('dividend_audit', {})[str(year)] = shadow_dividends(
-                    year, data.get('dividends'), allowed, db, now, today)
+                try:
+                    shadow = shadow_dividends(year, data.get('dividends'), allowed, db, now, today)
+                except Exception as exc:   # The shadow check must never stop the FCF refresh.
+                    shadow = {'status': 'error', 'error': type(exc).__name__}
+                result.setdefault('dividend_audit', {})[str(year)] = shadow
                 # Dividends paid are kept apart (shadow_dividends above); the stored tifrs
                 # snapshot stays exactly as before.
                 audit = {k: v for k, v in data.get('stats', {}).items() if k.startswith('dividend')}
