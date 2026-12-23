@@ -79,15 +79,3 @@ def test_every_concept_must_agree_not_only_the_pooled_share():
     assert out['agree'] == 199 and out['compared'] == 200          # pooled 99.5%
     assert out['by_concept']['operating']['agree'] == 9
     assert out['verdict'] == 'fail'
-
-
-def test_a_shadow_failure_never_stops_the_refresh(monkeypatch):
-    def boom(*a, **k):
-        raise RuntimeError('db down')
-    monkeypatch.setattr(job, 'audit_dividends', boom)
-    store = DB()
-    try:
-        job.shadow_dividends(2025, dividends(250), allowed(250), store.as_db(), 1.0, 'x')
-    except RuntimeError:
-        pass
-    assert job.DIVIDEND_KEY.format(year=2025) not in store     # nothing half-written

@@ -241,7 +241,10 @@ def test_retraction_only_touches_this_jobs_own_field():
     assert 'operating_cash_flow' not in row and row['cash_yield_pct'] == 3.0 and c['retracted'] == 2
 
 
-def test_job_end_to_end_with_injected_sources_reaches_six_factor_coverage():
+@pytest.mark.parametrize('broken_shadow', [False, True])
+def test_job_end_to_end_with_injected_sources_reaches_six_factor_coverage(monkeypatch, broken_shadow):
+    if broken_shadow:   # The dividend shadow check failing must not stop the FCF refresh.
+        monkeypatch.setattr(job, 'audit_dividends', lambda *a: (_ for _ in ()).throw(RuntimeError('x')))
     store = FakeDB()
     pairs = {f'{c}': (100 + c, 40) for c in range(1000, 1300)}
 
@@ -269,9 +272,13 @@ def test_job_end_to_end_with_injected_sources_reaches_six_factor_coverage():
                      max_requests=500, seconds=100000)
     assert result['parsed']['tifrs|all|2025'] == 300
     # Dividends paid: own snapshot and an audit (no mopsfin values here), never a financial row.
-    assert result['dividend_audit']['2025'] == {'status': 'stored', 'codes': 300, 'verdict': 'insufficient',
-                                                'compared': 0, 'agree': 0, 'by_concept': {}}
-    assert len(store['mops_bulk:dividends:2025']['data']) == 300
+    if broken_shadow:
+        assert result['dividend_audit']['2025'] == {'status': 'error', 'error': 'RuntimeError'}
+        assert 'mops_bulk:dividends:2025' not in store
+    else:
+        assert result['dividend_audit']['2025'] == {'status': 'stored', 'codes': 300, 'verdict': 'insufficient',
+                                                    'compared': 0, 'agree': 0, 'by_concept': {}}
+        assert len(store['mops_bulk:dividends:2025']['data']) == 300
     assert 'dividends' not in store['mops_bulk:snap:tifrs:all:2025']['data']
     doc = store['financial:official:1000.TW']
     assert all('cash_dividends_paid' not in row for row in doc['rows'].values())
