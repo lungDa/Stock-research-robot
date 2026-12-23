@@ -64,6 +64,11 @@ def test_global_query_cap_bounds_distinct_symbols(monkeypatch):
     monkeypatch.setenv('FINMIND_TOKEN','fake')
     loader=Mock(return_value={'annual_requests':0,'updated_symbols':0,'failed_feeds':0})
     monkeypatch.setattr(job,'run',loader)
+    # The cap is 2 per clock minute: pin the clock, or a slow runner crossing a minute boundary
+    # gets a fresh minute for the third call (CI 12-23: 'cached' instead of 'limited').
+    import app.services.query_fundamentals as qf
+    start=(int(qf.time.time())//60)*60+10
+    monkeypatch.setattr(qf.time,'time',lambda:start)
     prepare('2412');prepare('2330')
     assert prepare('2308')['state']=='limited' and loader.call_count==2
 
