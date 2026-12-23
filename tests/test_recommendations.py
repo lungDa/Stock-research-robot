@@ -583,9 +583,10 @@ def test_early_failed_look_keeps_waiting_instead_of_building_on_old_data(monkeyp
     assert "'ready_after_checks'" in out and "'fetch_errors': 2" in out and "'top10_seconds'" in out and "'top10_symbols'" in out
 
 
-def _dated(codes, day='2026-11-10', source='TWSE_MI_INDEX'):
+def _dated(codes, day='2026-11-10', source='TWSE_MI_INDEX', dated=None):
     out = {c: {'date': day, 'close': 10.0, 'name': c} for c in codes}
-    out['_meta'] = {'complete': False, 'source': source}
+    out['_meta'] = {'complete': False, 'source': source,
+                    'dated_codes': sorted(codes if dated is None else dated)}
     return out
 
 
@@ -608,6 +609,9 @@ def test_early_ready_accepts_the_dated_official_report_covering_the_universe():
     assert not j._snapshots_complete(full, target, None)
     assert not j._snapshots_complete({'TW': _dated(universe['TW'], source='openapi_cut_short'), 'TWO': two},
                                      target, universe)
+    # Mixed provenance: 90% from the dated report plus cached rows is not 98% of the report.
+    mixed = {'TW': _dated(universe['TW'], dated=sorted(universe['TW'])[:90]), 'TWO': two}
+    assert not j._snapshots_complete(mixed, target, universe)
     # A dated report for another day never counts.
     assert not j._snapshots_complete({'TW': _dated(universe['TW'], day='2026-11-09'), 'TWO': two},
                                      target, universe)
@@ -615,17 +619,15 @@ def test_early_ready_accepts_the_dated_official_report_covering_the_universe():
     assert full['TW']['_meta']['complete'] is False
 
 
-def test_early_universe_is_none_when_the_scope_is_partial(monkeypatch):
+def test_early_universe_reads_only_complete_stored_lists(monkeypatch):
     import jobs.recommend as j
-    import jobs.refresh_universe as ru
-    import app.providers.universe as pu
-    monkeypatch.setattr(ru, 'build', lambda: None)
-    monkeypatch.setattr(pu, 'load', lambda: ['2330.TW', '6488.TWO'])
-    monkeypatch.setattr(j, 'get', lambda key, default=None: {'partial': True} if key == 'universe:scope' else default)
+    docs = {'universe:small:TW': {'complete': True, 'rows': [{'symbol': '2330.TW'}, {'symbol': '0050.TW'}]},
+            'universe:small:TWO': {'complete': True, 'rows': [{'symbol': '6488.TWO'}]}}
+    monkeypatch.setattr(j, 'get', lambda key, default=None: docs.get(key, default))
+    assert j._early_universe() == {'TW': {'2330', '0050'}, 'TWO': {'6488'}}
+    docs['universe:small:TWO'] = {**docs['universe:small:TWO'], 'complete': False}
     assert j._early_universe() is None
-    monkeypatch.setattr(j, 'get', lambda key, default=None: {'partial': False} if key == 'universe:scope' else default)
-    assert j._early_universe() == {'TW': {'2330'}, 'TWO': {'6488'}}
-    monkeypatch.setattr(ru, 'build', lambda: (_ for _ in ()).throw(RuntimeError('down')))
+    del docs['universe:small:TWO']
     assert j._early_universe() is None
 
 

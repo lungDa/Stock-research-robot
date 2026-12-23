@@ -241,8 +241,11 @@ def ranking_snapshots(target):
                 # Preserve the primary close for overlapping rows; the dated
                 # report supplements gaps without overriding fresh primary data.
                 # merge_date_snapshot keeps the primary's no-close list.
+                # dated_codes: what the dated report itself holds, so early readiness is measured on
+                # the report alone, never on rows merged in from a cache or a cut-short primary.
                 source={**date_rows(backup,target),**date_rows(quotes,target),
-                        '_meta':{**backup.get('_meta',{}),'complete':False}}
+                        '_meta':{**backup.get('_meta',{}),'complete':False,
+                                 'dated_codes':sorted(date_rows(backup,target))}}
                 quotes=merge_date_snapshot(quotes,source,target)
                 if quotes:put(key,quotes)
             except Exception as exc:
@@ -443,6 +446,7 @@ def run(slot,dry_run=True,now=None,catch_up=False,*,observe_top10_acceptance=Non
             universe=_early_universe()
             coverage={}
             try:
+                coverage.clear()
                 complete=_snapshots_complete(market_rows(),target,universe,coverage)
             except Exception:
                 # A failed look proves nothing: keep looking until the slot, then build from
@@ -465,6 +469,7 @@ def run(slot,dry_run=True,now=None,catch_up=False,*,observe_top10_acceptance=Non
                     break
                 checks+=1
                 try:
+                    coverage.clear()
                     complete=_snapshots_complete(market_rows(),target,universe,coverage)
                 except Exception:
                     complete=False
@@ -564,9 +569,10 @@ def _snapshots_complete(snapshots,target,universe=None,seen=None):
         if meta.get('complete') is not False:
             continue
         codes=(universe or {}).get(m)
-        if not codes or meta.get('source') not in DATED_SOURCES:
+        dated=set(meta.get('dated_codes') or ())
+        if not codes or meta.get('source') not in DATED_SOURCES or not dated:
             ready=False;continue
-        share=len(codes & set(rows))/len(codes)
+        share=len(codes & dated & set(rows))/len(codes)
         if seen is not None:seen[m]=round(share,4)
         ready=ready and share>=EARLY_DATED_COVERAGE
     return ready
@@ -574,18 +580,23 @@ def _snapshots_complete(snapshots,target,universe=None,seen=None):
 
 def _early_universe():
     """{market: codes} of the ranking universe, or None when it is not verified (then only
-    complete files count as ready, as before)."""
+    complete files count as ready, as before).
+
+    Read-only: the stored per-market lists that jobs.refresh_universe keeps (Top 10 still runs
+    its own build() later); no download, no file written while polling."""
     try:
-        from jobs.refresh_universe import build
-        from app.providers.universe import load
-        build()
-        if get('universe:scope',{}).get('partial',True):
-            return None
         out={}
-        for symbol in load():
-            code,_,market=symbol.rpartition('.')
-            if market in ('TW','TWO'):out.setdefault(market,set()).add(code)
-        return out if set(out)=={'TW','TWO'} else None
+        for market in ('TW','TWO'):
+            part=get('universe:small:'+market) or {}
+            if part.get('complete') is not True:
+                return None
+            codes={str(row.get('symbol','')).rpartition('.')[0] for row in part.get('rows',[])
+                   if isinstance(row,dict) and str(row.get('symbol','')).endswith('.'+market)}
+            codes.discard('')
+            if not codes:
+                return None
+            out[market]=codes
+        return out
     except Exception:
         return None
 
