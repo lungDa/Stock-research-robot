@@ -595,6 +595,10 @@ def _early_universe():
             codes.discard('')
             if not codes:
                 return None
+            # Same union as refresh_universe.build(): the official registry adds companies a
+            # closing-price feed omits (suspended, newly listed), so the share is not overstated.
+            from app.services.market_coverage import registry
+            codes|=set(registry(get('official:catalog:'+market,{}),market))
             out[market]=codes
         return out
     except Exception:

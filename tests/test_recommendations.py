@@ -625,6 +625,10 @@ def test_early_universe_reads_only_complete_stored_lists(monkeypatch):
             'universe:small:TWO': {'complete': True, 'rows': [{'symbol': '6488.TWO'}]}}
     monkeypatch.setattr(j, 'get', lambda key, default=None: docs.get(key, default))
     assert j._early_universe() == {'TW': {'2330', '0050'}, 'TWO': {'6488'}}
+    import app.services.market_coverage as mc
+    monkeypatch.setattr(mc, 'registry', lambda record, market: {'1111': {}} if market == 'TW' else {})
+    assert j._early_universe() == {'TW': {'2330', '0050', '1111'}, 'TWO': {'6488'}}
+    monkeypatch.setattr(mc, 'registry', lambda record, market: {})
     docs['universe:small:TWO'] = {**docs['universe:small:TWO'], 'complete': False}
     assert j._early_universe() is None
     del docs['universe:small:TWO']
