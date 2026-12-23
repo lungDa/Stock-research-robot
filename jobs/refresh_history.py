@@ -238,10 +238,16 @@ def run():
             label='partial' if symbol in remaining or symbol in failed or old.get('rebuild') or symbol in cooling else 'finished'
             if old.get('state')!=label and symbol not in cooling:
                 put('history:state:'+symbol,{**old,'state':label,'next_attempt':old.get('next_attempt',0) if symbol in failed else 0})
-        pending=len(work)-len(done)-len(unresolved)
+        left=[item for item in work if item not in done and item not in unresolved]
+        # Rank 3 is ordinary expiry of a month that already holds its expected sessions
+        # (current month hourly, older months weekly): a routine re-check, never missing
+        # data, so it neither counts as pending nor keeps the run partial.
+        pending=sum(1 for item in left if item[0]<3)
+        routine_due=len(left)-pending
         finished=not (pending or failed or cooling or rebuild_pending or unresolved or waiting)
         result={'state':'finished' if finished else 'partial','attempted':attempted,
-                'completed':len(done),'pending':pending,'unresolved':len(unresolved)+len(waiting),
+                'completed':len(done),'pending':pending,'routine_due':routine_due,
+                'unresolved':len(unresolved)+len(waiting),
                 'rebuild_outcomes':outcomes,
                 'cooling_symbols':len(cooling),'rebuilt':rebuilt,'rebuild_pending':rebuild_pending,**counts,
                 'by_priority':{str(k):v for k,v in sorted(by_rank.items())},

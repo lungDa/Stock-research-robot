@@ -27,6 +27,14 @@ PREFIX = 'defensive:adjusted:'
 SYMBOL_SECONDS = 60   # Time per symbol in one call (lease is 180 s for at most two symbols).
 
 
+class InvalidPriceRow(ValueError):
+    """'invalid adjusted price', carrying the shape of the rejected row for the run result."""
+
+    def __init__(self, shape):
+        super().__init__('invalid adjusted price')
+        self.shape = shape
+
+
 def price_rows(payload, symbol, start, end, read):
     if not isinstance(payload, dict) or payload.get('status') != 200:
         raise SourceRejected(payload.get('status') if isinstance(payload, dict) else None)
@@ -43,8 +51,8 @@ def price_rows(payload, symbol, start, end, read):
         opening, close = (finite(raw.get(field)) for field in ('open', 'close'))
         if opening is None or close is None or min(opening, close) <= 0:
             if no_trade_row(raw):
-                continue   # A session with no trade (FinMind gives 0 prices and 0 volume): no row.
-            raise ValueError('invalid adjusted price')
+                continue   # A session with no trade (FinMind gives 0 prices): no row.
+            raise InvalidPriceRow(row_shape(raw))
         row = {'date': str(day), 'open': opening, 'close': close}
         if day in rows and rows[day] != row:
             raise ValueError('conflicting adjusted history rows')
@@ -53,14 +61,26 @@ def price_rows(payload, symbol, start, end, read):
 
 
 def no_trade_row(raw):
-    """FinMind lists a session a thin stock did not trade (e.g. 1213 大飲) with every price 0 and
-    Trading_Volume 0. Only that exact shape is a no-trade day: a 0 price with volume, or with the
-    volume missing, is still a bad row."""
+    """FinMind lists a session a thin stock did not trade (e.g. 1213 大飲) with prices 0.
+    Either every price (open, high, low, close) is 0, or open and close are 0 with no volume.
+    Such a row is left out (the session counts as not observed; it never becomes a price). A row
+    with a 0 open or close but a real high/low and volume is still a bad row."""
+    prices = [finite(raw.get(field)) for field in ('open', 'max', 'min', 'close')]
+    if all(price == 0 for price in prices):
+        return True
     volume = finite(raw.get('Trading_Volume'))
     money = raw.get('Trading_money')
-    prices = [finite(raw.get(field)) for field in ('open', 'close')]
     return (volume == 0 and (money is None or finite(money) == 0)
-            and all(price is not None and price == 0 for price in prices))
+            and prices[0] == 0 and prices[3] == 0)
+
+
+def row_shape(raw):
+    """Which fields of a rejected row are zero, missing or positive (no values: logs are public)."""
+    def kind(value):
+        number = finite(value)
+        return 'missing' if number is None else 'zero' if number == 0 else 'positive' if number > 0 else 'negative'
+    return {field: kind(raw.get(field)) for field in
+            ('open', 'max', 'min', 'close', 'Trading_Volume', 'Trading_money', 'Trading_turnover')}
 
 
 def parse(payload, symbol, start, end, read):
@@ -237,7 +257,12 @@ def run(symbols):
                         if not source_slot('defensive_history', 24) or not source_slot('finmind', 100):
                             outcome, stop_all = {'state':'budget'}, True
                             break
-                        payload = fetch_json(FINMIND, request_parameters(feed, symbol, window['start'], window['end']),
+                        # A whole-market catalog is always fetched for the full retained span, never
+                        # for one symbol's catch-up window: a one-day window is usually empty (no
+                        # market-wide event that day), and the stored copy must cover every symbol's
+                        # window for the day, not only this one's.
+                        fetch_start = str(start) if feed in CATALOG_FEEDS else window['start']
+                        payload = fetch_json(FINMIND, request_parameters(feed, symbol, fetch_start, window['end']),
                                              headers={'Authorization':'Bearer ' + token},
                                              max_bytes=786432, seconds=10, socket_timeout=(3,4))
                     if not isinstance(payload, dict) or payload.get('status') != 200:
@@ -255,7 +280,7 @@ def run(symbols):
                                 raise ValueError('whole company action catalog is empty or invalid')
                             if not cached_catalog:
                                 put(CATALOG_PREFIX + feed, {'records':raw_events,
-                                    'coverage_windows':[{'start':window['start'],'end':str(end)}],
+                                    'coverage_windows':[{'start':str(start),'end':str(end)}],
                                     'catalog_contract':CATALOG_CONTRACT})
                             state = {**state,'catalog_contract':CATALOG_CONTRACT}
                         records = compact(feed, raw_events, symbol, window['start'], window['end'])
@@ -289,7 +314,8 @@ def run(symbols):
                     if detail['error_code'] in ('http_401', 'http_403', 'http_429'):
                         put('annual:source:finmind', {'next_attempt':stamp+86400})
                     outcome = {'state':'failed','feed':feed,**detail,
-                                       **({'repeats':repeats} if contract else {})}
+                                       **({'repeats':repeats} if contract else {}),
+                                       **({'row_shape':exc.shape} if isinstance(exc, InvalidPriceRow) else {})}
                     break
             if outcome is not None:
                 results[symbol] = outcome
