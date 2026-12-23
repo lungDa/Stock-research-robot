@@ -96,7 +96,11 @@ class Fake:
                       write=self.write, send=self.send, finished_run=self.finished_run, reserve=self.reserve,
                       used=self.used, claim=self.claim, daily_since=self.daily_since,
                       intraday_since=self.intraday_since, ledger_since=self.ledger_since,
-                      watch=lambda *a, **k: None)
+                      watch=lambda *a, **k: None, digest_since=self.digest_since)
+
+    def digest_since(self, since, env):
+        # Production never skips (rw.never_ran); other tests keep their exact dispatch lists.
+        return getattr(self, 'digest_ran', True)
 
     def ledger_since(self, since, env):
         self.ledger_asked.append((self.now().strftime('%H:%M:%S'), since))
@@ -690,3 +694,66 @@ def test_previous_session_check_waits_when_a_slot_dispatch_is_near():
            intraday_since=fake.intraday_since, ledger_since=fake.ledger_since,
            watch=lambda *a, **k: calls.append(1))
     assert calls == []
+
+
+def _digest(fake):
+    return [s for s in fake.sent if s[2] and s[2].get('watch_only')]
+
+
+def test_starts_the_watch_only_report_at_1900_without_touching_the_database(monkeypatch):
+    from app.services import ranking_diagnostics
+    monkeypatch.setattr(ranking_diagnostics, 'EARLY_LEAD_MINUTES', 12)   # The real lead.
+    fake = Fake(at(18, 30))
+    fake.on_send = succeed
+    morning_done(fake)
+    fake.digest_ran = False
+    runs = fake.chain()
+    assert _digest(fake) == [('19:00:00', 'recommendations.yml',
+                              {'slot': 'auto', 'send': 'true', 'watch_only': 'true'})]
+    assert any(r.get('digest') == 'dispatched' for r in runs)
+    # The evening ranking dispatch still goes out at 19:18.
+    assert [s[0] for s in fake.sent if (s[2] or {}).get('slot') == 'evening'][:1] == ['19:18:00']
+    # Waiting for 19:00 and from 19:00 to 19:18 is sleep only: no database reads.
+    assert not [t for t in fake.reads if at(18, 31).timestamp() < t < at(19, 18).timestamp()]
+
+
+def test_watch_only_report_never_from_1903():
+    fake = Fake(at(19, 3))
+    fake.on_send = succeed
+    morning_done(fake)
+    fake.digest_ran = False
+    runs = fake.chain()
+    assert not _digest(fake)
+    assert not any(r.get('digest') for r in runs)
+
+
+def test_watch_only_report_dispatch_error_is_reported_not_retried():
+    fake = Fake(at(18, 59))
+    morning_done(fake)
+    fake.digest_ran = False
+
+    def boom(f, workflow, inputs):
+        if inputs and inputs.get('watch_only'):
+            raise RuntimeError('github down')
+        succeed(f, workflow, inputs)
+    fake.on_send = boom
+    runs = fake.chain()
+    assert any(r.get('digest') == 'dispatch_error' for r in runs)
+    assert len(_digest(fake)) == 1
+
+
+def test_production_digest_reader_never_skips():
+    assert rw.never_ran(0, {}) is False
+
+
+def test_recommendations_workflow_watch_only_skips_the_build_and_has_its_own_queue():
+    import yaml
+    from pathlib import Path
+    wf = yaml.safe_load(Path('.github/workflows/recommendations.yml').read_text())
+    on = wf.get('on', wf.get(True))
+    assert on['workflow_dispatch']['inputs']['watch_only']['default'] is False
+    assert 'lighthouse-watch-digest' in wf['concurrency']['group']
+    assert 'lighthouse-recommendations' in wf['concurrency']['group']
+    steps = {s.get('name'): s for s in wf['jobs']['recommend']['steps']}
+    assert 'inputs.watch_only' in steps['Build personal market recommendations']['if']
+    assert 'watch_only' not in steps['Send daily watchlist report'].get('if', '')
