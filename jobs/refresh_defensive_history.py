@@ -62,16 +62,19 @@ def price_rows(payload, symbol, start, end, read):
 
 def no_trade_row(raw):
     """FinMind lists a session a thin stock did not trade (e.g. 1213 大飲) with prices 0.
-    Either every price (open, high, low, close) is 0, or open and close are 0 with no volume.
-    Such a row is left out (the session counts as not observed; it never becomes a price). A row
-    with a 0 open or close but a real high/low and volume is still a bad row."""
+    Idle = no trading evidence (volume and traded value each 0 or absent) and either every price
+    (open, high, low, close) 0, or open and close 0 with volume reported as 0. Such a row is left
+    out (the session counts as not observed; it never becomes a price). Anything else with a 0
+    price is still a bad row, and its shape is reported."""
     prices = [finite(raw.get(field)) for field in ('open', 'max', 'min', 'close')]
+    volume, money = (raw.get(field) for field in ('Trading_Volume', 'Trading_money'))
+    # Positive volume or traded value is evidence of trading: never treated as idle.
+    traded = any(value is not None and (finite(value) is None or finite(value) != 0) for value in (volume, money))
+    if traded:
+        return False
     if all(price == 0 for price in prices):
         return True
-    volume = finite(raw.get('Trading_Volume'))
-    money = raw.get('Trading_money')
-    return (volume == 0 and (money is None or finite(money) == 0)
-            and prices[0] == 0 and prices[3] == 0)
+    return volume is not None and prices[0] == 0 and prices[3] == 0
 
 
 def row_shape(raw):
@@ -250,6 +253,9 @@ def run(symbols):
                 try:
                     if cached_catalog:
                         payload = {'status':200,'data':catalog['records']}
+                    elif feed in CATALOG_FEEDS and stamp < get(CATALOG_PREFIX + feed + ':retry', {}).get('next_attempt', 0):
+                        outcome = {'state':'cooldown','feed':feed}   # Shared: one oversized catalog, not one per symbol.
+                        break
                     else:
                         if stamp < get('annual:source:finmind', {}).get('next_attempt', 0):
                             outcome = {'state':'cooldown'}
@@ -292,6 +298,7 @@ def run(symbols):
                     put(keys[feed], state)
                 except ResourceLimitError as exc:
                     if feed in CATALOG_FEEDS:
+                        put(CATALOG_PREFIX + feed + ':retry', {'next_attempt':stamp+3600})
                         put(keys[feed], {**state,'catalog_contract':CATALOG_CONTRACT,'next_attempt':stamp+3600})
                         outcome = {'state':'failed','feed':feed,'reason':'catalog_exceeded_budget'}
                         break

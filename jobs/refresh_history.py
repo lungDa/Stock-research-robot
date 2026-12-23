@@ -239,10 +239,14 @@ def run():
             if old.get('state')!=label and symbol not in cooling:
                 put('history:state:'+symbol,{**old,'state':label,'next_attempt':old.get('next_attempt',0) if symbol in failed else 0})
         left=[item for item in work if item not in done and item not in unresolved]
-        # Rank 3 is ordinary expiry of a month that already holds its expected sessions
-        # (current month hourly, older months weekly): a routine re-check, never missing
+        # Rank 3 is ordinary expiry (current month hourly, older months weekly). When the month
+        # already holds its expected last session, that is a routine re-check, never missing
         # data, so it neither counts as pending nor keeps the run partial.
-        pending=sum(1 for item in left if item[0]<3)
+        def routine(item):
+            rank,_,_,symbol,first=item
+            want=expected.get(first)
+            return rank==3 and (want is None or _has((cached.get(keys[(symbol,first)]) or {}).get('data'),want))
+        pending=sum(1 for item in left if not routine(item))
         routine_due=len(left)-pending
         finished=not (pending or failed or cooling or rebuild_pending or unresolved or waiting)
         result={'state':'finished' if finished else 'partial','attempted':attempted,

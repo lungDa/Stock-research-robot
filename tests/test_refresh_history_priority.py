@@ -294,3 +294,17 @@ def test_a_real_gap_left_over_is_still_pending(monkeypatch):
     served[f'{plan[0]:%Y%m}'] = [plan[0].isoformat()]
     result = job.run()
     assert result['pending'] == 1 and result['state'] == 'partial'
+
+
+def test_an_expired_month_still_missing_its_session_stays_pending_when_not_reached(monkeypatch):
+    """Codex: rank 3 also covers an expired month fetched after the close that still lacks the
+    expected session; left over, that is a real gap, not a routine re-check."""
+    now, today, plan, want, served, calls, rebuilt, seed = _setup(monkeypatch, '9988.TW')
+    monkeypatch.setattr(job, 'published_at', lambda day: now - 3 * 3600)
+    seed(plan[0], ['2000-01-01'], now - 2 * 3600)          # after the close, lacks want, expired
+    for first in plan[1:]:
+        seed(first, [first.isoformat()], now)
+    monkeypatch.setattr(job, 'MAX_REQUESTS', 0)
+    result = job.run()
+    assert result['attempted'] == 0 and result['pending'] == 1 and result['routine_due'] == 0
+    assert result['state'] == 'partial'

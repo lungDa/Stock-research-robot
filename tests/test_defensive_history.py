@@ -173,10 +173,9 @@ def test_no_trade_session_with_zero_prices_and_volume_is_skipped_not_a_failure(s
             'Trading_Volume': 0, 'Trading_money': 0}
     rows = history.price_rows({'status': 200, 'data': [idle, traded]}, '1213.TW', start, end, get)
     assert list(rows) == [date(2025, 1, 6)]
-    # 12-23 log: still refused after #166, so FinMind's idle rows are not always volume 0.
-    # Every price 0 (open, high, low, close) is a no-trade row whatever the volume fields say.
-    for idle_shape in ({**idle, 'Trading_Volume': 5}, {k: v for k, v in idle.items() if k != 'Trading_Volume'},
-                       {**idle, 'Trading_money': 100}):
+    # Every price 0 with no trading evidence (volume/value 0 or absent) is idle.
+    for idle_shape in ({k: v for k, v in idle.items() if k != 'Trading_Volume'},
+                       {k: v for k, v in idle.items() if k not in ('Trading_Volume', 'Trading_money')}):
         rows = history.price_rows({'status': 200, 'data': [idle_shape, traded]}, '1213.TW', start, end, get)
         assert list(rows) == [date(2025, 1, 6)]
     # open/close 0 without volume: also idle, even when high/low are missing.
@@ -184,6 +183,8 @@ def test_no_trade_session_with_zero_prices_and_volume_is_skipped_not_a_failure(s
     assert list(history.price_rows({'status': 200, 'data': [bare, traded]}, '1213.TW', start, end, get)) == [
         date(2025, 1, 6)]
     for bad in ({**idle, 'open': 10}, {**idle, 'max': 11, 'min': 9, 'Trading_Volume': 5},
+                {**idle, 'Trading_Volume': 5}, {**idle, 'Trading_money': 100},
+                {'date': '2025-01-03', 'stock_id': '1213', 'open': 0, 'close': 0},
                 {**idle, 'max': 11, 'min': 9, 'Trading_Volume': 0, 'Trading_money': 100}):
         with pytest.raises(ValueError, match='invalid adjusted price') as caught:
             history.price_rows({'status': 200, 'data': [bad, traded]}, '1213.TW', start, end, get)
@@ -245,3 +246,34 @@ def test_catalog_catch_up_fetches_the_whole_span_not_one_empty_day(monkeypatch, 
     stored = get(history.CATALOG_PREFIX + 'TaiwanStockParValueChange')
     assert stored['coverage_windows'][0]['end'] == '2025-01-07'
     assert stored['coverage_windows'][0]['start'] < '2021-01-01'
+
+
+def test_an_oversized_catalog_cools_down_for_every_symbol_and_keeps_the_stored_copy(monkeypatch, stored_calendar):
+    monkeypatch.setenv('FINMIND_TOKEN', 'fixture')
+    monkeypatch.setattr(history, 'local_now', lambda: datetime(2025, 1, 7, 19, tzinfo=TAIPEI))
+    window = {'start': '2020-01-06', 'end': '2025-01-06'}
+    old = {'records': [{'stock_id': '9999', 'date': '2022-01-03'}], 'coverage_windows': [window],
+           'catalog_contract': history.CATALOG_CONTRACT}
+    for feed in history.CATALOG_FEEDS:
+        put(history.CATALOG_PREFIX + feed, old)
+    for symbol in ('1210.TW', '1215.TW'):
+        for name in (history.DATASET, *history.FEEDS):
+            put(history.STAGING + symbol + ':' + name, {
+                'coverage_windows': [window], 'catalog_contract': history.CATALOG_CONTRACT,
+                'records': [{'date': '2025-01-06', 'open': 50, 'close': 51}] if name == history.DATASET else []})
+    asked = []
+    def fetch(url, params, **k):
+        asked.append(params['dataset'])
+        if params['dataset'] in history.CATALOG_FEEDS:
+            raise history.ResourceLimitError('too big')
+        if params['dataset'] == history.DATASET:
+            return {'status': 200, 'data': [{'date': '2025-01-07', 'stock_id': params['data_id'],
+                                             'open': '51', 'close': '52'}]}
+        return {'status': 200, 'data': []}
+    monkeypatch.setattr(history, 'fetch_json', Mock(side_effect=fetch))
+    out = history.run(['1210.TW', '1215.TW'])['symbols']
+    assert out['1210.TW']['reason'] == 'catalog_exceeded_budget'
+    assert out['1215.TW']['state'] == 'cooldown'
+    assert sum(d in history.CATALOG_FEEDS for d in asked) == 1
+    for feed in history.CATALOG_FEEDS:
+        assert get(history.CATALOG_PREFIX + feed) == old
