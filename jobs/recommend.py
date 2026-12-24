@@ -241,8 +241,11 @@ def ranking_snapshots(target):
                 # Preserve the primary close for overlapping rows; the dated
                 # report supplements gaps without overriding fresh primary data.
                 # merge_date_snapshot keeps the primary's no-close list.
+                # dated_codes: what the dated report itself holds, so early readiness is measured on
+                # the report alone, never on rows merged in from a cache or a cut-short primary.
                 source={**date_rows(backup,target),**date_rows(quotes,target),
-                        '_meta':{**backup.get('_meta',{}),'complete':False}}
+                        '_meta':{**backup.get('_meta',{}),'complete':False,
+                                 'dated_codes':sorted(date_rows(backup,target))}}
                 quotes=merge_date_snapshot(quotes,source,target)
                 if quotes:put(key,quotes)
             except Exception as exc:
@@ -440,8 +443,11 @@ def run(slot,dry_run=True,now=None,catch_up=False,*,observe_top10_acceptance=Non
         four_out={'reports':0,'build_failed':four_setup_failed,'rows':{},'inputs':{}}
         if early and local_now().astimezone(TAIPEI)<slot_start:
             fetch_errors=0
+            universe=_early_universe()
+            coverage={}
             try:
-                complete=_snapshots_complete(market_rows(),target)
+                coverage.clear()
+                complete=_snapshots_complete(market_rows(),target,universe,coverage)
             except Exception:
                 # A failed look proves nothing: keep looking until the slot, then build from
                 # whatever is there (the reports fetch again with their own error handling).
@@ -463,7 +469,8 @@ def run(slot,dry_run=True,now=None,catch_up=False,*,observe_top10_acceptance=Non
                     break
                 checks+=1
                 try:
-                    complete=_snapshots_complete(market_rows(),target)
+                    coverage.clear()
+                    complete=_snapshots_complete(market_rows(),target,universe,coverage)
                 except Exception:
                     complete=False
                     fetch_errors+=1
@@ -472,9 +479,11 @@ def run(slot,dry_run=True,now=None,catch_up=False,*,observe_top10_acceptance=Non
                 hold_for_slot()
                 shared.clear()
                 print({'stage':'ranking_early','skipped':'incomplete_market_data','checks':checks,
-                       'fetch_errors':fetch_errors},flush=True)
-            elif checks>1:
-                print({'stage':'ranking_early','ready_after_checks':checks,'fetch_errors':fetch_errors},flush=True)
+                       'fetch_errors':fetch_errors,'dated_coverage':coverage,
+                       'universe':universe is not None},flush=True)
+            elif checks>1 or coverage:
+                print({'stage':'ranking_early','ready_after_checks':checks,'fetch_errors':fetch_errors,
+                       'dated_coverage':coverage},flush=True)
         stage_seconds={}   # Build time per report, held pushes excluded: the Top 10 read speed.
         for stage,budget,work in (('top10',TOP10_BUDGET,lambda deadline:_run_top10(
                                         users,today,slot,target,now,dry_run,deadline,market_rows,send_or_hold,
@@ -536,14 +545,64 @@ def run(slot,dry_run=True,now=None,catch_up=False,*,observe_top10_acceptance=Non
         }
 
 
-def _snapshots_complete(snapshots,target):
-    """Both markets already hold target-day rows (the same test Top 10 uses for missing_markets).
-    The official files are usually published hours before 19:18; a market still missing or
-    partial then means data is arriving late, so the run builds at the slot instead."""
+EARLY_DATED_COVERAGE=0.98
+DATED_SOURCES=('TWSE_MI_INDEX','TPEX_DAILY_QUOTES')
+
+
+def _snapshots_complete(snapshots,target,universe=None,seen=None):
+    """Ready for the early build: both markets hold target-day rows, and each is either a
+    complete file or (with a verified universe) the date-bound official report covering at least
+    EARLY_DATED_COVERAGE of that market's ranking universe.
+
+    TWSE's openapi file often still holds the previous session at 19:30 (12-22, 12-23), so the
+    19:30 build uses the MI_INDEX report anyway (cached for the day): waiting for the primary
+    only delayed the same build. The report stays marked partial (readiness is not completeness).
+    ``seen`` collects the per-market coverage share for the log."""
     from app.services.market_coverage import date_rows
-    return all(date_rows(snapshots.get(m) or {},target)
-               and ((snapshots.get(m) or {}).get('_meta') or {}).get('complete') is not False
-               for m in ('TW','TWO'))  # A file still marked partial counts as not ready.
+    ready=True
+    for m in ('TW','TWO'):
+        snap=snapshots.get(m) or {}
+        rows=date_rows(snap,target)
+        meta=snap.get('_meta') or {}
+        if not rows:
+            ready=False;continue
+        if meta.get('complete') is not False:
+            continue
+        codes=(universe or {}).get(m)
+        dated=set(meta.get('dated_codes') or ())
+        if not codes or meta.get('source') not in DATED_SOURCES or not dated:
+            ready=False;continue
+        share=len(codes & dated & set(rows))/len(codes)
+        if seen is not None:seen[m]=round(share,4)
+        ready=ready and share>=EARLY_DATED_COVERAGE
+    return ready
+
+
+def _early_universe():
+    """{market: codes} of the ranking universe, or None when it is not verified (then only
+    complete files count as ready, as before).
+
+    Read-only: the stored per-market lists that jobs.refresh_universe keeps (Top 10 still runs
+    its own build() later); no download, no file written while polling."""
+    try:
+        out={}
+        for market in ('TW','TWO'):
+            part=get('universe:small:'+market) or {}
+            if part.get('complete') is not True:
+                return None
+            codes={str(row.get('symbol','')).rpartition('.')[0] for row in part.get('rows',[])
+                   if isinstance(row,dict) and str(row.get('symbol','')).endswith('.'+market)}
+            codes.discard('')
+            if not codes:
+                return None
+            # Same union as refresh_universe.build(): the official registry adds companies a
+            # closing-price feed omits (suspended, newly listed), so the share is not overstated.
+            from app.services.market_coverage import registry
+            codes|=set(registry(get('official:catalog:'+market,{}),market))
+            out[market]=codes
+        return out
+    except Exception:
+        return None
 
 
 def _run_top10(users,today,slot,target,now,dry_run,deadline,market_rows,send,require_current_window,out):
