@@ -65,7 +65,8 @@ def test_dated_official_close_replaces_an_older_quote_and_measures_the_change():
             '2317.TW': {'symbol': '2317.TW', 'price': 50.0, 'date': '2026-12-23', 'history': []},
             '6488.TWO': {'symbol': '6488.TWO', 'price': 70.0, 'date': '2026-12-24', 'history': []}}
     reads = []
-    out = watch_digest.with_dated_closes(rows, list(rows), day, read=lambda k, d=None: reads.append(k) or store.get(k, d))
+    out = watch_digest.with_dated_closes(rows, list(rows), day, previous='2026-12-23',
+                                         read=lambda k, d=None: reads.append(k) or store.get(k, d))
     assert out['2330.TW']['price'] == 110.0 and out['2330.TW']['date'] == '2026-12-24'
     assert out['2330.TW']['data_status'] is None and out['2330.TW']['rating'] == {'grade': 'B'}
     assert out['2317.TW'] == rows['2317.TW']          # Not in the dated report: unchanged, still labelled old.
@@ -73,8 +74,39 @@ def test_dated_official_close_replaces_an_older_quote_and_measures_the_change():
     assert reads == ['recommendations:prices:TW:2026-12-24']
     (fact,) = watch_digest.facts('u', day, ['2330.TW'], out)
     assert fact['change'] == '+10.00%' and fact['age_note'] == ''
+    assert fact['grade_text'].endswith('（評等依 2026-12-23 資料）')
     assert not watch_digest.stale_taiwan(out, ['2330.TW'], day)
     assert watch_digest.stale_taiwan(out, ['2317.TW'], day)
+
+
+def test_dated_close_after_a_skipped_session_shows_no_change():
+    from datetime import date
+    day = date(2026, 12, 24)
+    store = {'recommendations:prices:TW:2026-12-24': {'2330': {'date': '2026-12-24', 'close': 110.0}}}
+    rows = {'2330.TW': {'symbol': '2330.TW', 'price': 100.0, 'date': '2026-12-22', 'name': 'x',
+                        'history': [{'date': '2026-12-22', 'close': 100.0}]}}
+    out = watch_digest.with_dated_closes(rows, ['2330.TW'], day, previous='2026-12-23',
+                                         read=lambda k, d=None: store.get(k, d))
+    (fact,) = watch_digest.facts('u', day, ['2330.TW'], out)
+    assert fact['price'] == 110.0 and fact['change'] == '漲跌幅無資料'
+
+
+def test_wrong_date_rows_in_the_dated_report_are_ignored():
+    from datetime import date
+    day = date(2026, 12, 24)
+    store = {'recommendations:prices:TW:2026-12-24': {'2330': {'date': '2026-12-23', 'close': 110.0}}}
+    rows = {'2330.TW': {'symbol': '2330.TW', 'price': 100.0, 'date': '2026-12-23', 'history': []}}
+    out = watch_digest.with_dated_closes(rows, ['2330.TW'], day, previous='2026-12-23',
+                                         read=lambda k, d=None: store.get(k, d))
+    assert out == rows
+
+
+def test_card_carries_the_rating_date_note():
+    f = {'missing': False, 'name': 'n', 'symbol': '2330.TW', 'currency': 'TWD', 'price': 1.0, 'change': '+1.00%',
+         'grade': 'B', 'grade_text': 'B（評等依 2026-12-23 資料）', 'date': '2026-12-24', 'age_note': '',
+         'rating_note': '（評等依 2026-12-23 資料）'}
+    import json
+    assert '評等依 2026-12-23 資料' in json.dumps(watch_digest.card(f), ensure_ascii=False)
 
 
 def test_report_waits_for_todays_close_until_2000():
