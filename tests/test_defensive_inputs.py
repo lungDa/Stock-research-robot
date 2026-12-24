@@ -136,6 +136,54 @@ def test_retry_queue_drops_symbols_that_left_the_universe(monkeypatch):
                         lambda b: batches.append(b) or {'state': 'finished', 'symbols': {s: {'state': 'updated'} for s in b}})
     out = universe.run(now)
     assert batches == [['1215.TW', '1216.TW']] and out['retried'] is None
+    from app.db import get
+    assert get(universe.RETRY)['symbols'] == {} and out['retry_queue'] == 0
+
+
+def test_new_symbols_passed_while_cooling_join_the_queue_and_backfilling_rotates(monkeypatch):
+    from datetime import datetime, timedelta
+    from app.db import get, put
+    from app.services.freshness import TAIPEI
+    from jobs import refresh_defensive_universe as universe
+
+    now = datetime(2026, 12, 24, 8, tzinfo=TAIPEI)
+    _universe(now, ['1210.TW', '1213.TW', '1215.TW', '1216.TW', '1217.TW'])
+    put(universe.RETRY, {'symbols': {}})
+    batches, outcome = [], {'1210.TW': 'cooldown', '1213.TW': 'cooldown'}
+
+    def refresh(batch):
+        batches.append(batch)
+        return {'state': 'partial', 'symbols': {s: {'state': outcome.get(s, 'updated')} for s in batch}}
+
+    monkeypatch.setattr(universe.refresh_defensive_history, 'run', refresh)
+    universe.run(now)   # Shared cool-down: both pass the cursor and both are queued.
+    assert set(get(universe.RETRY)['symbols']) == {'1210.TW', '1213.TW'}
+    outcome.update({'1210.TW': 'backfilling', '1213.TW': 'backfilling'})
+    universe.run(now + timedelta(hours=6))
+    assert batches[-1] == ['1215.TW', '1210.TW']
+    universe.run(now + timedelta(hours=6, minutes=30))
+    assert batches[-1] == ['1216.TW', '1213.TW']   # One retry per run: 1213 is next.
+    # Both did work without finishing: they rotate instead of taking every run's retry slot.
+    universe.run(now + timedelta(hours=7))
+    assert batches[-1] == ['1217.TW']   # End of the lap; no retry is due.
+    universe.run(now + timedelta(hours=12))
+    assert batches[-1][1] == '1210.TW'
+
+
+def test_seed_keeps_every_missing_symbol(monkeypatch):
+    from datetime import datetime
+    from app.db import get, put
+    from app.services.freshness import TAIPEI
+    from jobs import refresh_defensive_universe as universe
+
+    now = datetime(2026, 12, 24, 8, tzinfo=TAIPEI)
+    symbols = [f'{1100 + i}.TW' for i in range(120)]
+    _universe(now, symbols)
+    put(universe.CURSOR, {'last_symbol': symbols[109]})
+    monkeypatch.setattr(universe.refresh_defensive_history, 'run',
+                        lambda b: {'state': 'partial', 'symbols': {s: {'state': 'failed'} for s in b}})
+    universe.run(now)
+    assert len(get(universe.RETRY)['symbols']) == 111   # 110 seeded + the new failed symbol.
 
 
 def test_first_run_seeds_the_queue_from_passed_symbols_without_adjusted_history(monkeypatch):

@@ -13,7 +13,8 @@ CURSOR = 'defensive:universe_backfill_cursor'
 # source request is made; a symbol still cooling ends as 'cooldown' without one.
 RETRY = 'defensive:universe_backfill_retry'
 RETRY_EVERY = 6 * 3600
-RETRY_MAX = 50
+# No size cap: entries are filtered to the verified universe (~2,000 small records at most), and
+# dropping one would send it back to waiting a whole lap.
 
 
 def run(now=None):
@@ -35,12 +36,16 @@ def run(now=None):
         if stored is None:
             # First run with the queue: symbols this lap already passed that have no adjusted
             # history were skipped by a failure (or a cool-down). One keys-only read, once.
+            # A stale adjusted document left by a later failed refresh is not found here; such a
+            # symbol enters the queue the next time it fails.
             done = set(document_keys_with_prefix(refresh_defensive_history.PREFIX, limit=len(symbols) + 100))
             stored = {'symbols': {symbol: {'since': 0, 'tried': 0} for symbol in symbols
                                   if symbol <= last and refresh_defensive_history.PREFIX + symbol not in done}}
             put(RETRY, {**stored, 'seeded_at': now.isoformat()})
-        retries = {symbol: entry for symbol, entry in (stored.get('symbols') or {}).items()
+        listed = stored.get('symbols') or {}
+        retries = {symbol: entry for symbol, entry in listed.items()
                    if symbol in symbols and isinstance(entry, dict)}
+        changed = len(retries) != len(listed)   # Symbols that left the universe are dropped.
         due = sorted((entry.get('tried', 0), symbol) for symbol, entry in retries.items()
                      if stamp - entry.get('tried', 0) >= RETRY_EVERY)
         retry = due[0][1] if due else None
@@ -59,22 +64,21 @@ def run(now=None):
             advanced.append(symbol)
         if advanced:
             put(CURSOR, {'last_symbol': advanced[-1], 'checked_at': now.isoformat()})
-        changed = False
         for symbol in batch:
             status = statuses.get(symbol, {}).get('state')
-            if status == 'failed':
+            if status in ('cached', 'updated'):
+                if symbol in retries:
+                    del retries[symbol]
+                    changed = True
+            elif status in ('failed', 'cooldown') or (symbol == retry and status not in (None, 'budget')):
+                # A new symbol passed by while failing or cooling (a shared FinMind cool-down can
+                # pass many), or a retry that did some work without finishing ('backfilling'):
+                # look again in RETRY_EVERY. A budget stop leaves the retry due at once.
                 first = (retries.get(symbol) or {}).get('since', stamp)
                 retries[symbol] = {'since': first, 'tried': stamp}
                 changed = True
-            elif status in ('cached', 'updated') and symbol in retries:
-                del retries[symbol]
-                changed = True
-            elif status == 'cooldown' and symbol == retry:
-                retries[symbol] = {**retries[symbol], 'tried': stamp}
-                changed = True
         if changed:
-            kept = sorted(retries.items(), key=lambda item: item[1].get('since', 0))[-RETRY_MAX:]
-            put(RETRY, {'symbols': dict(kept), 'checked_at': now.isoformat()})
+            put(RETRY, {'symbols': retries, 'checked_at': now.isoformat()})
         return {'state': result['state'], 'universe': len(symbols), 'batch': result,
                 'advanced': len(advanced), 'retried': retry, 'retry_queue': len(retries)}
 
