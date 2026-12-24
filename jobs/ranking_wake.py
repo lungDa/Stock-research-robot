@@ -77,11 +77,18 @@ LEDGER_LAST = clock_time(21, 0)
 # 2026-12-23. Start a watch-only run (own concurrency group, no ranking build) at DIGEST_AT on
 # session days. No "ran since" read: watch_digest's lease and per-user outbox make a second run
 # end as already_sent, so a late cron cannot resend. DIGEST_LAST keeps it out of QUIET before the
-# 19:18 evening dispatch. Quotes not in yet: the digest skips (WAIT_UNTIL 19:10) and the 19:18 run
-# sends it.
+# 19:18 evening dispatch. Quotes not in yet: the digest skips, see DIGEST_LATE_AT below.
 DIGEST_AT = clock_time(19, 0)
 DIGEST_LAST = clock_time(19, 3)
 DIGEST_INPUTS = {'slot': 'auto', 'send': 'true', 'watch_only': 'true'}
+# The report waits for today's Taiwan closes (jobs/watch_digest.py, until WAIT_UNTIL 20:00). TWSE's
+# openapi ran past 19:40 on 2026-12-23/24, so the report also reads the dated official report the
+# evening ranking build stores at about 19:19. Two more watch-only runs: one after that build has
+# stored it, and one just after WAIT_UNTIL so the report always goes out the same evening.
+DIGEST_LATE_AT = clock_time(19, 22)
+DIGEST_LATE_LAST = clock_time(19, 30)
+DIGEST_FINAL_AT = clock_time(20, 1)
+DIGEST_FINAL_LAST = clock_time(20, 9)
 WATCH_QUIET = 20 * 60              # No previous-session check this close to a slot's dispatch.
 OK_STATES = frozenset({'too_early', 'too_late', 'closed', 'done_for_today', 'relayed'})
 
@@ -204,7 +211,8 @@ def run(env=None, *, clock=time.time, sleep=time.sleep, session=None, read=None,
     from app.services.ranking_diagnostics import github_completed_key, github_latest_key, slot_complete
 
     started = clock()
-    state = {'relay_failed': False, 'daily': None, 'intraday': None, 'ledger': None, 'digest': None}
+    state = {'relay_failed': False, 'daily': None, 'intraday': None, 'ledger': None, 'digest': None,
+             'digest_late': None, 'digest_final': None}
     dispatched, errors = {}, {}
     iso = today.isoformat()
 
@@ -320,7 +328,7 @@ def run(env=None, *, clock=time.time, sleep=time.sleep, session=None, read=None,
         return mark + (RESULT_WAIT if running else RETRY_EVERY)
 
     def result(name, **extra):
-        daily = {k: state[k] for k in ('daily', 'intraday', 'digest', 'ledger', 'watch') if state.get(k) is not None}
+        daily = {k: state[k] for k in ('daily', 'intraday', 'digest', 'digest_late', 'digest_final', 'ledger', 'watch') if state.get(k) is not None}
         return {'state': name, 'dispatched': dispatched, 'dispatch_errors': errors, **daily, **extra}
 
     daily_at, daily_last = at(DAILY_AT), at(DAILY_LAST)
@@ -328,6 +336,10 @@ def run(env=None, *, clock=time.time, sleep=time.sleep, session=None, read=None,
     kicks = {'daily': (DAILY, daily_at, daily_last, daily_since, at(DAILY_SINCE), None),
              'intraday': (INTRADAY, at(INTRADAY_AT), at(INTRADAY_LAST), intraday_since, at(INTRADAY_SINCE), None),
              'digest': (WORKER, at(DIGEST_AT), at(DIGEST_LAST), digest_since, at(DIGEST_AT), DIGEST_INPUTS),
+             'digest_late': (WORKER, at(DIGEST_LATE_AT), at(DIGEST_LATE_LAST), digest_since,
+                             at(DIGEST_LATE_AT), DIGEST_INPUTS),
+             'digest_final': (WORKER, at(DIGEST_FINAL_AT), at(DIGEST_FINAL_LAST), digest_since,
+                              at(DIGEST_FINAL_AT), DIGEST_INPUTS),
              'ledger': (LEDGER, at(LEDGER_AT), at(LEDGER_LAST), ledger_since, at(LEDGER_SINCE), None)}
 
     def start_kick(name):
