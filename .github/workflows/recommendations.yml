@@ -36,10 +36,15 @@ on:
         description: 'with catch_up: may start 12 min before the slot, pushes wait for 11:30/19:30 (used by ranking-wake.yml)'
         type: boolean
         default: false
+      watch_only:
+        description: 'send the daily watchlist report only, no ranking build (used by ranking-wake.yml at 19:00)'
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
-  group: lighthouse-recommendations
+  # A watch-only run never occupies the ranking queue (the 19:18 evening dispatch must not wait).
+  group: ${{ github.event_name == 'workflow_dispatch' && inputs.watch_only && 'lighthouse-watch-digest' || 'lighthouse-recommendations' }}
   cancel-in-progress: false
 jobs:
   recommend:
@@ -78,7 +83,7 @@ jobs:
           python -m jobs.maintenance_guard
           python -m jobs.watch_digest
       - name: Build personal market recommendations
-        if: ${{ !cancelled() && steps.ref_gate.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.ref_gate.outcome == 'success' && !(github.event_name == 'workflow_dispatch' && inputs.watch_only) }}
         shell: bash
         run: |
           args=(--slot "$RANKING_SLOT")
