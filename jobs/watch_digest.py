@@ -12,7 +12,39 @@ from app.services.grade_text import grade_text
 from app.services import line_cards
 
 
-WAIT_UNTIL = (19, 10)   # After this the report goes out as it is, old dates labelled.
+# Held until today's Taiwan closes are in; after this it goes out as it is, old dates labelled
+# (ranking-wake starts a watch-only run just after it, so the report never misses the evening).
+# Was 19:10: TWSE's openapi ran past 19:40 on 2026-12-23/24, so 19:10 meant yesterday's prices.
+WAIT_UNTIL = (20, 0)
+
+
+def with_dated_closes(rows, symbols, day, read=get):
+    """Today's official close for a tracked Taiwan symbol whose quote is older, from the dated
+    report the evening ranking build stores (recommendations:prices:{market}:{day}). Only price
+    and date change, plus that day in the price history so the change is measured against the
+    quote's own last close; the rating stays the quote's."""
+    from app.services.market_coverage import date_rows
+    out, snapshots = dict(rows), {}
+    for symbol in symbols:
+        if not symbol.endswith(('.TW', '.TWO')):
+            continue
+        row = rows.get(symbol)
+        if not row or row.get('price') is None or row.get('date') == str(day):
+            continue
+        code, market = symbol.rsplit('.', 1)
+        if market not in snapshots:
+            snapshots[market] = date_rows(read(f'recommendations:prices:{market}:{day}', {}) or {}, day)
+        close = (snapshots[market].get(code) or {}).get('close')
+        if not isinstance(close, (int, float)) or not math.isfinite(close) or close <= 0 or \
+                str(row.get('date', '')) > str(day):
+            continue
+        history = [h for h in row.get('history', []) if h.get('date') != str(day)]
+        if row.get('date') and not any(h.get('date') == row['date'] for h in history):
+            history.append({'date': row['date'], 'close': row['price']})
+        out[symbol] = {**row, 'price': close, 'date': str(day),
+                       'history': history + [{'date': str(day), 'close': close}],
+                       'data_status': None if row.get('data_status') == 'stale' else row.get('data_status')}
+    return out
 
 
 def stale_taiwan(rows, symbols, day):
@@ -113,11 +145,12 @@ def run(now=None):
                     continue
                 rows = None
                 if not state:
-                    rows = {row['symbol']: row for row in assistant.personal_ratings(user)}
+                    rows = with_dated_closes({row['symbol']: row for row in assistant.personal_ratings(user)},
+                                             symbols, day)
                     # Send the scheduled report with actual dates and missing-data labels.
-                    # Do not wait until 22:30 for an unavailable market feed; but before
-                    # WAIT_UNTIL, hold it for today's Taiwan quotes (Daily, started by
-                    # ranking-wake at 18:20, may still be running: 2026-12-21 went out stale).
+                    # Before WAIT_UNTIL, hold it for today's Taiwan quotes (Daily, started by
+                    # ranking-wake at 18:20, may still be running: 2026-12-21 went out stale;
+                    # TWSE's openapi past 19:40: 2026-12-23/24).
                     if (now.hour, now.minute) < WAIT_UNTIL and stale_taiwan(rows, symbols, day):
                         waiting += 1
                         continue

@@ -650,7 +650,9 @@ def test_capped_unfinished_evening_does_not_poll_the_database_until_the_ledger_k
     fake.budget[f'ranking:wake:dispatch:{DAY}:evening'] = rw.RETRY_CAP
     runs = fake.chain()
     assert [s for s in fake.sent if s[1] == 'ledger-check.yml'] == [('20:10:00', 'ledger-check.yml', None)]
-    assert not [t for t in fake.reads if at(19, 35).timestamp() < t < at(20, 10).timestamp()]
+    # The 20:01 watch-only kick is the one wake-up between the push and 20:10.
+    assert not [t for t in fake.reads if at(19, 35).timestamp() < t < at(20, 10).timestamp()
+                and t != at(20, 1).timestamp()]
     assert runs[-1]['state'] == 'unfinished'
 
 
@@ -708,22 +710,24 @@ def test_starts_the_watch_only_report_at_1900_without_touching_the_database(monk
     morning_done(fake)
     fake.digest_ran = False
     runs = fake.chain()
-    assert _digest(fake) == [('19:00:00', 'recommendations.yml',
-                              {'slot': 'auto', 'send': 'true', 'watch_only': 'true'})]
-    assert any(r.get('digest') == 'dispatched' for r in runs)
+    inputs = {'slot': 'auto', 'send': 'true', 'watch_only': 'true'}
+    assert _digest(fake) == [('19:00:00', 'recommendations.yml', inputs),
+                             ('19:22:00', 'recommendations.yml', inputs),
+                             ('20:01:00', 'recommendations.yml', inputs)]
+    assert all(any(r.get(k) == 'dispatched' for r in runs) for k in ('digest', 'digest_late', 'digest_final'))
     # The evening ranking dispatch still goes out at 19:18.
     assert [s[0] for s in fake.sent if (s[2] or {}).get('slot') == 'evening'][:1] == ['19:18:00']
     # Waiting for 19:00 and from 19:00 to 19:18 is sleep only: no database reads.
     assert not [t for t in fake.reads if at(18, 31).timestamp() < t < at(19, 18).timestamp()]
 
 
-def test_watch_only_report_never_from_1903():
+def test_first_watch_only_report_never_from_1903():
     fake = Fake(at(19, 3))
     fake.on_send = succeed
     morning_done(fake)
     fake.digest_ran = False
     runs = fake.chain()
-    assert not _digest(fake)
+    assert [d[0] for d in _digest(fake)] == ['19:22:00', '20:01:00']
     assert not any(r.get('digest') for r in runs)
 
 
@@ -739,7 +743,7 @@ def test_watch_only_report_dispatch_error_is_reported_not_retried():
     fake.on_send = boom
     runs = fake.chain()
     assert any(r.get('digest') == 'dispatch_error' for r in runs)
-    assert len(_digest(fake)) == 1
+    assert [d[0] for d in _digest(fake)] == ['19:00:00', '19:22:00', '20:01:00']   # One POST each.
 
 
 def test_production_digest_reader_never_skips():
