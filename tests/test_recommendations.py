@@ -567,10 +567,10 @@ def test_early_failed_look_keeps_waiting_instead_of_building_on_old_data(monkeyp
     monkeypatch.setattr(taiwan_official,'snapshot',snapshot)
     monkeypatch.setattr(taiwan_official,'dated_tpex_snapshot',lambda day:{})
     real_complete=j._snapshots_complete
-    def complete(rows,target):   # The completeness check itself failing (bad row shape, etc.).
+    def complete(rows,target,*a):   # The completeness check itself failing (bad row shape, etc.).
         if clock['now']<datetime(2026,11,10,19,21,tzinfo=TAIPEI):
             raise ValueError('bad snapshot shape')
-        return real_complete(rows,target)
+        return real_complete(rows,target,*a)
     monkeypatch.setattr(j,'_snapshots_complete',complete)
     built=[]
     real_collect=j.collect
@@ -581,3 +581,77 @@ def test_early_failed_look_keeps_waiting_instead_of_building_on_old_data(monkeyp
     assert built and datetime(2026,11,10,19,21,tzinfo=TAIPEI)<=built[0]<slot
     out=capsys.readouterr().out
     assert "'ready_after_checks'" in out and "'fetch_errors': 2" in out and "'top10_seconds'" in out and "'top10_symbols'" in out
+
+
+def _dated(codes, day='2026-11-10', source='TWSE_MI_INDEX', dated=None):
+    out = {c: {'date': day, 'close': 10.0, 'name': c} for c in codes}
+    out['_meta'] = {'complete': False, 'source': source,
+                    'dated_codes': sorted(codes if dated is None else dated)}
+    return out
+
+
+def test_early_ready_accepts_the_dated_official_report_covering_the_universe():
+    """12-22/12-23 evenings: TWSE's openapi file still held the previous session at 19:30, so the
+    early build waited for nothing and then built from the same MI_INDEX rows at 19:30."""
+    import jobs.recommend as j
+    from datetime import date
+    target = date(2026, 11, 10)
+    universe = {'TW': {f'{1000 + i}' for i in range(100)}, 'TWO': {'6488'}}
+    two = {'6488': {'date': '2026-11-10', 'close': 5.0}, '_meta': {'complete': True}}
+    seen = {}
+    full = {'TW': _dated(universe['TW']), 'TWO': two}
+    assert j._snapshots_complete(full, target, universe, seen) and seen == {'TW': 1.0}
+    short = {'TW': _dated(sorted(universe['TW'])[:97]), 'TWO': two}      # 97% < 98%
+    assert not j._snapshots_complete(short, target, universe)
+    edge = {'TW': _dated(sorted(universe['TW'])[:98]), 'TWO': two}       # 98%
+    assert j._snapshots_complete(edge, target, universe)
+    # Without a verified universe, or from any other partial source: complete files only, as before.
+    assert not j._snapshots_complete(full, target, None)
+    assert not j._snapshots_complete({'TW': _dated(universe['TW'], source='openapi_cut_short'), 'TWO': two},
+                                     target, universe)
+    # Mixed provenance: 90% from the dated report plus cached rows is not 98% of the report.
+    mixed = {'TW': _dated(universe['TW'], dated=sorted(universe['TW'])[:90]), 'TWO': two}
+    assert not j._snapshots_complete(mixed, target, universe)
+    # A dated report for another day never counts.
+    assert not j._snapshots_complete({'TW': _dated(universe['TW'], day='2026-11-09'), 'TWO': two},
+                                     target, universe)
+    # The report stays marked partial: readiness is not completeness.
+    assert full['TW']['_meta']['complete'] is False
+
+
+def test_early_universe_reads_only_complete_stored_lists(monkeypatch):
+    import jobs.recommend as j
+    docs = {'universe:small:TW': {'complete': True, 'rows': [{'symbol': '2330.TW'}, {'symbol': '0050.TW'}]},
+            'universe:small:TWO': {'complete': True, 'rows': [{'symbol': '6488.TWO'}]}}
+    monkeypatch.setattr(j, 'get', lambda key, default=None: docs.get(key, default))
+    assert j._early_universe() == {'TW': {'2330', '0050'}, 'TWO': {'6488'}}
+    import app.services.market_coverage as mc
+    monkeypatch.setattr(mc, 'registry', lambda record, market: {'1111': {}} if market == 'TW' else {})
+    assert j._early_universe() == {'TW': {'2330', '0050', '1111'}, 'TWO': {'6488'}}
+    monkeypatch.setattr(mc, 'registry', lambda record, market: {})
+    docs['universe:small:TWO'] = {**docs['universe:small:TWO'], 'complete': False}
+    assert j._early_universe() is None
+    del docs['universe:small:TWO']
+    assert j._early_universe() is None
+
+
+def test_evening_builds_early_from_the_dated_twse_report(monkeypatch, capsys):
+    from app.providers import taiwan_official
+    j,clock,pushes,sleep=early_job(monkeypatch,top10_at=datetime(2026,11,10,19,21,tzinfo=TAIPEI),
+                                   four_at=datetime(2026,11,10,19,22,tzinfo=TAIPEI))
+    clock['now']=datetime(2026,11,10,19,18,tzinfo=TAIPEI)
+    def snapshot(market,**k):
+        if market=='TW':   # openapi still on the previous session
+            return {'2412':{'date':'2026-11-09','close':100,'name':'stock'},'_meta':{'complete':True}}
+        return {'6488':{'date':'2026-11-10','close':100,'name':'stock'},'_meta':{'complete':True}}
+    monkeypatch.setattr(taiwan_official,'snapshot',snapshot)
+    monkeypatch.setattr(taiwan_official,'dated_tw_snapshot',lambda day:_dated(['2412'],day=str(day)))
+    monkeypatch.setattr(taiwan_official,'dated_tpex_snapshot',lambda day:{})
+    monkeypatch.setattr(j,'_early_universe',lambda:{'TW':{'2412'},'TWO':{'6488'}})
+    built=[]
+    real_collect=j.collect
+    monkeypatch.setattr(j,'collect',lambda *a:(built.append(clock['now']),real_collect(*a))[1])
+    r=j.run('evening',False,clock['now'],catch_up=True,early=True,sleep=sleep)
+    assert r['status']=='sent' and built and built[0]<datetime(2026,11,10,19,20,tzinfo=TAIPEI)
+    assert clock['top10_sent']==datetime(2026,11,10,19,30,tzinfo=TAIPEI)   # still held to the slot
+    assert "'dated_coverage': {'TW': 1.0}" in capsys.readouterr().out
