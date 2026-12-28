@@ -191,3 +191,14 @@ def test_a_non_numeric_value_already_stored_is_never_replaced():
     _, counters = promote_and_write(store)
     assert store['financial:official:1008.TW']['rows']['2025']['cash_dividends_paid'] == 'n/a'
     assert counters['incomparable'] == 1
+
+
+def test_a_non_numeric_cash_flow_value_blocks_the_pair():
+    counters = {'filled': 0, 'revised': 0, 'retracted': 0, 'incomparable': 0, 'pair_conflicts': 0, 'mismatches': {}}
+    doc = {'rows': {'2025': {'currency': 'TWD', 'operating_cash_flow': 'n/a'}}}
+    meta = {'provenance': 'MOPS_bulk_tifrs', 'filing': 'f', 'url': 'https://x', 'as_of': 'd',
+            'period_start': '2025-01-01', 'period_end': '2025-12-31'}
+    job.merge(doc, 2025, {'operating_cash_flow': (10, meta), 'capital_expenditure': (4, meta)}, [], counters)
+    row = doc['rows']['2025']
+    assert row['operating_cash_flow'] == 'n/a' and 'capital_expenditure' not in row
+    assert counters['incomparable'] == 1

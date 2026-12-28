@@ -447,6 +447,9 @@ def merge_pair(row, fields, counters):
     rest = {k: v for k, v in fields.items() if k not in PAIR}
     if not all(f in fields for f in PAIR):
         return False, rest
+    if any(row.get(f) is not None and type(row.get(f)) not in (int, float) for f in PAIR):
+        counters['incomparable'] += 1   # Something else is stored there: never replace it.
+        return False, rest
     sources = row.setdefault('field_sources', {})
     present = [f for f in PAIR if type(row.get(f)) in (int, float)]
     own = [f for f in present if sources.get(f, {}).get('provenance') == OWN[f]]
