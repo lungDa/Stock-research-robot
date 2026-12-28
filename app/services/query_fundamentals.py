@@ -172,12 +172,17 @@ def _status(symbol):
 def cash_status(symbol):
     from app.db import get_many
     years=list(range(local_now().date().year-1,local_now().date().year-6,-1))
-    keys=['annual:shared:'+symbol,'cashflow:official:'+symbol,'cashflow:catalog_state','annual:source:mopsfin']+[f'cashflow:state:{symbol}:{year}' for year in years]
+    from app.services.bulk_dividends import verified_paid
+    keys=['annual:shared:'+symbol,'cashflow:official:'+symbol,'cashflow:catalog_state','annual:source:mopsfin',
+          'financial:official:'+symbol]+[f'cashflow:state:{symbol}:{year}' for year in years]
     docs=get_many(keys);shared=docs.get(keys[0],{}).get('rows',{});official=docs.get(keys[1],{}).get('rows',{})
+    bulk=docs.get('financial:official:'+symbol,{}).get('rows',{})
     rows=[]
     for year in years:
         y=str(year);entry=shared.get(y,{})
         if entry.get('cash_dividends_paid') is None:entry=official.get(y,{})
+        # Shared > mopsfin > MOPS XBRL archive (only a promoted, attributed value).
+        if entry.get('cash_dividends_paid') is None and verified_paid(bulk.get(y),y) is not None:entry=bulk[y]
         state=docs.get(f'cashflow:state:{symbol}:{year}',{})
         value=entry.get('cash_dividends_paid')
         # A source-wide failure happens before individual company rows exist.

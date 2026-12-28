@@ -93,7 +93,8 @@ def annual_rows(user,symbol,documents=None):
                 'url':row.get('source_url',''),'as_of':row.get('as_of',''),'provenance':row.get('provenance','official_Q4')}))
             if 'notes' in existing:existing['notes']=[n for n in existing['notes'] if 'EPS未直接' not in n]
     # Official annual EPS/ROE for both markets. Per-field sources remain separate.
-    for year,row in read('financial:official:'+symbol,{}).get('rows',{}).items():
+    financial=read('financial:official:'+symbol,{}).get('rows',{})
+    for year,row in financial.items():
         current=rows.setdefault(year,{})
         for field in ('eps','roe_pct'):
             if field not in row:continue
@@ -140,6 +141,18 @@ def annual_rows(user,symbol,documents=None):
         if not current:current.update({k:v for k,v in row.items() if k not in ('cash_dividends_paid','field_sources')})
         current['cash_dividends_paid']=row['cash_dividends_paid']
         current['cash_dividends_paid_basis']=row['cash_dividends_paid_basis']
+        current.setdefault('field_sources',{})['cash_dividends_paid']=copy.deepcopy(row['field_sources']['cash_dividends_paid'])
+    # MOPS XBRL archive (promoted after its audit against mopsfin): fills a still-absent year
+    # only, after mopsfin; value, basis and source move together.
+    from app.services.bulk_dividends import verified_paid
+    for year,row in financial.items():
+        value=verified_paid(row,year)
+        if value is None:continue
+        current=rows.setdefault(year,{})
+        if current.get('cash_dividends_paid') is not None or current.get('currency') not in (None,'TWD'):continue
+        if not current:current.update(_row_meta(row))
+        current['cash_dividends_paid']=value
+        current['cash_dividends_paid_basis']=row.get('cash_dividends_paid_basis','')
         current.setdefault('field_sources',{})['cash_dividends_paid']=copy.deepcopy(row['field_sources']['cash_dividends_paid'])
     for year,row in private.items():
         existing=rows.setdefault(year,{})

@@ -13,6 +13,7 @@ Usage: python -m jobs.refresh_mops_bulk [--seconds 1200] [--max-requests 60]
 import argparse
 import copy
 import json
+import re
 import time
 import zipfile
 from datetime import datetime, timezone
@@ -56,6 +57,15 @@ PAIR = ('operating_cash_flow', 'capital_expenditure')
 OWN = {'cash_dividend_per_share': PROVENANCE['t05st09sub'], 'cash_yield_pct': PROVENANCE['yield'],
        'operating_cash_flow': PROVENANCE['tifrs'], 'capital_expenditure': PROVENANCE['tifrs']}
 YIELD_BASIS = 'resolved_fiscal_year_dividend / unadjusted_year_end_close'
+# Stage 2 of the XBRL cash dividends paid (stage 1: shadow_dividends). Only a year listed here,
+# whose accepted snapshot passed its audit against mopsfin, is written to financial:official:*
+# under OWN provenance; it fills absent fields only and never touches cashflow:official (mopsfin).
+# Rollback: move the year to WITHDRAW_DIVIDEND_YEARS; the next run removes exactly the values
+# this job wrote (provenance-checked), nothing else.
+DIVIDEND_FIELD = 'cash_dividends_paid'
+PROMOTE_DIVIDEND_YEARS = (2025,)
+WITHDRAW_DIVIDEND_YEARS = ()
+OWN[DIVIDEND_FIELD] = PROVENANCE['tifrs']
 # Each source host cools down on its own, so a blocked exchange never stops MOPS.
 COOLDOWNS = {'mops': COOLDOWN_KEY, 'twse': COOLDOWN_KEY + ':twse', 'tpex': COOLDOWN_KEY + ':tpex'}
 # Time kept free before a request starts: the request itself plus the write phase.
@@ -367,6 +377,67 @@ def audit_dividends(year, dividends, allowed, db):
     return {'verdict': verdict, 'compared': compared, 'agree': agree, 'by_concept': by_concept}
 
 
+def dividend_promotion(db, allowed, promote=None, withdraw=None):
+    """(updates, retract, report) for cash dividends paid, built only from an accepted dividend
+    snapshot whose stored audit passed. Held years write nothing and withdraw nothing; a withdrawn
+    year removes every value of ours for that year."""
+    from app.services.bulk_dividends import BASIS
+    promote = PROMOTE_DIVIDEND_YEARS if promote is None else promote
+    withdraw = WITHDRAW_DIVIDEND_YEARS if withdraw is None else withdraw
+    updates, retract, report = {}, {}, {}
+    for year in withdraw:
+        for suffix in SUFFIX.values():
+            retract[(suffix, year, DIVIDEND_FIELD)] = set()
+        report[str(year)] = 'withdrawn'
+    if isinstance(allowed, _AllCodes):
+        return updates, retract, report     # Dry run: no verified universe, no promotion.
+    markets = market_map({}, allowed)
+    for year in promote:
+        if year in withdraw:
+            continue
+        audit = db['get'](DIVIDEND_AUDIT_KEY.format(year=year), {}) or {}
+        snap = db['get'](DIVIDEND_KEY.format(year=year), {}) or {}
+        data = snap.get('data') if snap.get('schema') == 1 else None
+        if audit.get('verdict') != 'pass':
+            report[str(year)] = 'held:' + str(audit.get('verdict') or 'no_audit')
+            continue
+        if not isinstance(data, dict) or len(data) < MIN_CODES or audit.get('codes') != len(data) \
+                or type(snap.get('at')) not in (int, float) or audit.get('at') != snap.get('at'):
+            report[str(year)] = 'held:snapshot_mismatch'   # Verdict and snapshot must be one write.
+            continue
+        # Only a concept that passed on its own (>=10 comparisons, AUDIT_AGREE_SHARE) is promoted:
+        # 2025 passed 334/334 on financing with no operating comparison, so operating waits.
+        concepts = {name for name, bucket in (audit.get('by_concept') or {}).items()
+                    if isinstance(bucket, dict) and bucket.get('compared', 0) >= 10
+                    and bucket.get('agree', 0) >= AUDIT_AGREE_SHARE * bucket['compared']}
+        names = {'financing': 'DividendsPaidClassifiedAsFinancingActivities',
+                 'operating': 'DividendsPaidClassifiedAsOperatingActivities'}
+        allowed_concepts = {names[c] for c in concepts if c in names}
+        kept = {suffix: set() for suffix in SUFFIX.values()}
+        skipped = 0
+        for code, item in data.items():
+            suffix = markets.get(code)
+            paid = item.get('paid') if isinstance(item, dict) else None
+            ok = (suffix and type(paid) is int and paid >= 0 and item.get('signed') == -paid
+                  and item.get('concept') in allowed_concepts and item.get('context')
+                  and re.fullmatch(rf'tifrs-fr\d-m\d-[a-z]+-cr-{re.escape(code)}-{year}Q4\.html',
+                                   str(item.get('filing', ''))))
+            if not ok:
+                skipped += 1
+                continue
+            meta = {'url': mx.url(year), 'provenance': OWN[DIVIDEND_FIELD], 'as_of': snap.get('as_of', ''),
+                    'period_start': f'{year}-01-01', 'period_end': f'{year}-12-31', 'unit': 'TWD',
+                    'basis': BASIS, 'report': 'tifrs', 'concept': item['concept'], 'context': item['context'],
+                    'filing': item['filing'], 'signed': item['signed'], 'statement_scope': 'cr',
+                    'audit': {'compared': audit.get('compared'), 'agree': audit.get('agree')}}
+            updates.setdefault(f'{code}.{suffix}', {}).setdefault(year, {})[DIVIDEND_FIELD] = (paid, meta)
+            kept[suffix].add(code)
+        for suffix, codes in kept.items():
+            retract[(suffix, year, DIVIDEND_FIELD)] = codes
+        report[str(year)] = {'state': 'promoted', 'codes': sum(map(len, kept.values())), 'skipped': skipped}
+    return updates, retract, report
+
+
 def merge_pair(row, fields, counters):
     """Write the free-cash-flow inputs only as a pair from one filing.
 
@@ -375,6 +446,9 @@ def merge_pair(row, fields, counters):
         return False, fields
     rest = {k: v for k, v in fields.items() if k not in PAIR}
     if not all(f in fields for f in PAIR):
+        return False, rest
+    if any(row.get(f) is not None and type(row.get(f)) not in (int, float) for f in PAIR):
+        counters['incomparable'] += 1   # Something else is stored there: never replace it.
         return False, rest
     sources = row.setdefault('field_sources', {})
     present = [f for f in PAIR if type(row.get(f)) in (int, float)]
@@ -423,6 +497,8 @@ def merge(document, year, fields, retract, counters):
         if sources.get(field, {}).get('provenance') == OWN.get(field) and field in row:
             del row[field]
             del sources[field]
+            if field == DIVIDEND_FIELD:
+                row.pop(DIVIDEND_FIELD + '_basis', None)
             counters['retracted'] += 1
             changed = True
     pair_changed, fields = merge_pair(row, fields, counters)
@@ -430,6 +506,9 @@ def merge(document, year, fields, retract, counters):
     sources = row.setdefault('field_sources', {})
     for field, (value, meta) in fields.items():
         old = row.get(field)
+        if old is not None and type(old) not in (int, float):
+            counters['incomparable'] += 1   # Something else is stored there: never replace it.
+            continue
         if type(old) in (int, float):
             old_meta = sources.get(field, {})
             if old_meta.get('provenance') == meta['provenance']:
@@ -456,6 +535,11 @@ def merge(document, year, fields, retract, counters):
         sources[field] = meta
         counters['filled'] += 1
         changed = True
+    if sources.get(DIVIDEND_FIELD, {}).get('provenance') == OWN[DIVIDEND_FIELD] and DIVIDEND_FIELD in row:
+        from app.services.bulk_dividends import ROW_BASIS
+        if row.get(DIVIDEND_FIELD + '_basis') != ROW_BASIS:
+            row[DIVIDEND_FIELD + '_basis'] = ROW_BASIS   # Value, source and basis move together.
+            changed = True
     if not sources:
         row.pop('field_sources', None)
     if not row:
@@ -696,6 +780,14 @@ def run(seconds=1200, max_requests=60, db=None, fetch=None, now=None, today=None
         result['snapshots'] = len(snapshots)
         updates, retract = collect(snapshots, allowed)
         result['outside_universe'] = sum(1 for s in updates if s not in allowed)
+        try:
+            extra, gone, result['dividend_promotion'] = dividend_promotion(db, allowed)
+        except Exception as exc:   # Never stop the other fields' write.
+            extra, gone, result['dividend_promotion'] = {}, {}, {'error': type(exc).__name__}
+        for symbol, years in extra.items():
+            for year, fields in years.items():
+                updates.setdefault(symbol, {}).setdefault(year, {}).update(fields)
+        retract.update(gone)
         with db['owned_lease'](WRITE_LEASE_KEY, 180) as owner:
             if not owner:
                 result['written'] = 'deferred_busy'

@@ -241,11 +241,14 @@ def test_retraction_only_touches_this_jobs_own_field():
     assert 'operating_cash_flow' not in row and row['cash_yield_pct'] == 3.0 and c['retracted'] == 2
 
 
-@pytest.mark.parametrize('broken_shadow', [False, True])
-def test_job_end_to_end_with_injected_sources_reaches_six_factor_coverage(monkeypatch, broken_shadow):
+@pytest.mark.parametrize('broken_shadow,audited', [(False, False), (True, False), (False, True)])
+def test_job_end_to_end_with_injected_sources_reaches_six_factor_coverage(monkeypatch, broken_shadow, audited):
     if broken_shadow:   # The dividend shadow check failing must not stop the FCF refresh.
         monkeypatch.setattr(job, 'audit_dividends', lambda *a: (_ for _ in ()).throw(RuntimeError('x')))
     store = FakeDB()
+    if audited:   # mopsfin agrees on 30 companies: the year passes and is promoted in the same run.
+        for c in range(1000, 1030):
+            store[f'cashflow:official:{c}.TW'] = {'rows': {'2025': {'cash_dividends_paid': 5000, 'currency': 'TWD'}}}
     pairs = {f'{c}': (100 + c, 40) for c in range(1000, 1300)}
 
     def fetch_xbrl(year):
@@ -253,7 +256,8 @@ def test_job_end_to_end_with_injected_sources_reaches_six_factor_coverage(monkey
                               'filing': f'tifrs-fr1-m1-ci-cr-{c}-{year}Q4.html', 'scope': 'cr', 'industry': 'ci'}
                           for c, (o, k) in pairs.items()}, 'stats': {'pairs': len(pairs)},
                 'dividends': {c: {'paid': 5000, 'signed': -5000, 'concept': 'DividendsPaidClassifiedAsFinancingActivities',
-                                  'context': 'c', 'filing': 'f', 'industry': 'ci'} for c in pairs}}
+                                  'context': 'c', 'filing': f'tifrs-fr1-m1-ci-cr-{c}-{year}Q4.html',
+                                  'industry': 'ci'} for c in pairs}}
 
     def fetch_close(market, day):
         if day.day != 31 and not (day.weekday() == 4 and day.day >= 29):
@@ -275,13 +279,21 @@ def test_job_end_to_end_with_injected_sources_reaches_six_factor_coverage(monkey
     if broken_shadow:
         assert result['dividend_audit']['2025'] == {'status': 'error', 'error': 'RuntimeError'}
         assert 'mops_bulk:dividends:2025' not in store
+        assert result['dividend_promotion'] == {'2025': 'held:no_audit'}
+    elif audited:
+        assert result['dividend_audit']['2025']['verdict'] == 'pass'
+        assert result['dividend_promotion'] == {'2025': {'state': 'promoted', 'codes': 300, 'skipped': 0}}
     else:
         assert result['dividend_audit']['2025'] == {'status': 'stored', 'codes': 300, 'verdict': 'insufficient',
                                                     'compared': 0, 'agree': 0, 'by_concept': {}}
         assert len(store['mops_bulk:dividends:2025']['data']) == 300
+        assert result['dividend_promotion'] == {'2025': 'held:insufficient'}
     assert 'dividends' not in store['mops_bulk:snap:tifrs:all:2025']['data']
     doc = store['financial:official:1000.TW']
-    assert all('cash_dividends_paid' not in row for row in doc['rows'].values())
+    paid = {year: row.get('cash_dividends_paid') for year, row in doc['rows'].items() if 'cash_dividends_paid' in row}
+    assert paid == ({'2025': 5000} if audited else {})
+    if audited:
+        assert store['cashflow:official:1000.TW'] == {'rows': {'2025': {'cash_dividends_paid': 5000, 'currency': 'TWD'}}}
     out = from_documents('1000.TW', {'financial:official:1000.TW': doc}, current_year=2026)
     assert out['factor_complete']['fcf'] and out['factor_complete']['cash_yield_pct']
     assert doc['rows']['2025']['cash_yield_pct'] == pytest.approx(4.0)
