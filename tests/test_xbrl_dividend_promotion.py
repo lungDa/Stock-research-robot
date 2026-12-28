@@ -10,8 +10,8 @@ class DB(dict):
                 'put': self.__setitem__, 'put_many': self.update}
 
 
-def dividends(n, paid=1_000_000):
-    return {f'{1000 + i}': {'paid': paid, 'signed': -paid, 'concept': 'DividendsPaidClassifiedAsFinancingActivities',
+def dividends(n, paid=1_000_000, concept='DividendsPaidClassifiedAsFinancingActivities'):
+    return {f'{1000 + i}': {'paid': paid, 'signed': -paid, 'concept': concept,
                             'context': 'c', 'filing': f'tifrs-fr1-m1-ci-cr-{1000 + i}-2025Q4.html',
                             'industry': 'x'} for i in range(n)}
 
@@ -20,10 +20,11 @@ def allowed(n):
     return {f'{1000 + i}.TW' for i in range(n)}
 
 
-def accepted(store, data, verdict='pass', year=2025, at=1.0):
+def accepted(store, data, verdict='pass', year=2025, at=1.0, by_concept=None):
     store[job.DIVIDEND_KEY.format(year=year)] = {'schema': 1, 'at': at, 'as_of': '2026-12-26', 'data': data}
     store[job.DIVIDEND_AUDIT_KEY.format(year=year)] = {'at': at, 'status': 'stored', 'codes': len(data),
-                                                       'verdict': verdict, 'compared': 334, 'agree': 334}
+                                                       'verdict': verdict, 'compared': 334, 'agree': 334,
+                                                       'by_concept': by_concept or {'financing': {'compared': 334, 'agree': 334}}}
 
 
 def promote_and_write(store, n=250, **kw):
@@ -158,3 +159,35 @@ def test_cash_status_shows_the_archive_after_mopsfin(monkeypatch):
     assert (year['year'], year['value'], year['state'], year['source']) == (2025, 5, 'available', 'https://x')
     put('cashflow:official:2330.TW', {'rows': {'2025': {'cash_dividends_paid': 4, 'source_url': 'https://m'}}})
     assert qf.cash_status('2330.TW')['years'][0]['value'] == 4
+
+
+def test_only_concepts_that_passed_on_their_own_are_promoted():
+    store = DB()
+    data = dividends(250)
+    data['1005'] = {**data['1005'], 'concept': 'DividendsPaidClassifiedAsOperatingActivities'}
+    accepted(store, data, by_concept={'financing': {'compared': 334, 'agree': 334},
+                                      'operating': {'compared': 3, 'agree': 3}})
+    report, _ = promote_and_write(store)
+    assert report['2025'] == {'state': 'promoted', 'codes': 249, 'skipped': 1}
+    assert 'financial:official:1005.TW' not in store
+
+
+def test_filing_must_be_this_companys_consolidated_report_for_the_year_and_snapshot_needs_a_stamp():
+    store = DB()
+    data = dividends(250)
+    data['1006'] = {**data['1006'], 'filing': 'tifrs-fr1-m1-ci-cr-9999-2025Q4.html'}
+    data['1007'] = {**data['1007'], 'filing': 'tifrs-fr1-m1-ci-cr-1007-2024Q4.html'}
+    accepted(store, data)
+    assert promote_and_write(store)[0]['2025']['skipped'] == 2
+    store = DB()
+    accepted(store, dividends(250), at=None)
+    assert promote_and_write(store)[0]['2025'] == 'held:snapshot_mismatch'
+
+
+def test_a_non_numeric_value_already_stored_is_never_replaced():
+    store = DB()
+    accepted(store, dividends(250))
+    store['financial:official:1008.TW'] = {'rows': {'2025': {'currency': 'TWD', 'cash_dividends_paid': 'n/a'}}}
+    _, counters = promote_and_write(store)
+    assert store['financial:official:1008.TW']['rows']['2025']['cash_dividends_paid'] == 'n/a'
+    assert counters['incomparable'] == 1

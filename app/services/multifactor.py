@@ -93,7 +93,8 @@ def annual_rows(user,symbol,documents=None):
                 'url':row.get('source_url',''),'as_of':row.get('as_of',''),'provenance':row.get('provenance','official_Q4')}))
             if 'notes' in existing:existing['notes']=[n for n in existing['notes'] if 'EPS未直接' not in n]
     # Official annual EPS/ROE for both markets. Per-field sources remain separate.
-    for year,row in read('financial:official:'+symbol,{}).get('rows',{}).items():
+    financial=read('financial:official:'+symbol,{}).get('rows',{})
+    for year,row in financial.items():
         current=rows.setdefault(year,{})
         for field in ('eps','roe_pct'):
             if field not in row:continue
@@ -144,7 +145,7 @@ def annual_rows(user,symbol,documents=None):
     # MOPS XBRL archive (promoted after its audit against mopsfin): fills a still-absent year
     # only, after mopsfin; value, basis and source move together.
     from app.services.bulk_dividends import verified_paid
-    for year,row in read('financial:official:'+symbol,{}).get('rows',{}).items():
+    for year,row in financial.items():
         value=verified_paid(row,year)
         if value is None:continue
         current=rows.setdefault(year,{})

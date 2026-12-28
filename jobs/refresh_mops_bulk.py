@@ -13,6 +13,7 @@ Usage: python -m jobs.refresh_mops_bulk [--seconds 1200] [--max-requests 60]
 import argparse
 import copy
 import json
+import re
 import time
 import zipfile
 from datetime import datetime, timezone
@@ -401,17 +402,26 @@ def dividend_promotion(db, allowed, promote=None, withdraw=None):
             report[str(year)] = 'held:' + str(audit.get('verdict') or 'no_audit')
             continue
         if not isinstance(data, dict) or len(data) < MIN_CODES or audit.get('codes') != len(data) \
-                or audit.get('at') != snap.get('at'):
+                or type(snap.get('at')) not in (int, float) or audit.get('at') != snap.get('at'):
             report[str(year)] = 'held:snapshot_mismatch'   # Verdict and snapshot must be one write.
             continue
+        # Only a concept that passed on its own (>=10 comparisons, AUDIT_AGREE_SHARE) is promoted:
+        # 2025 passed 334/334 on financing with no operating comparison, so operating waits.
+        concepts = {name for name, bucket in (audit.get('by_concept') or {}).items()
+                    if isinstance(bucket, dict) and bucket.get('compared', 0) >= 10
+                    and bucket.get('agree', 0) >= AUDIT_AGREE_SHARE * bucket['compared']}
+        names = {'financing': 'DividendsPaidClassifiedAsFinancingActivities',
+                 'operating': 'DividendsPaidClassifiedAsOperatingActivities'}
+        allowed_concepts = {names[c] for c in concepts if c in names}
         kept = {suffix: set() for suffix in SUFFIX.values()}
         skipped = 0
         for code, item in data.items():
             suffix = markets.get(code)
             paid = item.get('paid') if isinstance(item, dict) else None
             ok = (suffix and type(paid) is int and paid >= 0 and item.get('signed') == -paid
-                  and item.get('concept') in tuple(c.split(':', 1)[1] for c in mx.DIVIDENDS)
-                  and '-cr-' in str(item.get('filing', '')) and item.get('context'))
+                  and item.get('concept') in allowed_concepts and item.get('context')
+                  and re.fullmatch(rf'tifrs-fr\d-m\d-[a-z]+-cr-{re.escape(code)}-{year}Q4\.html',
+                                   str(item.get('filing', ''))))
             if not ok:
                 skipped += 1
                 continue
@@ -493,6 +503,9 @@ def merge(document, year, fields, retract, counters):
     sources = row.setdefault('field_sources', {})
     for field, (value, meta) in fields.items():
         old = row.get(field)
+        if old is not None and type(old) not in (int, float):
+            counters['incomparable'] += 1   # Something else is stored there: never replace it.
+            continue
         if type(old) in (int, float):
             old_meta = sources.get(field, {})
             if old_meta.get('provenance') == meta['provenance']:
