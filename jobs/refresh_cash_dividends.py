@@ -90,7 +90,7 @@ def _select_candidates(groups,year,now,deadline,batch_size,get_many):
         if time.monotonic()>=deadline-12:break
         cursor=get(cursor_key,{}).get('value',0)%len(pool)
         page=[pool[(cursor+n)%len(pool)] for n in range(min(len(pool),80))]
-        keys=[key for s in page for key in (f'cashflow:state:{s}:{year}','annual:shared:'+s)]
+        keys=[key for s in page for key in (f'cashflow:state:{s}:{year}','annual:shared:'+s,'financial:official:'+s)]
         records={}
         for at in range(0,len(keys),80):
             if time.monotonic()>=deadline-12:break
@@ -102,6 +102,10 @@ def _select_candidates(groups,year,now,deadline,batch_size,get_many):
             known=records.get('annual:shared:'+symbol,{}).get('rows',{}).get(str(year),{}).get('cash_dividends_paid')
             shared_row=records.get('annual:shared:'+symbol,{}).get('rows',{}).get(str(year),{})
             if _verified_paid(known,shared_row,year):continue
+            # A promoted MOPS XBRL value already covers this year: spend no mopsfin quota on it.
+            # Nothing is recorded, so a withdrawn value makes the year eligible again.
+            from app.services.bulk_dividends import verified_paid
+            if verified_paid(records.get('financial:official:'+symbol,{}).get('rows',{}).get(str(year)),year) is not None:continue
             if now<state.get('next_attempt',0):continue
             if symbol.split('.')[0] in {s.split('.')[0] for s in candidates}:continue
             candidates.append(symbol);chosen+=1
