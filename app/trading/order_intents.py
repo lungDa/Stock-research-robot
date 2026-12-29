@@ -4,7 +4,8 @@ The card asks for a symbol, a lower buy price, an upper sell price and a
 quantity in shares or in TWD. Execution (app.trading.live_executor, owner's
 choices of 2026-12-16): on the target session a resting limit ROD buy at the
 buy price; from the next session on, every session, a resting limit ROD sell at
-min(sell price, gain% above the average fill) until sold or cancelled. This
+min(sell price, gain% above the average fill) until sold or cancelled. Either
+target may be left empty, never both. This
 module only validates and normalises; execution checks everything again with
 the broker's own data.
 """
@@ -123,13 +124,16 @@ def build(form, reference, *, max_notional):
     if not CODE.fullmatch(symbol) or reference is None or reference.symbol != symbol:
         raise IntentRejected("invalid_symbol")
     buy = _money(form.get("buy_price"))
-    sell = _money(form.get("sell_price"))
+    raw_sell = form.get("sell_price")
+    sell = None if raw_sell is None or not str(raw_sell).strip() else _money(raw_sell)
     gain = _gain(form.get("sell_gain_pct"))
-    if not buy < sell:
+    if sell is None and gain is None:
+        raise IntentRejected("sell_target_missing")
+    if sell is not None and not buy < sell:
         raise IntentRejected("sell_must_exceed_buy")
     down, up = price_band(reference)
     for price in (buy, sell):
-        if price % tick_for(price, reference.kind, reference.day):
+        if price is not None and price % tick_for(price, reference.kind, reference.day):
             raise IntentRejected("off_tick_grid")
     if not down <= buy <= up:
         raise IntentRejected("buy_outside_band")
@@ -152,8 +156,10 @@ def build(form, reference, *, max_notional):
     if shares > MAX_SHARES:
         raise IntentRejected("invalid_quantity")
     notional = buy * shares
-    # The sell trigger sends sell * shares later; both orders must fit the per-order cap.
-    if notional > max_notional or sell * shares > max_notional:
+    # Target if the buy fills exactly at buy_price; a limit buy never fills higher, so nor is the real target.
+    at_buy = None if gain is None else gain_target(buy, gain, reference.kind, reference.day)
+    # The sell trigger sends its price * shares later; both orders must fit the per-order cap.
+    if notional > max_notional or (at_buy if sell is None else sell) * shares > max_notional:
         raise IntentRejected("over_notional_per_order")
 
     return {
@@ -162,7 +168,7 @@ def build(form, reference, *, max_notional):
         "kind": reference.kind,
         "session": reference.day.isoformat(),
         "buy_price": f"{buy:.2f}",
-        "sell_price": f"{sell:.2f}",
+        "sell_price": None if sell is None else f"{sell:.2f}",  # None: gain only.
         "shares": shares,
         "notional": f"{notional:.2f}",
         "legs": legs(shares),
@@ -170,12 +176,13 @@ def build(form, reference, *, max_notional):
         "band": [f"{down:.2f}", f"{up:.2f}"],
         "mode": "price_trigger",
         "buy_trigger": "last_price_at_or_below_buy",
-        "sell_rule": ("after_fill_last_price_at_or_above_sell_or_gain" if gain is not None
+        "sell_rule": ("after_fill_last_price_at_or_above_gain" if sell is None
+                      else "after_fill_last_price_at_or_above_sell_or_gain" if gain is not None
                       else "after_fill_last_price_at_or_above_sell"),
         # Percent above the average fill price; the sell fires at whichever target is hit first.
         "sell_gain_pct": None if gain is None else f"{gain:.2f}",
-        # Target if the buy fills exactly at buy_price (shown on the card; execution uses the real fill).
-        "gain_target_at_buy": None if gain is None else f"{gain_target(buy, gain, reference.kind, reference.day):.2f}",
+        # Shown on the card; execution uses the real fill.
+        "gain_target_at_buy": None if at_buy is None else f"{at_buy:.2f}",
         # Part of the fingerprint, so a changed cap invalidates an open confirmation.
         "max_notional": f"{Decimal(max_notional):.2f}",
     }

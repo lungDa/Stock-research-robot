@@ -595,13 +595,15 @@ class Executor(ReconciliationMixin, SettlementMixin):
         return need, need_odd, sharing
 
     def sell_target(self, intent, bought, cost, today):
-        target = Decimal(intent["sell_price"])
+        """The lower of the two confirmed targets (either may be absent); None when it cannot be known."""
+        target = None if intent["sell_price"] is None else Decimal(intent["sell_price"])
         pct = intent.get("sell_gain_pct")
         if pct:
             if bought <= 0 or cost <= 0:
                 return None
             vwap = cost / bought
-            target = min(target, gain_target(vwap, Decimal(pct), intent["kind"], today))
+            gain = gain_target(vwap, Decimal(pct), intent["kind"], today)
+            target = gain if target is None else min(target, gain)
         return target
 
     def holding(self, symbol):

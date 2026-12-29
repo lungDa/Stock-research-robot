@@ -196,8 +196,9 @@ def test_full_lifecycle_buy_then_sell_from_next_session():
     assert len({k for _, _, k in notices}) == len(notices)  # Each notice once.
 
 
-def test_partial_sell_is_replaced_next_day_with_gain_target():
-    arm(sell_gain_pct='3.00', legs=[{'board': 'regular', 'shares': 1000}], shares=1000, notional='940000.00')
+@pytest.mark.parametrize('sell_price', ['990.00', None])  # None: the card had only the gain%.
+def test_partial_sell_is_replaced_next_day_with_gain_target(sell_price):
+    arm(sell_price=sell_price, sell_gain_pct='3.00', legs=[{'board': 'regular', 'shares': 1000}], shares=1000, notional='940000.00')
     broker = Broker()
     ex = make(broker)
     run(ex, at(DAY1, 9, 0, 5))
@@ -216,6 +217,20 @@ def test_partial_sell_is_replaced_next_day_with_gain_target():
     ex = make(broker)
     run(ex, at(DAY3, 9, 0, 5))
     assert broker.sent[-1].side == 'sell' and broker.sent[-1].trade_date is None and len(broker.sent) == 3
+
+
+def test_no_sell_target_at_all_sends_no_sell():
+    arm(sell_price=None, sell_gain_pct=None, legs=[{'board': 'odd', 'shares': 10}], shares=10, notional='9400.00')
+    broker = Broker()
+    ex = make(broker)
+    run(ex, at(DAY1, 9, 0, 5))
+    broker.fill(broker.sent[0], 10, 940.0)
+    close(ex, DAY1)
+    new_day(broker, DAY2)
+    broker.store['StkStoreList'][0]['TradingQty'] = 10
+    run(make(broker), at(DAY2, 9, 0, 5))
+    assert [r.side for r in broker.sent] == ['buy']
+    assert ledger.get_intent('i' * 20).state == 'frozen'
 
 
 def test_target_above_limit_up_skips_the_day():
