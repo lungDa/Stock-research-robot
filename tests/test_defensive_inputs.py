@@ -205,3 +205,82 @@ def test_first_run_seeds_the_queue_from_passed_symbols_without_adjusted_history(
     assert batches == [['1220.TW', '1210.TW']] and out['retried'] == '1210.TW'
     assert set(get(universe.RETRY)['symbols']) == {'1210.TW', '1213.TW', '1216.TW', '1220.TW'}
     assert out['retry_queue'] == 4
+
+
+def test_first_place_alternates_only_after_the_first_side_got_a_turn(monkeypatch):
+    from datetime import datetime, timedelta
+    from app.db import get, put
+    from app.services.freshness import TAIPEI
+    from jobs import refresh_defensive_universe as universe
+
+    now = datetime(2026, 12, 24, 8, tzinfo=TAIPEI)
+    _universe(now, ['1213.TW', '1215.TW', '1216.TW', '1217.TW'])
+    put(universe.CURSOR, {'last_symbol': '1213.TW'})
+    put(universe.RETRY, {'symbols': {'1213.TW': {'since': 1.0, 'tried': 1.0}}})
+    batches, budget = [], {'left': 1}
+
+    def refresh(batch):   # One request a day: the first symbol takes it, the rest get 'budget'.
+        batches.append(batch)
+        out = {}
+        for s in batch:
+            if budget['left']:
+                budget['left'] -= 1
+                out[s] = {'state': 'failed'}
+            else:
+                out[s] = {'state': 'budget'}
+                break
+        return {'state': 'partial', 'symbols': out}
+
+    monkeypatch.setattr(universe.refresh_defensive_history, 'run', refresh)
+    universe.run(now)                                   # Fresh first; it got the turn.
+    assert batches[-1] == ['1215.TW', '1213.TW'] and get(universe.RETRY)['first'] == 'retry'
+    universe.run(now + timedelta(minutes=30))           # No budget left: the order is kept.
+    assert batches[-1][0] == '1213.TW' and get(universe.RETRY)['first'] == 'retry'
+    budget['left'] = 1
+    universe.run(now + timedelta(hours=1))              # Retry first gets its turn.
+    assert batches[-1] == ['1213.TW', '1216.TW'] and 'first' not in get(universe.RETRY)
+    budget['left'] = 1
+    universe.run(now + timedelta(hours=8))              # Fresh first again.
+    assert batches[-1][0] == '1216.TW' and len(batches[-1]) == 2   # Fresh first again (oldest retry next).
+
+
+def test_event_mismatch_says_which_check_failed_without_prices():
+    import pytest
+    from app.providers.corporate_actions import EventMismatch, adjust, FEEDS
+    rows = [{'date': '2026-07-01', 'close': 50.0}, {'date': '2026-07-03', 'close': 48.0}]
+    def feeds(events):
+        ok = {'status': 'ok', 'coverage_windows': [{'start': '2026-07-01', 'end': '2026-07-03'}], 'events': []}
+        out = {f: dict(ok) for f in FEEDS}
+        out['TaiwanStockDividendResult'] = {**ok, 'events': events}
+        return out
+    with pytest.raises(EventMismatch) as info:
+        adjust(rows, feeds([{'date': '2026-07-02', 'before': 50, 'after': 48, 'feed': 'TaiwanStockDividendResult'}]), '1305.TW')
+    assert str(info.value) == '事件日期／前收盤價無法與日線核對'
+    assert info.value.detail == {'check': 'event_day_missing', 'feed': 'TaiwanStockDividendResult', 'event_date': '2026-07-02'}
+    with pytest.raises(EventMismatch) as info:
+        adjust(rows, feeds([{'date': '2026-07-03', 'before': 51, 'after': 49, 'feed': 'TaiwanStockDividendResult'}]), '1305.TW')
+    assert info.value.detail == {'check': 'previous_close_mismatch', 'feed': 'TaiwanStockDividendResult',
+                                 'event_date': '2026-07-03', 'previous_row_date': '2026-07-01', 'gap_bps': -196}
+
+
+def test_a_symbol_that_spent_requests_before_the_cap_had_its_turn(monkeypatch):
+    from datetime import datetime
+    from app.db import get, put
+    from app.services.freshness import TAIPEI
+    from jobs import refresh_defensive_universe as universe
+
+    now = datetime(2026, 12, 24, 8, tzinfo=TAIPEI)
+    _universe(now, ['1213.TW', '1215.TW', '1216.TW'])
+    put(universe.CURSOR, {'last_symbol': '1213.TW'})
+    put(universe.RETRY, {'symbols': {'1213.TW': {'since': 1.0, 'tried': 1.0}}})
+    batches = []
+
+    def refresh(batch):   # The first symbol spends 3 requests, then the day's cap stops the call.
+        batches.append(batch)
+        return {'state': 'partial', 'symbols': {batch[0]: {'state': 'budget', 'requests': 3}}}
+
+    monkeypatch.setattr(universe.refresh_defensive_history, 'run', refresh)
+    universe.run(now)
+    assert batches[-1] == ['1215.TW', '1213.TW'] and get(universe.RETRY)['first'] == 'retry'
+    universe.run(now)
+    assert batches[-1][0] == '1213.TW' and 'first' not in get(universe.RETRY)

@@ -6,10 +6,10 @@ import os
 import re
 import time
 
-from app.db import get, get_many, init_db, leased, put, put_many
+from app.db import budget_used, get, get_many, init_db, leased, put, put_many
 from app.providers.annual_free import FINMIND, finite, valid_day
 from app.providers.bounded_http import ResourceLimitError, fetch_json
-from app.providers.corporate_actions import CATALOG_FEEDS, FEEDS, adjust, compact, request_parameters
+from app.providers.corporate_actions import CATALOG_FEEDS, FEEDS, EventMismatch, adjust, compact, request_parameters
 from app.providers.date_windows import covers, replace_window
 from app.providers.finmind_batch import SourceRejected
 from app.providers.source_errors import describe
@@ -181,6 +181,19 @@ def assemble(symbol, start, end, states, read):
     return history
 
 
+DEFENSIVE_DAILY = 24
+FINMIND_DAILY = 100
+
+
+def finmind_used_up():
+    from app.services.data_queue import background_cap
+    from app.services.freshness import local_now
+    try:
+        return budget_used('finmind:' + str(local_now().date())) >= background_cap('finmind', FINMIND_DAILY)
+    except Exception:
+        return False   # Unreadable: let the atomic reservation decide.
+
+
 def run(symbols):
     symbols = list(dict.fromkeys(symbols))
     if not 1 <= len(symbols) <= 2 or any(
@@ -232,6 +245,7 @@ def run(symbols):
             # never keep up with that (1210.TW cycled 1->3->1 of 5 feeds for days), so a call keeps
             # going until the symbol is complete, a source fails, or the call's time is used.
             outcome, stop_all, feed = None, False, None
+            requests_made = 0   # Reported with a budget stop: work done before the cap was hit.
             for _ in range(2 * len(states)):
                 if time.monotonic() - call_started > SYMBOL_SECONDS * (len(results) + 1):
                     break
@@ -260,14 +274,23 @@ def run(symbols):
                         if stamp < get('annual:source:finmind', {}).get('next_attempt', 0):
                             outcome = {'state':'cooldown'}
                             break
-                        if not source_slot('defensive_history', 24) or not source_slot('finmind', 100):
-                            outcome, stop_all = {'state':'budget'}, True
+                        # Say which cap stopped the call, and do not spend a defensive slot when the
+                        # shared FinMind day is already used up (the second reservation would fail).
+                        if finmind_used_up():
+                            outcome, stop_all = {'state':'budget','budget':'finmind'}, True
+                            break
+                        if not source_slot('defensive_history', DEFENSIVE_DAILY):
+                            outcome, stop_all = {'state':'budget','budget':'defensive_history'}, True
+                            break
+                        if not source_slot('finmind', FINMIND_DAILY):
+                            outcome, stop_all = {'state':'budget','budget':'finmind'}, True
                             break
                         # A whole-market catalog is always fetched for the full retained span, never
                         # for one symbol's catch-up window: a one-day window is usually empty (no
                         # market-wide event that day), and the stored copy must cover every symbol's
                         # window for the day, not only this one's.
                         fetch_start = str(start) if feed in CATALOG_FEEDS else window['start']
+                        requests_made += 1
                         payload = fetch_json(FINMIND, request_parameters(feed, symbol, fetch_start, window['end']),
                                              headers={'Authorization':'Bearer ' + token},
                                              max_bytes=786432, seconds=10, socket_timeout=(3,4))
@@ -318,13 +341,16 @@ def run(symbols):
                     put(keys[feed], {**state,'next_attempt':stamp+wait,'last_failure':detail,
                                      'contract_failures':repeats,
                                      **({'catalog_contract':CATALOG_CONTRACT} if feed in CATALOG_FEEDS else {})})
-                    if detail['error_code'] in ('http_401', 'http_403', 'http_429'):
+                    if detail['error_code'] in ('http_401', 'http_402', 'http_403', 'http_429'):
+                        # 402 = FinMind's "Requests reach the upper limit": a shared cool-down.
                         put('annual:source:finmind', {'next_attempt':stamp+86400})
                     outcome = {'state':'failed','feed':feed,**detail,
                                        **({'repeats':repeats} if contract else {}),
                                        **({'row_shape':exc.shape} if isinstance(exc, InvalidPriceRow) else {})}
                     break
             if outcome is not None:
+                if outcome.get('state') == 'budget' and requests_made:
+                    outcome = {**outcome, 'requests': requests_made}
                 results[symbol] = outcome
                 if stop_all:
                     break
@@ -332,7 +358,8 @@ def run(symbols):
             try:
                 history = assemble(symbol, start, end, states, read)
             except (ValueError, TypeError, KeyError, OverflowError) as exc:
-                results[symbol] = {'state':'failed', **describe(exc, '台股還原驗證')}
+                results[symbol] = {'state':'failed', **describe(exc, '台股還原驗證'),
+                                   **(exc.detail if isinstance(exc, EventMismatch) else {})}
                 continue
             if history is None:
                 results[symbol] = {'state':'backfilling','feed':feed,
