@@ -111,6 +111,8 @@ def check(url, *, readiness=False, sleep=time.sleep, stats=None):
         raise RuntimeError('Render health JSON did not confirm status=ok')
     if readiness and payload.get('database') != 'ok':
         raise RuntimeError('Render readiness JSON did not confirm database=ok')
+    if stats is not None and type(payload.get('database_ms')) is int and 0 <= payload['database_ms'] < 600000:
+        stats['database_ms'] = payload['database_ms']
     endpoint = '/ready' if readiness else '/health'
     print(f'Confirmed Render {endpoint}: HTTP 200 and status=ok.')
     print(f'Render health response time: {time.monotonic()-started:.2f}s'
@@ -121,7 +123,8 @@ def result_line(ok, stats, elapsed, reason):
     """One fixed-shape JSON line per run for success-rate statistics (scripts/render_health_stats.py).
     Fixed fields only: no URL, no reply text."""
     return json.dumps({'schema': 1, 'ok': ok, 'attempts': int(stats.get('attempts', 0)),
-                       'elapsed_ms': int(elapsed * 1000), 'reason': reason}, sort_keys=True)
+                       'elapsed_ms': int(elapsed * 1000), 'reason': reason,
+                       **({'database_ms': stats['database_ms']} if 'database_ms' in stats else {})}, sort_keys=True)
 
 
 def _reason(exc):

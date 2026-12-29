@@ -1,4 +1,5 @@
 import json
+import time
 from datetime import datetime, timezone
 from sqlalchemy import create_engine, String, Text, Boolean, UniqueConstraint, Float
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
@@ -159,7 +160,7 @@ def shared_reads(keys):
         yield _shared_reads.get()['stats']
         return
     state = {'keys': frozenset(keys), 'payloads': {},
-             'stats': {'hits': 0, 'fetched': 0, 'fetched_bytes': 0}}
+             'stats': {'hits': 0, 'fetched': 0, 'fetched_bytes': 0, 'db_read_calls': 0, 'db_read_ms': 0}}
     token = _shared_reads.set(state)
     try:
         yield state['stats']
@@ -212,14 +213,26 @@ def _forget(keys):
             state['payloads'].pop(key, None)
 
 
+def _timed_read(started):
+    """Inside shared_reads(): count every database read and its wall time (job logs)."""
+    state = _shared_reads.get()
+    if state is not None:
+        stats = state['stats']
+        stats['db_read_calls'] += 1
+        state['db_seconds'] = state.get('db_seconds', 0.0) + time.monotonic() - started
+        stats['db_read_ms'] = int(state['db_seconds'] * 1000)
+
+
 def get(key,default=None):
     state=_shared_state(key)
     if state is not None and key in state['payloads']:
         state['stats']['hits']+=1
         return json.loads(state['payloads'][key])
+    started=time.monotonic()
     with Session() as s:
         row=s.get(Document,key)
         payload=row.payload if row else None
+    _timed_read(started)
     if state is not None:_remember(state,key,payload)
     return json.loads(payload) if payload is not None else default
 def claim(key,value):
@@ -247,9 +260,11 @@ def get_many(keys, timeout_seconds=None):
     wanted = [key for key, state in states.items() if state is None or key not in state['payloads']]
     if not wanted:
         return out
+    started = time.monotonic()
     with Session() as s:
         _limit_statements(s, deadline)
         payloads = {r.key: r.payload for r in s.scalars(select(Document).where(Document.key.in_(wanted)))}
+    _timed_read(started)
     for key in wanted:
         if states[key] is not None:
             _remember(states[key], key, payloads.get(key))

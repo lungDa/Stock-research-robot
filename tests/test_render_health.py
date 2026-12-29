@@ -228,3 +228,13 @@ def test_stats_parse_new_and_old_logs_and_summarize():
 def test_stats_count_old_traceback_timeouts_as_failures():
     from scripts import render_health_stats as stats
     assert stats.parse('2026-12-20T11:48:07Z TimeoutError: The read operation timed out')['ok'] is False
+
+
+def test_readiness_result_carries_database_latency(monkeypatch):
+    request = Mock(return_value=Response(b'{"status":"ok","database":"ok","database_ms":42}'))
+    monkeypatch.setattr(health, 'urlopen', request)
+    stats = {}
+    health.check(health.DEFAULT_URL, readiness=True, stats=stats)
+    line = json.loads(health.result_line(True, stats, 1.5, 'ok'))
+    assert line['database_ms'] == 42 and line['elapsed_ms'] == 1500
+    assert 'database_ms' not in json.loads(health.result_line(True, {}, 1.0, 'ok'))

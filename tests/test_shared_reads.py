@@ -28,7 +28,9 @@ def test_listed_key_is_fetched_once_and_each_read_is_a_fresh_object():
     assert second == third == {'2330': {'name': '台積電', 'fields': {'eps': 1}}}
     assert second is not third
     assert len(seen) == 1
+    timing = {k: stats.pop(k) for k in ('db_read_calls', 'db_read_ms')}
     assert stats == {'hits': 2, 'fetched': 1, 'fetched_bytes': len(db.json.dumps({'2330': {'name': '台積電', 'fields': {'eps': 1}}}, ensure_ascii=False).encode())}
+    assert timing['db_read_calls'] == 1 and type(timing['db_read_ms']) is int and timing['db_read_ms'] >= 0
 
 
 def test_unlisted_keys_are_always_read_from_the_database():

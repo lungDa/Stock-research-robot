@@ -174,9 +174,13 @@ def admin_status(user=Depends(current_admin)):
 def ready():
     from app.db import Session
     from sqlalchemy import text
+    import time
     try:
+        started=time.monotonic()
         with Session() as session:session.execute(text('SELECT 1'))
-        return {'status':'ok','database':'ok'}
+        # Render-to-database readiness latency: connection management (pool pre-ping) plus one
+        # round trip and session cleanup. Latency only, no data.
+        return {'status':'ok','database':'ok','database_ms':int((time.monotonic()-started)*1000)}
     except Exception:raise HTTPException(503,'資料庫暫不可用')
 @app.get('/defensive/swing/{symbol}')
 def defensive_swing(symbol: str, holding: bool = False, benchmark: str = 'combined',
