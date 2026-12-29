@@ -121,6 +121,16 @@ def compact_catalog(feed, records, start, end):
     return ({code:list(days.values()) for code,days in events.items() if code not in invalid}, sorted(invalid))
 
 
+class EventMismatch(ValueError):
+    """An event that cannot be matched to the daily rows. str() stays the old message (the
+    public reason mapping keys on it); the attributes say which check failed, without prices."""
+    def __init__(self, check, feed, event_date, previous_date=None, gap_bps=None):
+        super().__init__('事件日期／前收盤價無法與日線核對')
+        self.detail = {'check': check, 'feed': feed, 'event_date': event_date,
+                       **({'previous_row_date': previous_date} if previous_date else {}),
+                       **({'gap_bps': gap_bps} if gap_bps is not None else {})}
+
+
 def adjust(rows, feeds, symbol):
     """Reject incomplete coverage, conflicts and unmatched pre-event closes."""
     rows = sorted(rows, key=lambda r:r['date'])
@@ -149,8 +159,15 @@ def adjust(rows, feeds, symbol):
             events[day] = {**event,'before':before,'after':after,'factor':factor}
     for day, event in events.items():
         index = next((i for i,r in enumerate(rows) if r['date'] == day),None)
-        if not index or not math.isclose(float(rows[index-1]['close']),event['before'],abs_tol=.02,rel_tol=1e-6):
-            raise ValueError('事件日期／前收盤價無法與日線核對')
+        if index is None:
+            raise EventMismatch('event_day_missing', event.get('feed'), day)
+        if not index:
+            raise EventMismatch('previous_row_missing', event.get('feed'), day)
+        previous = float(rows[index-1]['close'])
+        if not math.isclose(previous,event['before'],abs_tol=.02,rel_tol=1e-6):
+            # Relative gap only (basis points, rounded): public logs never carry prices.
+            gap = round((previous / event['before'] - 1) * 10000)
+            raise EventMismatch('previous_close_mismatch', event.get('feed'), day, rows[index-1]['date'], gap)
     result = []
     for row in rows:
         factor = math.prod(e['factor'] for day,e in events.items() if row['date'] < day <= end)

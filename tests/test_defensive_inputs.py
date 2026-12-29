@@ -205,3 +205,49 @@ def test_first_run_seeds_the_queue_from_passed_symbols_without_adjusted_history(
     assert batches == [['1220.TW', '1210.TW']] and out['retried'] == '1210.TW'
     assert set(get(universe.RETRY)['symbols']) == {'1210.TW', '1213.TW', '1216.TW', '1220.TW'}
     assert out['retry_queue'] == 4
+
+
+def test_starved_retry_goes_first_once_then_order_flips_back(monkeypatch):
+    from datetime import datetime, timedelta
+    from app.db import get, put
+    from app.services.freshness import TAIPEI
+    from jobs import refresh_defensive_universe as universe
+
+    now = datetime(2026, 12, 24, 8, tzinfo=TAIPEI)
+    _universe(now, ['1213.TW', '1215.TW', '1216.TW', '1217.TW'])
+    put(universe.CURSOR, {'last_symbol': '1213.TW'})
+    put(universe.RETRY, {'symbols': {'1213.TW': {'since': 1.0, 'tried': 1.0}}})
+    batches, outcome = [], {'1213.TW': 'budget'}
+
+    def refresh(batch):
+        batches.append(batch)
+        return {'state': 'partial', 'symbols': {s: {'state': outcome.get(s, 'updated')} for s in batch}}
+
+    monkeypatch.setattr(universe.refresh_defensive_history, 'run', refresh)
+    universe.run(now)
+    assert batches[-1] == ['1215.TW', '1213.TW'] and get(universe.RETRY)['retry_first'] == '1213.TW'
+    outcome['1213.TW'] = 'failed'
+    universe.run(now + timedelta(hours=1))
+    assert batches[-1] == ['1213.TW', '1216.TW']   # Starved retry first; the cursor still moves.
+    assert get(universe.CURSOR)['last_symbol'] == '1216.TW' and 'retry_first' not in get(universe.RETRY)
+    universe.run(now + timedelta(hours=8))
+    assert batches[-1] == ['1217.TW', '1213.TW']
+
+
+def test_event_mismatch_says_which_check_failed_without_prices():
+    import pytest
+    from app.providers.corporate_actions import EventMismatch, adjust, FEEDS
+    rows = [{'date': '2026-07-01', 'close': 50.0}, {'date': '2026-07-03', 'close': 48.0}]
+    def feeds(events):
+        ok = {'status': 'ok', 'coverage_windows': [{'start': '2026-07-01', 'end': '2026-07-03'}], 'events': []}
+        out = {f: dict(ok) for f in FEEDS}
+        out['TaiwanStockDividendResult'] = {**ok, 'events': events}
+        return out
+    with pytest.raises(EventMismatch) as info:
+        adjust(rows, feeds([{'date': '2026-07-02', 'before': 50, 'after': 48, 'feed': 'TaiwanStockDividendResult'}]), '1305.TW')
+    assert str(info.value) == '事件日期／前收盤價無法與日線核對'
+    assert info.value.detail == {'check': 'event_day_missing', 'feed': 'TaiwanStockDividendResult', 'event_date': '2026-07-02'}
+    with pytest.raises(EventMismatch) as info:
+        adjust(rows, feeds([{'date': '2026-07-03', 'before': 51, 'after': 49, 'feed': 'TaiwanStockDividendResult'}]), '1305.TW')
+    assert info.value.detail == {'check': 'previous_close_mismatch', 'feed': 'TaiwanStockDividendResult',
+                                 'event_date': '2026-07-03', 'previous_row_date': '2026-07-01', 'gap_bps': -196}

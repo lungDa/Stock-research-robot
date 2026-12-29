@@ -277,3 +277,28 @@ def test_an_oversized_catalog_cools_down_for_every_symbol_and_keeps_the_stored_c
     assert sum(d in history.CATALOG_FEEDS for d in asked) == 1
     for feed in history.CATALOG_FEEDS:
         assert get(history.CATALOG_PREFIX + feed) == old
+
+
+def test_budget_stop_names_the_cap_and_keeps_the_defensive_slot(monkeypatch, stored_calendar):
+    from app.db import budget_used, reserve_budget
+    from app.services.freshness import local_now
+    monkeypatch.setenv('FINMIND_TOKEN', 'fixture')
+    monkeypatch.setattr(history, 'local_now', lambda: datetime(2025, 1, 6, 19, tzinfo=TAIPEI))
+    fetch = Mock(return_value={'status': 200, 'data': []})
+    monkeypatch.setattr(history, 'fetch_json', fetch)
+    day = str(local_now().date())
+    for _ in range(history.FINMIND_DAILY):
+        reserve_budget('finmind:' + day, history.FINMIND_DAILY)
+    row = history.run(['1213.TW'])['symbols']['1213.TW']
+    assert row == {'state': 'budget', 'budget': 'finmind'} and fetch.call_count == 0
+    assert budget_used('defensive_history:' + day) == 0
+
+
+def test_quota_402_starts_the_shared_cool_down(monkeypatch, stored_calendar):
+    class Limit(Exception):
+        status = 402
+    monkeypatch.setenv('FINMIND_TOKEN', 'fixture')
+    monkeypatch.setattr(history, 'local_now', lambda: datetime(2025, 1, 6, 19, tzinfo=TAIPEI))
+    monkeypatch.setattr(history, 'fetch_json', Mock(side_effect=Limit()))
+    row = history.run(['1213.TW'])['symbols']['1213.TW']
+    assert row['error_code'] == 'http_402' and get('annual:source:finmind')['next_attempt'] > 0

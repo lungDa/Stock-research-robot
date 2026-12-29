@@ -53,7 +53,10 @@ def run(now=None):
         if not fresh:
             fresh = [symbol for symbol in symbols if symbol != retry]
         # New symbol first: a retry never holds up the lap (a budget stop ends the call there).
-        batch = fresh[:1 if retry else 2] + ([retry] if retry else [])
+        # But when the last retry was starved (budget, or never reached), it goes first once,
+        # then the order flips back, so neither side starves the other.
+        retry_first = bool(retry and stored.get('retry_first') == retry)
+        batch = ([retry] if retry_first else []) + fresh[:1 if retry else 2] + ([retry] if retry and not retry_first else [])
         result = refresh_defensive_history.run(batch)
         statuses = result.get('symbols', {})
         advanced = []
@@ -77,8 +80,13 @@ def run(now=None):
                 first = (retries.get(symbol) or {}).get('since', stamp)
                 retries[symbol] = {'since': first, 'tried': stamp}
                 changed = True
+        starved = bool(retry and not retry_first and statuses.get(retry, {}).get('state') in (None, 'budget')
+                       and retry in retries)
+        if starved or stored.get('retry_first'):
+            changed = True
         if changed:
-            put(RETRY, {'symbols': retries, 'checked_at': now.isoformat()})
+            put(RETRY, {'symbols': retries, 'checked_at': now.isoformat(),
+                        **({'retry_first': retry} if starved else {})})
         return {'state': result['state'], 'universe': len(symbols), 'batch': result,
                 'advanced': len(advanced), 'retried': retry, 'retry_queue': len(retries)}
 
