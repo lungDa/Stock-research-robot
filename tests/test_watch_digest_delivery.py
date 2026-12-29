@@ -122,5 +122,16 @@ def test_waiting_reasons_are_counts_by_cause():
             '6488.TWO': {'price': 7.0, 'date': '2026-12-26'},
             '2330.TW': {'price': 1.0, 'date': '2026-12-28'}}
     symbols = ['2317.TW', '2454.TW', '6488.TWO', '2330.TW', '1101.TW', 'AAPL']
-    out = watch_digest.waiting_reasons(rows, symbols, day, read=lambda k, d=None: store.get(k, d))
+    reads = []
+    def read(k, d=None):
+        reads.append(k)
+        return store.get(k, d)
+    out = watch_digest.waiting_reasons(rows, symbols, day, read=read)
     assert out == {'not_in_dated_report_TW': 1, 'no_price': 1, 'dated_report_missing_TWO': 1, 'no_quote': 1}
+    # The overlay's cache is reused: no second read of a market's report.
+    shared = {'TW': {'2330': {'date': '2026-12-28', 'close': 1.0}, '2317': {'date': '2026-12-28', 'close': 0.0}}, 'TWO': {}}
+    reads.clear()
+    rows['2317.TW'] = {'price': 5.0, 'date': '2026-12-26'}
+    rows['1301.TW'] = {'price': 5.0, 'date': '2026-12-30'}
+    out = watch_digest.waiting_reasons(rows, symbols + ['1301.TW'], day, read=read, reports=shared)
+    assert reads == [] and out['future_quote_date'] == 1 and out['dated_close_unusable_TW'] == 1

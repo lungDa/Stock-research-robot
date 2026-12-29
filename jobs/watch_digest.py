@@ -57,12 +57,14 @@ def with_dated_closes(rows, symbols, day, read=get, previous=None, snapshots=Non
     return out
 
 
-def waiting_reasons(rows, symbols, day, read=get):
+def waiting_reasons(rows, symbols, day, read=get, reports=None):
     """Why tracked Taiwan symbols still have no quote for ``day``: counts only, never codes
     (Actions logs are public). Keys: no_quote (no rated row at all; personal_ratings covers the
-    first 30 tracked symbols), no_price, and per market not_in_dated_report / dated_report_missing."""
+    first 30 tracked symbols), no_price, future_quote_date, and per market not_in_dated_report /
+    dated_report_missing (no usable row for the day). ``reports`` is with_dated_closes' cache."""
     from app.services.market_coverage import date_rows
-    out, reports = {}, {}
+    out = {}
+    reports = {} if reports is None else reports
     for symbol in symbols:
         if not symbol.endswith(('.TW', '.TWO')):
             continue
@@ -73,11 +75,18 @@ def waiting_reasons(rows, symbols, day, read=get):
             reason = 'no_quote'
         elif row.get('price') is None:
             reason = 'no_price'
+        elif str(row.get('date', '')) > str(day):
+            reason = 'future_quote_date'
         else:
-            market = symbol.rsplit('.', 1)[1]
+            code, market = symbol.rsplit('.', 1)
             if market not in reports:
                 reports[market] = date_rows(read(f'recommendations:prices:{market}:{day}', {}) or {}, day)
-            reason = ('not_in_dated_report_' if reports[market] else 'dated_report_missing_') + market
+            if not reports[market]:
+                reason = 'dated_report_missing_' + market
+            elif code not in reports[market]:
+                reason = 'not_in_dated_report_' + market
+            else:
+                reason = 'dated_close_unusable_' + market   # Present but rejected (e.g. bad close).
         out[reason] = out.get(reason, 0) + 1
     return out
 
@@ -194,8 +203,11 @@ def run(now=None):
                     # TWSE's openapi past 19:40: 2026-12-23/24).
                     if (now.hour, now.minute) < WAIT_UNTIL and stale_taiwan(rows, symbols, day):
                         waiting += 1
-                        for reason, count in waiting_reasons(rows, symbols, day).items():
-                            reasons[reason] = reasons.get(reason, 0) + count
+                        try:   # Diagnostics only: never turn a wait into a failed report.
+                            for reason, count in waiting_reasons(rows, symbols, day, reports=dated).items():
+                                reasons[reason] = reasons.get(reason, 0) + count
+                        except Exception:
+                            reasons['unknown'] = reasons.get('unknown', 0) + 1
                         continue
                 if remaining is None:
                     remaining = quota()
