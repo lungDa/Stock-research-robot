@@ -667,6 +667,9 @@ async def preview(request: Request, authorization: str = Header(default='')):
     # A page loaded before gain-only orders existed would describe one as 「賣出價 null」.
     if intent['sell_price'] is None and data.get('gain_only_text') is not True:
         raise HTTPException(409, '卡片已更新，請關閉卡片重新開啟')
+    # Likewise a page that cannot say 「先等待」 must not confirm an order that will not be sent yet.
+    if intent['buy_waits'] and data.get('buy_waits_text') is not True:
+        raise HTTPException(409, '卡片已更新，請關閉卡片重新開啟')
     nonce = secrets.token_urlsafe(32)
     record = {'owner': owner, 'form': _form_fields(data), 'intent': intent, 'fingerprint': oi.fingerprint(intent),
               'expires': time.time() + CONFIRM_SECONDS}
@@ -846,12 +849,12 @@ button:disabled{background:#b8c0cc}.err{color:#c62828;font-size:14px;margin-top:
 </div>
 <script nonce="__NONCE__" src="https://static.line-scdn.net/liff/edge/2/sdk.js"></script>
 <script nonce="__NONCE__">
-const LIFF_ID=__LIFF_ID__;const LIVE=__LIVE__;let session="",confirmToken="";
+const LIFF_ID=__LIFF_ID__;const LIVE=__LIVE__;let session="",confirmToken="",waits=false;
 // The buy rule this page's texts describe. Change it together with those texts, never alone.
 const BUY_RULE="until_filled";
 const $=id=>document.getElementById(id);
 const err=t=>{$("err").textContent=t||""};
-const CODES={sell_target_missing:"請填上限賣出價或漲幅，至少填一個",sell_must_exceed_buy:"賣出價要高於買入價",sell_outside_band:"賣出價超出漲跌停範圍",invalid_gain_pct:"漲幅請填0.01到20之間的數字",off_tick_grid:"價格不符合升降單位",buy_outside_band:"買入價超出漲跌停範圍",
+const CODES={sell_target_missing:"請填上限賣出價或漲幅，至少填一個",sell_must_exceed_buy:"賣出價要高於買入價",sell_outside_band:"賣出價超出漲跌停範圍",invalid_gain_pct:"漲幅請填0.01到20之間的數字",off_tick_grid:"價格不符合升降單位",buy_above_band:"買入價高於漲停價，請確認價格",
  invalid_price:"價格格式錯誤",quantity_too_small:"數量太少，換算不到1股",invalid_quantity:"數量格式錯誤",invalid_amount:"金額格式錯誤",
  over_notional_per_order:"超過單筆金額上限",over_shares_per_order:"超過單筆股數上限",invalid_symbol:"股票代號錯誤",unsupported_instrument:"不支援這類商品"};
 async function api(path,opt={}){opt.headers=Object.assign({"Content-Type":"application/json"},opt.headers||{});
@@ -898,19 +901,20 @@ async function loadQuote(isAgain){clearTimeout(poll);if(isAgain!==true){polls=0;
 $("preview").addEventListener("click",async()=>{err("");resetPreview();const seq=previewSeq;
  try{const d=await api("/trade/preview",{method:"POST",body:JSON.stringify({symbol:$("code").value.trim(),buy_price:$("buy").value.trim(),
   sell_price:$("sell").value.trim(),sell_gain_pct:$("gain").value.trim(),quantity_mode:$("mode").value,quantity:$("qty").value.trim(),
-  execution:LIVE?"live_v1":"save_only",buy_rule:LIVE?BUY_RULE:undefined,gain_only_text:true})});if(seq!==previewSeq)return;
+  execution:LIVE?"live_v1":"save_only",buy_rule:LIVE?BUY_RULE:undefined,gain_only_text:true,buy_waits_text:true})});if(seq!==previewSeq)return;
   const i=d.intent;if(i.execution!==(LIVE?"live_v1":"save_only")){err("下單模式已變更，請關閉卡片重新開啟");return}
   if(LIVE&&i.buy_rule!==BUY_RULE){err("買進規則已更新，請關閉卡片重新開啟");return}
-  confirmToken=d.confirm;
+  confirmToken=d.confirm;waits=i.buy_waits===true;
+  const wait=waits?`注意：買入價 ${i.buy_price} 低於跌停價 ${i.band[0]}（${i.session}），目前不會送出買單。${LIVE?"系統每個交易日檢查一次，還不在當日漲跌停內就不送單並用 LINE 通知，進入範圍才掛買單。":""}`:"";
   const legs=i.legs.map(l=>(l.board==="regular"?"一般盤 ":"盤中零股 ")+l.shares+" 股").join("、");
-  $("sum").textContent=`儲存的條件：${i.symbol} 買進價 ${i.buy_price}，${i.shares} 股（約 ${Number(i.notional).toLocaleString()} 元，${legs}）；${[i.sell_price&&`賣出價 ${i.sell_price}`,i.sell_gain_pct&&`比成交均價漲 ${i.sell_gain_pct}% 賣出（以 ${i.buy_price} 成交約 ${i.gain_target_at_buy}）`].filter(Boolean).join("，或")}；${LIVE?`${i.session} 起每個交易日開盤掛限價買單，沒買到的股數隔天續掛，直到買滿；買到的股數隔一個交易日起每天掛限價賣單，直到賣完。買賣都可以傳「取消 編號」停止。`:`適用 ${i.session}。測試階段只儲存條件，不會自動送單。`}`;
+  $("sum").textContent=`${wait}儲存的條件：${i.symbol} 買進價 ${i.buy_price}，${i.shares} 股（約 ${Number(i.notional).toLocaleString()} 元，${legs}）；${[i.sell_price&&`賣出價 ${i.sell_price}`,i.sell_gain_pct&&`比成交均價漲 ${i.sell_gain_pct}% 賣出（以 ${i.buy_price} 成交約 ${i.gain_target_at_buy}）`].filter(Boolean).join("，或")}；${LIVE?`${waits?"買入價進入當日漲跌停的交易日，":i.session+" 起每個交易日"}開盤掛限價買單，沒買到的股數隔天續掛，直到買滿；買到的股數隔一個交易日起每天掛限價賣單，直到賣完。買賣都可以傳「取消 編號」停止。`:`適用 ${i.session}。測試階段只儲存條件，不會自動送單。`}`;
   $("sum").style.display="block";$("pinbox").style.display="block"}catch(e){if(seq===previewSeq)err(e.message)}});
 const FIELDS=["code","buy","sell","gain","mode","qty","preview","confirm"];
 function lock(on){for(const id of FIELDS)$(id).disabled=on}
-$("confirm").addEventListener("click",async()=>{err("");const token=confirmToken,pin=$("pin").value;$("pin").value="";
+$("confirm").addEventListener("click",async()=>{err("");const token=confirmToken,waiting=waits,pin=$("pin").value;$("pin").value="";
  if(!token){err("請先預覽");return}lock(true);  // No edits or new previews until this answer is in.
  try{const d=await api("/trade/intents",{method:"POST",body:JSON.stringify({confirm:token,pin:pin})});
-  confirmToken="";$("sum").textContent=d.execution_status==="scheduled"?"已排定（編號 "+d.id.slice(0,8)+"）："+d.session+" 開盤後由系統送出買單（開盤前確認的在 09:00 送出；當天最晚 13:20 前補掛），沒成交的股數每個交易日續掛，直到買滿或傳「取消 編號」，送出與成交都會用 LINE 通知。":d.execution_status==="ended"?"這筆下單（編號 "+d.id.slice(0,8)+"）已結束或已取消，傳「查單」看狀態。":"已儲存下單條件（編號 "+d.id+"）。不會自動送單，元大帳戶不會有這筆委託。";$("pinbox").style.display="none"}
+  confirmToken="";$("sum").textContent=d.execution_status==="scheduled"?waiting?"已排定（編號 "+d.id.slice(0,8)+"）：買入價低於跌停價，目前不會送出買單。"+d.session+" 起每個交易日檢查，進入當日漲跌停範圍才掛買單；沒掛的日子會用 LINE 通知。不想等了請傳「取消 編號」。":"已排定（編號 "+d.id.slice(0,8)+"）："+d.session+" 開盤後由系統送出買單（開盤前確認的在 09:00 送出；當天最晚 13:20 前補掛），沒成交的股數每個交易日續掛，直到買滿或傳「取消 編號」，送出與成交都會用 LINE 通知。":d.execution_status==="ended"?"這筆下單（編號 "+d.id.slice(0,8)+"）已結束或已取消，傳「查單」看狀態。":"已儲存下單條件（編號 "+d.id+"）。不會自動送單，元大帳戶不會有這筆委託。";$("pinbox").style.display="none"}
  catch(e){err(e.message)}finally{lock(false)}});
 start();
 </script></body></html>"""

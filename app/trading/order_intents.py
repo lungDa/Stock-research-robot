@@ -135,8 +135,10 @@ def build(form, reference, *, max_notional):
     for price in (buy, sell):
         if price is not None and price % tick_for(price, reference.kind, reference.day):
             raise IntentRejected("off_tick_grid")
-    if not down <= buy <= up:
-        raise IntentRejected("buy_outside_band")
+    # Below limit-down the order waits (owner, 2026-12-29): the executor sends nothing on a day the
+    # price is outside the broker's band and says so. Above limit-up is most likely a typing error.
+    if buy > up:
+        raise IntentRejected("buy_above_band")
     # Sells start on a later session (owner, 2026-12-16), so the sell price is not
     # tied to this session's band; execution skips a day whose limit-up is below it.
 
@@ -176,6 +178,7 @@ def build(form, reference, *, max_notional):
         "band": [f"{down:.2f}", f"{up:.2f}"],
         "mode": "price_trigger",
         "buy_trigger": "last_price_at_or_below_buy",
+        "buy_waits": buy < down,  # Not sendable at this band; the card must say so.
         "sell_rule": ("after_fill_last_price_at_or_above_gain" if sell is None
                       else "after_fill_last_price_at_or_above_sell_or_gain" if gain is not None
                       else "after_fill_last_price_at_or_above_sell"),

@@ -359,3 +359,36 @@ def test_entry_risk_shadow_skips_without_a_lease(monkeypatch):
     result, _, _ = run_job(at(9, 0), wants={}, needs_orders=lambda day: True, executor_factory=NoLease)
     assert result['state'] == 'ok' and called == []
     assert result['entry_risk_shadow'] == {'status': 'unavailable', 'reason': 'no_lease'}
+
+
+def test_job_starts_late_only_to_settle():
+    made = []
+
+    def factory(broker):
+        made.append(FakeExecutor(broker))
+        return made[-1]
+    late = dict(wants={}, needs_orders=lambda day: True, executor_factory=factory)
+    assert run_job(at(13, 26), needs_settle=lambda day: False, **late)[0]['state'] == 'closed'
+    assert run_job(at(14, 3), needs_settle=lambda day: True, **late)[0]['state'] == 'closed'
+    uat = {'YUANTA_SPARK_ENV': 'UAT'}
+    assert run_job(at(13, 26), needs_settle=lambda day: True, env_extra=uat, **late)[0]['state'] == 'closed'
+    assert not made
+    result, _, sessions = run_job(at(13, 26), needs_settle=lambda day: True, **late)
+    assert result['state'] == 'ok' and len(made) == 1 and sessions[0].calls == []
+
+
+def test_failed_query_is_named_without_its_message():
+    from app.providers import yuanta_spark as ys
+
+    class Broken(FakeExecutor):
+        def step(self, local, mono):
+            raise ys.SparkError('query_failed', 'order_trade_report TimeoutException')
+    result, _, _ = run_job(at(9, 0), wants={}, needs_orders=lambda day: True, executor_factory=Broken)
+    assert (result['error'], result['query'], result['query_error']) == (
+        'query_failed', 'order_trade_report', 'TimeoutException')
+
+    class Odd(FakeExecutor):
+        def step(self, local, mono):
+            raise ys.SparkError('query_failed', 'S981R1234567 secret')
+    result, _, _ = run_job(at(9, 0), wants={}, needs_orders=lambda day: True, executor_factory=Odd)
+    assert 'query' not in result and 'S981R' not in str(result)
