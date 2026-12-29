@@ -108,7 +108,9 @@ def _request(base, path, *, token=None, payload=None):
 
 def _verify_health(base):
     assert _request(base, "/health") == (200, {"status": "ok"})
-    assert _request(base, "/ready") == (200, {"status": "ok", "database": "ok"})
+    status, ready = _request(base, "/ready")
+    assert status == 200 and {k: ready[k] for k in ("status", "database")} == {"status": "ok", "database": "ok"}
+    assert set(ready) <= {"status", "database", "database_ms"}
     assert _request(base, "/version") == (200, {"version": VERSION})
 
 

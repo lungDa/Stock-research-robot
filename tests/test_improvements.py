@@ -141,7 +141,7 @@ def test_admin_status_explicit_allowlist_and_no_secrets(monkeypatch):
         response=c.get('/admin/status',headers=A)
         assert response.status_code==200 and response.json()['database']=='ok'
         assert 'private-never-return' not in response.text and 'Ualice' not in response.text
-        assert c.get('/ready').status_code==200
+        r=c.get('/ready');assert r.status_code==200 and isinstance(r.json()['database_ms'],int)
 
 
 def test_retention_deletes_ephemeral_but_preserves_finances():

@@ -1,5 +1,5 @@
 """Best-effort public browser visit; never logs in or requests stock analysis."""
-import os,re,time
+import json,os,re,time
 from urllib.parse import urlsplit
 
 def checked_url(value):
@@ -37,15 +37,20 @@ def visit(url):
             page=browser.new_page()
             page.set_default_timeout(5000)
             deadline=time.monotonic()+100
+            navigated=time.monotonic()
             page.goto(url,wait_until='domcontentloaded',timeout=30000)
             clicked=False
             while time.monotonic()<deadline:
                 heading=visible_in_frames(page,'heading','股海燈塔')
                 if heading is not None:
+                    seen=time.monotonic()
                     # Allow the public Streamlit session to finish connecting.
                     page.wait_for_timeout(8000)
                     if visible_in_frames(page,'heading','股海燈塔') is not None:
                         print('Confirmed public app heading rendered. This is not a continuous-availability guarantee.')
+                        # Fixed fields only: time from navigation to the heading (8 s settle excluded).
+                        print('STREAMLIT_VISIT_RESULT '+json.dumps({'schema':1,'ok':True,'woke':clicked,
+                              'heading_ms':int((seen-navigated)*1000)},sort_keys=True),flush=True)
                         return
                 wake=visible_in_frames(page,'button',r'Yes, get this app back up')
                 if not clicked and wake is not None:
