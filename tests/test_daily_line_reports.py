@@ -57,6 +57,7 @@ def test_watch_digest_waits_until_evening_slot_then_sends_labeled_fallback(monke
     # Before 20:00 an old Taiwan quote holds the report back (Daily may still be running).
     held = watch_digest.run(now.replace(hour=18, minute=40))
     assert held['waiting_for_today'] == 1 and held['messages_sent'] == 0 and messages == []
+    assert held['waiting_reasons'] and all(type(v) is int and not any(c.isdigit() for c in k.replace('TWO', '').replace('TW', '')) for k, v in held['waiting_reasons'].items())
     assert watch_digest.run(now.replace(hour=19, minute=59))['waiting_for_today'] == 1
     assert watch_digest.run(now.replace(hour=20, minute=0))['messages_sent'] == 1  # 20:00: sent as is.
     messages.clear()
