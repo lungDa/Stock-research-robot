@@ -428,3 +428,13 @@ def test_dated_tpex_report_keeps_otc_etfs_but_year_end_parse_stays_stocks_only(m
     assert {'6488', '00679B', '006201', '7402'} <= set(snap)
     closes, _, _ = yc.parse_tpex_rows(payload, DAY)
     assert '00679B' not in closes and '6488' in closes
+
+
+def test_only_a_no_trade_dash_counts_as_no_close_in_the_dated_report(monkeypatch, no_live_tpex_dated_report):
+    """A garbled close is neither a price nor an answer: it must not count toward readiness."""
+    from app.providers import year_end_close as yc
+    payload = tpex_report(DAY, [('6488', '532.00'), ('7402', '---'), ('8069', 'N/A'), ('00679B', '0.00')])
+    monkeypatch.setattr(yc, '_get_json', lambda url, params, session=None: payload)
+    meta = no_live_tpex_dated_report(DAY)['_meta']
+    assert set(meta['no_close']) == {'7402'} and meta['malformed_close'] == 2
+    assert set(yc.parse_tpex_rows(payload, DAY)[2]) == {'7402', '8069'}   # Year-end view unchanged.
