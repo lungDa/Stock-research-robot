@@ -245,6 +245,7 @@ def run(symbols):
             # never keep up with that (1210.TW cycled 1->3->1 of 5 feeds for days), so a call keeps
             # going until the symbol is complete, a source fails, or the call's time is used.
             outcome, stop_all, feed = None, False, None
+            requests_made = 0   # Reported with a budget stop: work done before the cap was hit.
             for _ in range(2 * len(states)):
                 if time.monotonic() - call_started > SYMBOL_SECONDS * (len(results) + 1):
                     break
@@ -289,6 +290,7 @@ def run(symbols):
                         # market-wide event that day), and the stored copy must cover every symbol's
                         # window for the day, not only this one's.
                         fetch_start = str(start) if feed in CATALOG_FEEDS else window['start']
+                        requests_made += 1
                         payload = fetch_json(FINMIND, request_parameters(feed, symbol, fetch_start, window['end']),
                                              headers={'Authorization':'Bearer ' + token},
                                              max_bytes=786432, seconds=10, socket_timeout=(3,4))
@@ -347,6 +349,8 @@ def run(symbols):
                                        **({'row_shape':exc.shape} if isinstance(exc, InvalidPriceRow) else {})}
                     break
             if outcome is not None:
+                if outcome.get('state') == 'budget' and requests_made:
+                    outcome = {**outcome, 'requests': requests_made}
                 results[symbol] = outcome
                 if stop_all:
                     break

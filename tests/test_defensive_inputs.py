@@ -261,3 +261,26 @@ def test_event_mismatch_says_which_check_failed_without_prices():
         adjust(rows, feeds([{'date': '2026-07-03', 'before': 51, 'after': 49, 'feed': 'TaiwanStockDividendResult'}]), '1305.TW')
     assert info.value.detail == {'check': 'previous_close_mismatch', 'feed': 'TaiwanStockDividendResult',
                                  'event_date': '2026-07-03', 'previous_row_date': '2026-07-01', 'gap_bps': -196}
+
+
+def test_a_symbol_that_spent_requests_before_the_cap_had_its_turn(monkeypatch):
+    from datetime import datetime
+    from app.db import get, put
+    from app.services.freshness import TAIPEI
+    from jobs import refresh_defensive_universe as universe
+
+    now = datetime(2026, 12, 24, 8, tzinfo=TAIPEI)
+    _universe(now, ['1213.TW', '1215.TW', '1216.TW'])
+    put(universe.CURSOR, {'last_symbol': '1213.TW'})
+    put(universe.RETRY, {'symbols': {'1213.TW': {'since': 1.0, 'tried': 1.0}}})
+    batches = []
+
+    def refresh(batch):   # The first symbol spends 3 requests, then the day's cap stops the call.
+        batches.append(batch)
+        return {'state': 'partial', 'symbols': {batch[0]: {'state': 'budget', 'requests': 3}}}
+
+    monkeypatch.setattr(universe.refresh_defensive_history, 'run', refresh)
+    universe.run(now)
+    assert batches[-1] == ['1215.TW', '1213.TW'] and get(universe.RETRY)['first'] == 'retry'
+    universe.run(now)
+    assert batches[-1][0] == '1213.TW' and 'first' not in get(universe.RETRY)

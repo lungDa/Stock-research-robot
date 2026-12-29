@@ -81,8 +81,9 @@ def run(now=None):
                 retries[symbol] = {'since': first, 'tried': stamp}
                 changed = True
         first = stored.get('first', 'fresh')
-        def starved(symbol):
-            return statuses.get(symbol, {}).get('state') in (None, 'budget')
+        def starved(symbol):   # No turn at all: never reached, or stopped before any request.
+            status = statuses.get(symbol, {})
+            return status.get('state') in (None, 'budget') and not status.get('requests')
         if retry and not starved(batch[0]):
             # The side that went first got its turn: the other side goes first next time only
             # if it was starved; otherwise back to the usual order (new symbol first).
