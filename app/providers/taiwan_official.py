@@ -257,7 +257,7 @@ def catalog(market):
 
 
 def parse_month(payload, market):
-    """用欄名比對；櫃買的成交仟股明確乘1000，不靠固定位置猜欄位。"""
+    """用欄名比對；櫃買的成交仟股／成交張數明確換算成股數，不靠固定位置猜欄位。"""
     return parse_month_detail(payload, market)[0]
 
 
@@ -282,13 +282,18 @@ def parse_month_detail(payload, market):
     for table in tables:
         fields = [re.sub(r'\s+', '', str(x)) for x in table.get('fields', [])]
         close_col = next((x for x in ('收盤價', '收盤') if x in fields), None)
-        volume_col = next((x for x in ('成交股數', '成交仟股', '成交千股') if x in fields), None)
+        volume_col = next((x for x in ('成交股數', '成交仟股', '成交千股', '成交張數') if x in fields), None)
         if '日期' not in fields or close_col is None or volume_col is None:
             if '日期' in fields and close_col is not None and table.get('data'):
                 unknown_schema += 1   # Rows we cannot read: never "no trade".
             continue
         recognised += 1
         scale = 1000 if volume_col in ('成交仟股', '成交千股') else 1
+        if volume_col == '成交張數':
+            # TPEx switched its month page to lots (seen 2026-12-29). Per its own note a lot is
+            # 1,000 shares, but 100 units for ETFs traded in a foreign currency (6th char K or C).
+            code = str(payload.get('code', '')) if isinstance(payload, dict) else ''
+            scale = 100 if re.fullmatch(r'\d{5}[KC]', code) else 1000
         for raw in table.get('data', []):
             listed += 1
             row = dict(zip(fields, raw))

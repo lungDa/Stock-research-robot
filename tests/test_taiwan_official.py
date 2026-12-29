@@ -202,3 +202,13 @@ def test_interactive_quote_keeps_working_when_one_month_is_unreadable(monkeypatc
     d=official.fetch('2412.TW')
     assert d['price']==130 and d['ma20'] is None
     assert any('部分歷史月份暫不可用' in w for w in d['warnings'])
+
+
+def test_tpex_month_in_lots_parses_2026_12_format():
+    # Shape of TPEx tradingStock on 2026-12-29: volume column became 成交張數 (lots).
+    payload={'code':'6488','stat':'ok','tables':[{'fields':['日 期','成交張數','成交仟元','開盤','最高','最低','收盤','漲跌','筆數'],
+             'data':[['115/11/02','10,402','7,831,069','740.00','770.00','731.00','760.00','4.00','22,796']]}]}
+    rows,reason=official.parse_month_detail(payload,'TWO')
+    assert reason is None and rows==[{'date':'2026-11-02','close':760.0,'volume':10402000}]
+    fx={**payload,'code':'00953K'}
+    assert official.parse_month_detail(fx,'TWO')[0][0]['volume']==1040200
