@@ -57,6 +57,31 @@ def with_dated_closes(rows, symbols, day, read=get, previous=None, snapshots=Non
     return out
 
 
+def waiting_reasons(rows, symbols, day, read=get):
+    """Why tracked Taiwan symbols still have no quote for ``day``: counts only, never codes
+    (Actions logs are public). Keys: no_quote (no rated row at all; personal_ratings covers the
+    first 30 tracked symbols), no_price, and per market not_in_dated_report / dated_report_missing."""
+    from app.services.market_coverage import date_rows
+    out, reports = {}, {}
+    for symbol in symbols:
+        if not symbol.endswith(('.TW', '.TWO')):
+            continue
+        row = rows.get(symbol)
+        if row and row.get('date') == str(day):
+            continue
+        if not row:
+            reason = 'no_quote'
+        elif row.get('price') is None:
+            reason = 'no_price'
+        else:
+            market = symbol.rsplit('.', 1)[1]
+            if market not in reports:
+                reports[market] = date_rows(read(f'recommendations:prices:{market}:{day}', {}) or {}, day)
+            reason = ('not_in_dated_report_' if reports[market] else 'dated_report_missing_') + market
+        out[reason] = out.get(reason, 0) + 1
+    return out
+
+
 def stale_taiwan(rows, symbols, day):
     """True when a tracked Taiwan symbol has no quote for ``day`` yet."""
     return any(symbol.endswith(('.TW', '.TWO')) and (rows.get(symbol) or {}).get('date') != str(day)
@@ -147,6 +172,7 @@ def run(now=None):
         sent = skipped = failed = waiting = empty = 0
         remaining = None
         dated = {}   # Dated official closes, read once per run for all subscribers.
+        reasons = {}  # Why reports wait (counts of symbols, no codes).
         for user in users:
             key = f'watch_digest:outbox:{day}:{user}'
             state = get(key) or {}
@@ -168,6 +194,8 @@ def run(now=None):
                     # TWSE's openapi past 19:40: 2026-12-23/24).
                     if (now.hour, now.minute) < WAIT_UNTIL and stale_taiwan(rows, symbols, day):
                         waiting += 1
+                        for reason, count in waiting_reasons(rows, symbols, day).items():
+                            reasons[reason] = reasons.get(reason, 0) + count
                         continue
                 if remaining is None:
                     remaining = quota()
@@ -180,7 +208,8 @@ def run(now=None):
                 failed += 1
         result = {'status': 'partial' if failed else 'finished', 'date': str(day),
                   'subscribers': len(users), 'messages_sent': sent,
-                  'already_sent': skipped, 'failed': failed, 'waiting_for_today': waiting, 'empty_watchlists': empty}
+                  'already_sent': skipped, 'failed': failed, 'waiting_for_today': waiting, 'empty_watchlists': empty,
+                  **({'waiting_reasons': reasons} if reasons else {})}
         print(result)
         if failed:
             raise RuntimeError('Some daily watch reports were not confirmed')

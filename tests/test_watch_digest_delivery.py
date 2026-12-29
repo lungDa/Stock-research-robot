@@ -111,3 +111,16 @@ def test_card_carries_the_rating_date_note():
 
 def test_report_waits_for_todays_close_until_2000():
     assert watch_digest.WAIT_UNTIL == (20, 0)
+
+
+def test_waiting_reasons_are_counts_by_cause():
+    from datetime import date
+    day = date(2026, 12, 28)
+    store = {'recommendations:prices:TW:2026-12-28': {'2330': {'date': '2026-12-28', 'close': 1.0}}}
+    rows = {'2317.TW': {'price': 5.0, 'date': '2026-12-26'},
+            '2454.TW': {'price': None, 'date': ''},
+            '6488.TWO': {'price': 7.0, 'date': '2026-12-26'},
+            '2330.TW': {'price': 1.0, 'date': '2026-12-28'}}
+    symbols = ['2317.TW', '2454.TW', '6488.TWO', '2330.TW', '1101.TW', 'AAPL']
+    out = watch_digest.waiting_reasons(rows, symbols, day, read=lambda k, d=None: store.get(k, d))
+    assert out == {'not_in_dated_report_TW': 1, 'no_price': 1, 'dated_report_missing_TWO': 1, 'no_quote': 1}
