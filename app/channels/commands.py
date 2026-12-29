@@ -122,7 +122,8 @@ def order_command(user, command, arg):
         lines = []
         for row in rows[:10]:
             intent = json.loads(row.payload)
-            lines.append(f"{row.id[:8]} {intent['symbol']} 買{intent['buy_price']} 賣{intent['sell_price']} "
+            targets = [t for t in (intent['sell_price'], intent.get('sell_gain_pct') and f"漲{intent['sell_gain_pct']}%") if t]
+            lines.append(f"{row.id[:8]} {intent['symbol']} 買{intent['buy_price']} 賣{'或'.join(targets)} "
                          f"{intent['shares']}股：{words.get(row.state, row.state)}（買進{row.bought} 已賣{row.sold}）")
         return '\n'.join(lines) + '\n取消請傳「取消 編號」。'
     matches = live_ledger.find_owner_intents(user, arg)

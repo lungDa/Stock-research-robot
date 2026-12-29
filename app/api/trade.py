@@ -664,6 +664,9 @@ async def preview(request: Request, authorization: str = Header(default='')):
     # (old text, old script) must be reopened; it can never confirm a rule it did not show.
     if intent['execution'] == 'live_v1' and data.get('buy_rule') != intent['buy_rule']:
         raise HTTPException(409, '買進規則已更新，請關閉卡片重新開啟')
+    # A page loaded before gain-only orders existed would describe one as 「賣出價 null」.
+    if intent['sell_price'] is None and data.get('gain_only_text') is not True:
+        raise HTTPException(409, '卡片已更新，請關閉卡片重新開啟')
     nonce = secrets.token_urlsafe(32)
     record = {'owner': owner, 'form': _form_fields(data), 'intent': intent, 'fingerprint': oi.fingerprint(intent),
               'expires': time.time() + CONFIRM_SECONDS}
@@ -831,8 +834,8 @@ button:disabled{background:#b8c0cc}.err{color:#c62828;font-size:14px;margin-top:
 <label for="code">股票代號</label><input id="code" inputmode="numeric" maxlength="7" placeholder="例如 2330" autocomplete="off">
 <div class="quote" id="quote">輸入代號後顯示股價</div>
 <div class="row"><div><label for="buy">下限買入價</label><input id="buy" inputmode="decimal"></div>
-<div><label for="sell">上限賣出價</label><input id="sell" inputmode="decimal"></div></div>
-<label for="gain">或漲幅達（%，選填）</label><input id="gain" inputmode="decimal" maxlength="5" placeholder="例如 3">
+<div><label for="sell">上限賣出價</label><input id="sell" inputmode="decimal" placeholder="可只填漲幅"></div></div>
+<label for="gain">或漲幅達（%，與賣出價至少填一個）</label><input id="gain" inputmode="decimal" maxlength="5" placeholder="例如 3">
 <div class="row"><div><label for="mode">數量單位</label><select id="mode"><option value="shares">股數</option><option value="amount">金額（元）</option></select></div>
 <div><label for="qty">數量</label><input id="qty" inputmode="numeric"></div></div>
 <button id="preview" disabled>預覽</button>
@@ -848,7 +851,7 @@ const LIFF_ID=__LIFF_ID__;const LIVE=__LIVE__;let session="",confirmToken="";
 const BUY_RULE="until_filled";
 const $=id=>document.getElementById(id);
 const err=t=>{$("err").textContent=t||""};
-const CODES={sell_must_exceed_buy:"賣出價要高於買入價",sell_outside_band:"賣出價超出漲跌停範圍",invalid_gain_pct:"漲幅請填0.01到20之間的數字",off_tick_grid:"價格不符合升降單位",buy_outside_band:"買入價超出漲跌停範圍",
+const CODES={sell_target_missing:"請填上限賣出價或漲幅，至少填一個",sell_must_exceed_buy:"賣出價要高於買入價",sell_outside_band:"賣出價超出漲跌停範圍",invalid_gain_pct:"漲幅請填0.01到20之間的數字",off_tick_grid:"價格不符合升降單位",buy_outside_band:"買入價超出漲跌停範圍",
  invalid_price:"價格格式錯誤",quantity_too_small:"數量太少，換算不到1股",invalid_quantity:"數量格式錯誤",invalid_amount:"金額格式錯誤",
  over_notional_per_order:"超過單筆金額上限",over_shares_per_order:"超過單筆股數上限",invalid_symbol:"股票代號錯誤",unsupported_instrument:"不支援這類商品"};
 async function api(path,opt={}){opt.headers=Object.assign({"Content-Type":"application/json"},opt.headers||{});
@@ -895,12 +898,12 @@ async function loadQuote(isAgain){clearTimeout(poll);if(isAgain!==true){polls=0;
 $("preview").addEventListener("click",async()=>{err("");resetPreview();const seq=previewSeq;
  try{const d=await api("/trade/preview",{method:"POST",body:JSON.stringify({symbol:$("code").value.trim(),buy_price:$("buy").value.trim(),
   sell_price:$("sell").value.trim(),sell_gain_pct:$("gain").value.trim(),quantity_mode:$("mode").value,quantity:$("qty").value.trim(),
-  execution:LIVE?"live_v1":"save_only",buy_rule:LIVE?BUY_RULE:undefined})});if(seq!==previewSeq)return;
+  execution:LIVE?"live_v1":"save_only",buy_rule:LIVE?BUY_RULE:undefined,gain_only_text:true})});if(seq!==previewSeq)return;
   const i=d.intent;if(i.execution!==(LIVE?"live_v1":"save_only")){err("下單模式已變更，請關閉卡片重新開啟");return}
   if(LIVE&&i.buy_rule!==BUY_RULE){err("買進規則已更新，請關閉卡片重新開啟");return}
   confirmToken=d.confirm;
   const legs=i.legs.map(l=>(l.board==="regular"?"一般盤 ":"盤中零股 ")+l.shares+" 股").join("、");
-  $("sum").textContent=`儲存的條件：${i.symbol} 買進價 ${i.buy_price}，${i.shares} 股（約 ${Number(i.notional).toLocaleString()} 元，${legs}）；賣出價 ${i.sell_price}${i.sell_gain_pct?`，或比成交均價漲 ${i.sell_gain_pct}%（以 ${i.buy_price} 成交約 ${i.gain_target_at_buy}）`:""}；${LIVE?`${i.session} 起每個交易日開盤掛限價買單，沒買到的股數隔天續掛，直到買滿；買到的股數隔一個交易日起每天掛限價賣單，直到賣完。買賣都可以傳「取消 編號」停止。`:`適用 ${i.session}。測試階段只儲存條件，不會自動送單。`}`;
+  $("sum").textContent=`儲存的條件：${i.symbol} 買進價 ${i.buy_price}，${i.shares} 股（約 ${Number(i.notional).toLocaleString()} 元，${legs}）；${[i.sell_price&&`賣出價 ${i.sell_price}`,i.sell_gain_pct&&`比成交均價漲 ${i.sell_gain_pct}% 賣出（以 ${i.buy_price} 成交約 ${i.gain_target_at_buy}）`].filter(Boolean).join("，或")}；${LIVE?`${i.session} 起每個交易日開盤掛限價買單，沒買到的股數隔天續掛，直到買滿；買到的股數隔一個交易日起每天掛限價賣單，直到賣完。買賣都可以傳「取消 編號」停止。`:`適用 ${i.session}。測試階段只儲存條件，不會自動送單。`}`;
   $("sum").style.display="block";$("pinbox").style.display="block"}catch(e){if(seq===previewSeq)err(e.message)}});
 const FIELDS=["code","buy","sell","gain","mode","qty","preview","confirm"];
 function lock(on){for(const id of FIELDS)$(id).disabled=on}

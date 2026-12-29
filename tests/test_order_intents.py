@@ -88,6 +88,26 @@ def test_gain_pct_or_condition():
     assert oi.build(form(sell_gain_pct=""), REF, max_notional=CAP) == plain
 
 
+@pytest.mark.parametrize("empty", ["", "  ", None])
+def test_gain_only(empty):
+    ref = oi.Reference("8926", "STOCK", Decimal("58.90"), date(2026, 12, 30))
+    base = dict(symbol="8926", buy_price="55", sell_price=empty, sell_gain_pct="20", quantity="10")
+    intent = oi.build(form(**base), ref, max_notional=Decimal("10000"))
+    assert intent["sell_price"] is None and intent["sell_gain_pct"] == "20.00"
+    assert intent["gain_target_at_buy"] == "66.00"
+    assert intent["sell_rule"] == "after_fill_last_price_at_or_above_gain"
+    # A buy price below the limit-down is named as such, never as a format error.
+    rejected("buy_outside_band", form(**{**base, "buy_price": "50"}), ref=ref)
+    rejected("sell_target_missing", form(**{**base, "sell_gain_pct": ""}), ref=ref)
+    rejected("invalid_price", form(**{**base, "sell_price": "abc"}), ref=ref)
+
+
+def test_gain_only_target_must_fit_the_cap():
+    f = form(sell_price="", sell_gain_pct="3")  # Buy 940,000; sell 969 * 1000 = 969,000.
+    assert oi.build(f, REF, max_notional=Decimal("969000"))["shares"] == 1000
+    rejected("over_notional_per_order", f, cap=Decimal("968999"))
+
+
 @pytest.mark.parametrize("value", ["0", "20.01", "abc", "-3", "1e1", "３", "5.123"])
 def test_gain_pct_rejected(value):
     rejected("invalid_gain_pct", form(sell_gain_pct=value))

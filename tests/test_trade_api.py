@@ -1,3 +1,4 @@
+import json
 import threading
 from decimal import Decimal
 import time
@@ -411,6 +412,32 @@ def test_gain_pct_through_api(client, monkeypatch):
     ok = client.post('/trade/intents', headers=headers, json={'confirm': r.json()['confirm'], 'pin': PIN})
     assert get('trade:intent:' + ok.json()['id'])['intent']['sell_gain_pct'] == '2.50'
     assert 'id="gain"' in client.get('/trade/form').text
+
+
+def test_gain_only_live_order_reaches_the_ledger(client, monkeypatch):
+    from app.channels.commands import handle
+    from app.trading import live_ledger
+    monkeypatch.setenv('TRADE_LIVE_ORDERS', 'true')
+    monkeypatch.setenv('TRADE_SIGNING_KEY', 's' * 40)
+    monkeypatch.setenv('SPARK_MAX_SHARES_PER_ORDER', '1000')
+    monkeypatch.setenv('GITHUB_DISPATCH_TOKEN', 't')
+    monkeypatch.setattr(trade, 'wake_executor', lambda: None)
+    headers = login(client, monkeypatch)
+    form = {**LIVE_FORM, 'quantity': '10', 'sell_price': '', 'sell_gain_pct': '20', 'gain_only_text': True}
+    old_page = {k: v for k, v in form.items() if k != 'gain_only_text'}
+    assert client.post('/trade/preview', headers=headers, json=old_page).status_code == 409  # Its text shows 「null」.
+    r = client.post('/trade/preview', headers=headers, json=form)
+    assert r.status_code == 200, r.text
+    assert r.json()['intent']['sell_price'] is None and r.json()['intent']['gain_target_at_buy'] == '1130.00'
+    ok = client.post('/trade/intents', headers=headers, json={'confirm': r.json()['confirm'], 'pin': PIN})
+    assert ok.status_code == 200 and ok.json()['execution_status'] == 'scheduled'
+    row, = live_ledger.live_intents()
+    assert json.loads(row.payload)['sell_price'] is None and live_ledger.intact(row)
+    assert '買940.00 賣漲20.00% 10股' in handle(OWNER, '查單')
+    both_empty = client.post('/trade/preview', headers=headers, json={**form, 'sell_gain_pct': ''})
+    assert both_empty.status_code == 422 and both_empty.json()['detail'] == 'sell_target_missing'
+    below = client.post('/trade/preview', headers=headers, json={**form, 'buy_price': '850'})
+    assert below.status_code == 422 and below.json()['detail'] == 'buy_outside_band'
 
 
 def test_null_gain_confirms(client, monkeypatch):
