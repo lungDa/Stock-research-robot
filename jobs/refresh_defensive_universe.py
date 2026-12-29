@@ -52,10 +52,10 @@ def run(now=None):
         fresh = [symbol for symbol in symbols if symbol > last and symbol != retry]
         if not fresh:
             fresh = [symbol for symbol in symbols if symbol != retry]
-        # New symbol first: a retry never holds up the lap (a budget stop ends the call there).
-        # But when the last retry was starved (budget, or never reached), it goes first once,
-        # then the order flips back, so neither side starves the other.
-        retry_first = bool(retry and stored.get('retry_first') == retry)
+        # New symbol first, unless the last run starved one side with a budget stop (which ends
+        # the call there): then that side goes first. A run with no budget left at all keeps the
+        # order, so neither side can be starved for good.
+        retry_first = bool(retry and stored.get('first') == 'retry')
         batch = ([retry] if retry_first else []) + fresh[:1 if retry else 2] + ([retry] if retry and not retry_first else [])
         result = refresh_defensive_history.run(batch)
         statuses = result.get('symbols', {})
@@ -80,14 +80,18 @@ def run(now=None):
                 first = (retries.get(symbol) or {}).get('since', stamp)
                 retries[symbol] = {'since': first, 'tried': stamp}
                 changed = True
-        # Still starved after going first (the day's budget was already used up): keep the
-        # priority until the retry actually gets a turn.
-        starved = bool(retry and statuses.get(retry, {}).get('state') in (None, 'budget') and retry in retries)
-        if starved or stored.get('retry_first'):
+        first = stored.get('first', 'fresh')
+        def starved(symbol):
+            return statuses.get(symbol, {}).get('state') in (None, 'budget')
+        if retry and not starved(batch[0]):
+            # The side that went first got its turn: the other side goes first next time only
+            # if it was starved; otherwise back to the usual order (new symbol first).
+            first = ('fresh' if retry_first else 'retry') if starved(batch[-1]) else 'fresh'
+        if first != stored.get('first', 'fresh'):
             changed = True
         if changed:
             put(RETRY, {'symbols': retries, 'checked_at': now.isoformat(),
-                        **({'retry_first': retry} if starved else {})})
+                        **({'first': first} if first != 'fresh' else {})})
         return {'state': result['state'], 'universe': len(symbols), 'batch': result,
                 'advanced': len(advanced), 'retried': retry, 'retry_queue': len(retries)}
 

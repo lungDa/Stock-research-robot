@@ -207,7 +207,7 @@ def test_first_run_seeds_the_queue_from_passed_symbols_without_adjusted_history(
     assert out['retry_queue'] == 4
 
 
-def test_starved_retry_goes_first_once_then_order_flips_back(monkeypatch):
+def test_first_place_alternates_only_after_the_first_side_got_a_turn(monkeypatch):
     from datetime import datetime, timedelta
     from app.db import get, put
     from app.services.freshness import TAIPEI
@@ -217,25 +217,31 @@ def test_starved_retry_goes_first_once_then_order_flips_back(monkeypatch):
     _universe(now, ['1213.TW', '1215.TW', '1216.TW', '1217.TW'])
     put(universe.CURSOR, {'last_symbol': '1213.TW'})
     put(universe.RETRY, {'symbols': {'1213.TW': {'since': 1.0, 'tried': 1.0}}})
-    batches, outcome = [], {'1213.TW': 'budget'}
+    batches, budget = [], {'left': 1}
 
-    def refresh(batch):
+    def refresh(batch):   # One request a day: the first symbol takes it, the rest get 'budget'.
         batches.append(batch)
-        return {'state': 'partial', 'symbols': {s: {'state': outcome.get(s, 'updated')} for s in batch}}
+        out = {}
+        for s in batch:
+            if budget['left']:
+                budget['left'] -= 1
+                out[s] = {'state': 'failed'}
+            else:
+                out[s] = {'state': 'budget'}
+                break
+        return {'state': 'partial', 'symbols': out}
 
     monkeypatch.setattr(universe.refresh_defensive_history, 'run', refresh)
-    universe.run(now)
-    assert batches[-1] == ['1215.TW', '1213.TW'] and get(universe.RETRY)['retry_first'] == '1213.TW'
-    # Budget already used up when it goes first: it keeps the priority.
-    universe.run(now + timedelta(minutes=30))
-    assert batches[-1] == ['1213.TW', '1216.TW'] and get(universe.RETRY)['retry_first'] == '1213.TW'
-    put(universe.CURSOR, {'last_symbol': '1215.TW'})
-    outcome['1213.TW'] = 'failed'
-    universe.run(now + timedelta(hours=1))
-    assert batches[-1] == ['1213.TW', '1216.TW']   # Starved retry first; the cursor still moves.
-    assert get(universe.CURSOR)['last_symbol'] == '1216.TW' and 'retry_first' not in get(universe.RETRY)
-    universe.run(now + timedelta(hours=8))
-    assert batches[-1] == ['1217.TW', '1213.TW']
+    universe.run(now)                                   # Fresh first; it got the turn.
+    assert batches[-1] == ['1215.TW', '1213.TW'] and get(universe.RETRY)['first'] == 'retry'
+    universe.run(now + timedelta(minutes=30))           # No budget left: the order is kept.
+    assert batches[-1][0] == '1213.TW' and get(universe.RETRY)['first'] == 'retry'
+    budget['left'] = 1
+    universe.run(now + timedelta(hours=1))              # Retry first gets its turn.
+    assert batches[-1] == ['1213.TW', '1216.TW'] and 'first' not in get(universe.RETRY)
+    budget['left'] = 1
+    universe.run(now + timedelta(hours=8))              # Fresh first again.
+    assert batches[-1][0] == '1216.TW' and len(batches[-1]) == 2   # Fresh first again (oldest retry next).
 
 
 def test_event_mismatch_says_which_check_failed_without_prices():
