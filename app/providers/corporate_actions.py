@@ -159,10 +159,8 @@ def adjust(rows, feeds, symbol):
             events[day] = {**event,'before':before,'after':after,'factor':factor}
     for day, event in events.items():
         index = next((i for i,r in enumerate(rows) if r['date'] == day),None)
-        if index is None:
+        if not index:   # 0 cannot happen (events are after the first row); kept fail-closed.
             raise EventMismatch('event_day_missing', event.get('feed'), day)
-        if not index:
-            raise EventMismatch('previous_row_missing', event.get('feed'), day)
         previous = float(rows[index-1]['close'])
         if not math.isclose(previous,event['before'],abs_tol=.02,rel_tol=1e-6):
             # Relative gap only (basis points, rounded): public logs never carry prices.

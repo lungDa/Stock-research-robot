@@ -80,8 +80,9 @@ def run(now=None):
                 first = (retries.get(symbol) or {}).get('since', stamp)
                 retries[symbol] = {'since': first, 'tried': stamp}
                 changed = True
-        starved = bool(retry and not retry_first and statuses.get(retry, {}).get('state') in (None, 'budget')
-                       and retry in retries)
+        # Still starved after going first (the day's budget was already used up): keep the
+        # priority until the retry actually gets a turn.
+        starved = bool(retry and statuses.get(retry, {}).get('state') in (None, 'budget') and retry in retries)
         if starved or stored.get('retry_first'):
             changed = True
         if changed:

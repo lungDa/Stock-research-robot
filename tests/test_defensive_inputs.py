@@ -226,6 +226,10 @@ def test_starved_retry_goes_first_once_then_order_flips_back(monkeypatch):
     monkeypatch.setattr(universe.refresh_defensive_history, 'run', refresh)
     universe.run(now)
     assert batches[-1] == ['1215.TW', '1213.TW'] and get(universe.RETRY)['retry_first'] == '1213.TW'
+    # Budget already used up when it goes first: it keeps the priority.
+    universe.run(now + timedelta(minutes=30))
+    assert batches[-1] == ['1213.TW', '1216.TW'] and get(universe.RETRY)['retry_first'] == '1213.TW'
+    put(universe.CURSOR, {'last_symbol': '1215.TW'})
     outcome['1213.TW'] = 'failed'
     universe.run(now + timedelta(hours=1))
     assert batches[-1] == ['1213.TW', '1216.TW']   # Starved retry first; the cursor still moves.
