@@ -362,6 +362,12 @@ class Executor(ReconciliationMixin, SettlementMixin):
         if rule is None:
             self.freeze(row, "unknown_buy_rule", "買進規則無法辨識")
             return
+        if (row.state == "armed" and session < today and intent.get("buy_waits") is True
+                and rule == BUY_RULE_UNTIL_FILLED):
+            # Confirmed as "wait until the price is in range, every session": a first session the
+            # executor did not run on changes nothing. It goes on like any other waiting order.
+            if not ledger.move_intent(row, state="active"):
+                return
         if row.state == "armed" and session < today:
             if ledger.move_intent(row, state="expired", reason="session_passed"):
                 self.notice(row, f"{row.id}:expired", f"下單 {row.id[:8]}（{intent['symbol']}）的買進日 {session} 已過，沒有送單。")
@@ -373,7 +379,12 @@ class Executor(ReconciliationMixin, SettlementMixin):
         if row.state in ("active", "holding") and session <= today:
             if session < today:
                 prev = self.previous_session(today)
-                if prev is None or row.reconciled_through < prev.isoformat():
+                # A missed close matters only when an order went out since the last settled day:
+                # an order still waiting for its price has nothing to reconcile and keeps waiting.
+                sent = rule != BUY_RULE_UNTIL_FILLED or any(
+                    o.trade_date > (row.reconciled_through or "") and o.trade_date < today.isoformat()
+                    and reached_broker(o) for o in self.orders_for(row.id))
+                if prev is None or (sent and row.reconciled_through < prev.isoformat()):
                     self.freeze(row, "missed_close", f"{prev or '前一交易日'} 收盤後沒有完成對帳")
                     return
                 if rule == BUY_RULE_SESSION_DAY and row.state == "active":
@@ -745,7 +756,16 @@ class Executor(ReconciliationMixin, SettlementMixin):
         not taken back by then, or a cancel refused or unclear, is told to the owner at once."""
         today = local.date()
         today_iso = today.isoformat()
-        orders = [o for o in self.orders_for(row.id) if o.trade_date == today_iso]
+        every = self.orders_for(row.id)
+        if any(o.trade_date < today_iso and o.state not in ("closed", "rejected") for o in every):
+            # An earlier day was never settled, so the fills are not certain. End it as frozen: final,
+            # and unlike "cancelled" its open order does not hold back every later buy (entry gate).
+            fresh = ledger.get_intent(row.id) or row
+            if ledger.move_intent(fresh, state="frozen", reason="cancel_unsettled"):
+                self.notice(row, f"{row.id}:cancelled", f"下單 {row.id[:8]} 已取消，之後不會再掛單。之前有一天收盤沒有完成對帳，"
+                            "實際成交股數請以元大 App 為準。")
+            return
+        orders = [o for o in every if o.trade_date == today_iso]
         if not [o for o in orders if o.state != "rejected"]:
             bought, _, sold = position(self.orders_for(row.id))
             if ledger.move_intent(row, state="cancelled", reason="owner_cancel"):
@@ -821,6 +841,14 @@ class Executor(ReconciliationMixin, SettlementMixin):
                 self.counters.notices_sent += 1
             except Exception:
                 ledger.mark_notice(notice.event_id, False)
+
+
+def needs_settle(today, read_rows=None):
+    """True when an order that went out today still has to be settled (see jobs/trade_wake.py).
+
+    Intents with no order today need no extra login: a later session carries on without it."""
+    sent = {o.intent_id for o in ledger.orders_on(today.isoformat()) if reached_broker(o)}
+    return any(row.id in sent for row in Executor.unsettled(today, read_rows))
 
 
 def needs_run(today, read_rows=None):

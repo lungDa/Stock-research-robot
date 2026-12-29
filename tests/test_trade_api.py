@@ -436,8 +436,14 @@ def test_gain_only_live_order_reaches_the_ledger(client, monkeypatch):
     assert '買940.00 賣漲20.00% 10股' in handle(OWNER, '查單')
     both_empty = client.post('/trade/preview', headers=headers, json={**form, 'sell_gain_pct': ''})
     assert both_empty.status_code == 422 and both_empty.json()['detail'] == 'sell_target_missing'
-    below = client.post('/trade/preview', headers=headers, json={**form, 'buy_price': '850'})
-    assert below.status_code == 422 and below.json()['detail'] == 'buy_outside_band'
+    below = {**form, 'buy_price': '850'}
+    assert client.post('/trade/preview', headers=headers, json=below).status_code == 409  # Page cannot say it waits.
+    r = client.post('/trade/preview', headers=headers, json={**below, 'buy_waits_text': True})
+    assert r.status_code == 200 and r.json()['intent']['buy_waits'] is True
+    ok = client.post('/trade/intents', headers=headers, json={'confirm': r.json()['confirm'], 'pin': PIN})
+    assert ok.json()['execution_status'] == 'scheduled' and len(live_ledger.live_intents()) == 2
+    above = client.post('/trade/preview', headers=headers, json={**form, 'buy_price': '1050'})
+    assert above.status_code == 422 and above.json()['detail'] == 'buy_above_band'
 
 
 def test_null_gain_confirms(client, monkeypatch):

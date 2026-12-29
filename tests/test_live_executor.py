@@ -1843,3 +1843,77 @@ def test_settlement_sees_the_executor_module_position(monkeypatch):
     monkeypatch.setattr(lx, 'position', lambda orders: ('patched', orders))
     monkeypatch.setattr(lx, 'buy_rule', lambda row, intent: ('rule', row, intent))
     assert ls.position([1]) == ('patched', [1]) and ls.buy_rule('r', 'i') == ('rule', 'r', 'i')
+
+
+def test_waiting_order_survives_a_day_without_settlement():
+    """Nothing was sent on the missed day, so there is nothing to reconcile: keep waiting."""
+    arm(**ODD10)
+    broker, notices = Broker(), []
+    broker.band = {'limit_up': 1100.0, 'limit_down': 950.0}
+    ex = make(broker, notices=notices)
+    run(ex, at(DAY1, 9, 0, 5))  # The run dies before the close.
+    assert broker.sent == [] and any('不在今日漲跌停' in t for _, t, _ in notices)
+    new_day(broker, DAY2)
+    broker.band = {'limit_up': 1034.0, 'limit_down': 846.0}
+    run(make(broker), at(DAY2, 9, 0, 5))
+    assert len(broker.sent) == 1 and ledger.get_intent('i' * 20).state == 'active'
+
+
+def test_run_that_failed_after_the_last_send_time_settles_in_a_second_run():
+    arm(**ODD10)
+    broker = Broker()
+    run(make(broker), at(DAY1, 9, 0, 5))
+    broker.fill(broker.sent[0], 10, 940.0)
+    assert lx.needs_settle(DAY1) is True
+    new_lease = make(broker)
+    from app.db import Lease, Session
+    with Session.begin() as s:
+        s.query(Lease).delete()
+    close(new_lease, DAY1)
+    row = ledger.get_intent('i' * 20)
+    assert (row.state, row.bought, row.reconciled_through) == ('holding', 10, DAY1.isoformat())
+    assert len(broker.sent) == 1 and lx.needs_settle(DAY1) is False
+
+
+def test_line_cancel_after_a_missed_close_ends_and_does_not_hold_back_later_buys():
+    """2026-12-29: the run died at 13:20, the owner cancelled in the evening."""
+    arm(**ODD10)
+    broker, notices = Broker(), []
+    run(make(broker), at(DAY1, 9, 0, 5))
+    assert ledger.request_cancel('i' * 20, OWNER) == 'cancel_requested'
+    assert ledger.create_intent(KEY, 'n' * 20, OWNER, intent(session=DAY2.isoformat(), **ODD10), now=1_765_000_100)
+    new_day(broker, DAY2)
+    ex = make(broker, notices=notices)
+    run(ex, at(DAY2, 8, 45))
+    row = ledger.get_intent('i' * 20)
+    assert (row.state, row.reason) == ('frozen', 'cancel_unsettled')
+    assert any('已取消' in t and '元大 App' in t for _, t, _ in notices)
+    run(ex, at(DAY2, 9, 0, 5), mono=at(DAY2, 9, 0, 5).timestamp() + 100)
+    assert ex.entry_risk['status'] == 'allowed' and len(broker.sent) == 2  # Only the new order was sent.
+    assert not [o for o in ledger.orders_on(DAY2.isoformat()) if o.intent_id == 'i' * 20]
+
+
+def test_waiting_order_goes_on_when_its_first_session_was_missed():
+    arm(buy_waits=True, **ODD10)
+    broker = Broker()
+    new_day(broker, DAY2)  # Nothing ran on DAY1.
+    run(make(broker), at(DAY2, 9, 0, 5))
+    assert len(broker.sent) == 1 and ledger.get_intent('i' * 20).state == 'active'
+
+
+def test_order_that_reached_yuanta_still_freezes_after_a_missed_close():
+    arm(**ODD10)
+    broker = Broker()
+    broker.outcome = lambda request: ys.OrderOutcome('rejected', 'no_funds')
+    run(make(broker), at(DAY1, 9, 0, 5))
+    new_day(broker, DAY2)
+    run(make(broker), at(DAY2, 9, 0, 5))
+    assert ledger.get_intent('i' * 20).reason == 'missed_close' and len(broker.sent) == 1
+
+
+def test_waiting_day_without_orders_needs_no_settlement_run():
+    arm(**ODD10)
+    broker = Broker()
+    broker.band = {'limit_up': 1100.0, 'limit_down': 950.0}
+    run(make(broker), at(DAY1, 9, 0, 5))
+    assert ledger.get_intent('i' * 20).state == 'active' and lx.needs_settle(DAY1) is False

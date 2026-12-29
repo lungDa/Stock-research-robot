@@ -155,3 +155,23 @@ def test_default_work_check_skips_restart_when_ledger_is_quiet(monkeypatch):
                     send=lambda wf, env: calls.append(wf), alert=lambda *a: calls.append(a),
                     read=lambda k, d=None: d, reserve=lambda *a: calls.append('reserve') or True)
     assert result == {'state': 'nothing'} and calls == []
+
+
+def test_late_failure_restarts_the_watcher_only_to_settle():
+    """The watcher failed at 13:20:05 (2026-12-29): too late for orders, not for the settlement."""
+    late = datetime(2026, 12, 16, 13, 20, 40, tzinfo=TAIPEI)
+    assert tw.next_target(late, weekday, has_settle=lambda d: True) == (late, None)
+    assert tw.next_target(late, weekday)[0].date() == date(2026, 12, 17)
+    after = datetime(2026, 12, 16, 13, 58, tzinfo=TAIPEI)
+    assert tw.next_target(after, weekday, has_settle=lambda d: True)[0].date() == date(2026, 12, 17)
+    state, clock, sleep = clocked(late)
+    sent, alerts, keys = [], [], []
+
+    def go(reserve):
+        return tw.run({}, clock=clock, sleep=sleep, is_session=weekday, has_work=lambda d: False,
+                      has_settle=lambda d: True, send=lambda wf, env: sent.append(wf), read=lambda k, d=None: d,
+                      reserve=reserve, alert=lambda e, t: alerts.append(e))
+    result = go(lambda key, cap: keys.append((key, cap)) or True)
+    assert sent == [tw.WATCHER] and result['state'] == 'watcher_missing'
+    assert keys == [('trade:wake:settle:2026-12-16', tw.SETTLE_RESTARTS)] and alerts == ['settle_watchdog:2026-12-16']
+    assert go(lambda key, cap: False)['error'] == 'restart_cap' and len(sent) == 1

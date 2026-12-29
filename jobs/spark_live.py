@@ -31,6 +31,7 @@ STOP = (13, 35)
 SAFE_ERRORS = ('KeyError', 'ValueError', 'TypeError', 'OSError', 'TimeoutError', 'RuntimeError',
                'ConnectionError', 'PermissionError', 'OperationalError')
 SETTLE_STOP = (14, 25)   # With orders: keep the session for the after-close reports until settled.
+SETTLE_LATEST_START = (14, 2)   # After LATEST_START only to settle: fills must hold 10 min before 14:15.
 EARLIEST = (8, 40)
 LATEST_START = (13, 25)  # A run queued behind another one may start a little after Render's 13:20 cut-off.
 
@@ -83,7 +84,7 @@ def safety(env, read):
 
 
 def run(env=None, *, session_factory=ys.SparkSession, clock=time.time, sleep=time.sleep,
-        read=None, write=None, trading_day=None, reserve=None, executor_factory=None, needs_orders=None,
+        read=None, write=None, trading_day=None, reserve=None, executor_factory=None, needs_orders=None, needs_settle=None,
         monotonic=time.monotonic):
     from app import db
     from app.services.trading_calendar import session as is_session
@@ -96,8 +97,14 @@ def run(env=None, *, session_factory=ys.SparkSession, clock=time.time, sleep=tim
         return {**result, 'state': 'refused', 'error': 'rerun_not_allowed'}
     now = _local(clock)
     day_open = is_session(now.date(), read) if trading_day is None else trading_day
-    if not day_open or not EARLIEST <= (now.hour, now.minute) <= LATEST_START:
+    minute = (now.hour, now.minute)
+    if not day_open or not EARLIEST <= minute <= SETTLE_LATEST_START:
         return {**result, 'state': 'closed'}
+    if minute > LATEST_START:  # Only to finish the day's settlement after an earlier run failed.
+        if needs_settle is None:
+            from app.trading.live_executor import needs_settle
+        if _environment(env) != 'PROD' or not needs_settle(now.date()):
+            return {**result, 'state': 'closed'}
     if sl.watcher_alive(clock(), read(sl.HEARTBEAT_KEY, {})):
         return {**result, 'state': 'duplicate'}  # Another watcher is running.
     if needs_orders is None:
@@ -189,6 +196,12 @@ def run(env=None, *, session_factory=ys.SparkSession, clock=time.time, sleep=tim
     except ys.SparkError as exc:
         result['state'] = 'failed'
         result['error'] = exc.code if re.fullmatch(r'[a-z_]{1,40}', str(exc.code)) else 'spark_error'
+        # Which query failed (a fixed name) and the exception type, nothing else of the message.
+        name, _, kind = str(getattr(exc, 'detail', '')).partition(' ')
+        if name in ys.QUERIES:
+            result['query'] = name
+            if re.fullmatch(r'[A-Za-z]{1,60}', kind):
+                result['query_error'] = kind
     except Exception as exc:  # Only the type: SDK exception text may hold account data.
         result['state'] = 'failed'
         result['error'] = type(exc).__name__ if type(exc).__name__ in SAFE_ERRORS else 'exception'

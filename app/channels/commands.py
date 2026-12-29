@@ -118,13 +118,14 @@ def order_command(user, command, arg):
         if not rows:
             return '目前沒有系統下單。'
         words = {'armed': '待買進', 'active': '掛買單中', 'holding': '持有中，掛賣單', 'cancel_requested': '取消中',
-                 'done': '已結束', 'cancelled': '已取消', 'frozen': '已暫停（需人工確認）', 'expired': '已過期未送'}
+                 'done': '已結束', 'cancelled': '已取消', 'frozen': '已暫停（需人工確認）', 'expired': '已過期未送',
+                 'cancel_unsettled': '已取消（那天沒完成對帳，股數以元大 App 為準）'}
         lines = []
         for row in rows[:10]:
             intent = json.loads(row.payload)
             targets = [t for t in (intent['sell_price'], intent.get('sell_gain_pct') and f"漲{intent['sell_gain_pct']}%") if t]
             lines.append(f"{row.id[:8]} {intent['symbol']} 買{intent['buy_price']} 賣{'或'.join(targets)} "
-                         f"{intent['shares']}股：{words.get(row.state, row.state)}（買進{row.bought} 已賣{row.sold}）")
+                         f"{intent['shares']}股：{words.get(row.reason if row.reason in words else row.state, row.state)}（買進{row.bought} 已賣{row.sold}）")
         return '\n'.join(lines) + '\n取消請傳「取消 編號」。'
     matches = live_ledger.find_owner_intents(user, arg)
     if len(matches) != 1:

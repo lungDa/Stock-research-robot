@@ -52,7 +52,7 @@ def test_amount_mode_rounds_down():
     (dict(buy_price="940", sell_price="940"), "sell_must_exceed_buy"),
     (dict(buy_price="940.5"), "off_tick_grid"),
     (dict(sell_price="990.5"), "off_tick_grid"),
-    (dict(buy_price="850"), "buy_outside_band"),
+    (dict(buy_price="1050", sell_price="1100"), "buy_above_band"),
     (dict(buy_price="abc"), "invalid_price"),
     (dict(buy_price="NaN"), "invalid_price"),
     (dict(buy_price="-1"), "invalid_price"),
@@ -96,8 +96,10 @@ def test_gain_only(empty):
     assert intent["sell_price"] is None and intent["sell_gain_pct"] == "20.00"
     assert intent["gain_target_at_buy"] == "66.00"
     assert intent["sell_rule"] == "after_fill_last_price_at_or_above_gain"
-    # A buy price below the limit-down is named as such, never as a format error.
-    rejected("buy_outside_band", form(**{**base, "buy_price": "50"}), ref=ref)
+    assert intent["buy_waits"] is False
+    # Below limit-down (53.10) the order is accepted and marked as waiting.
+    waiting = oi.build(form(**{**base, "buy_price": "50"}), ref, max_notional=Decimal("10000"))
+    assert waiting["buy_waits"] is True and waiting["band"][0] == "53.10" and waiting["gain_target_at_buy"] == "60.00"
     rejected("sell_target_missing", form(**{**base, "sell_gain_pct": ""}), ref=ref)
     rejected("invalid_price", form(**{**base, "sell_price": "abc"}), ref=ref)
 

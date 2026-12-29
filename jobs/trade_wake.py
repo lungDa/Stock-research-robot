@@ -5,7 +5,9 @@ dispatched by Render when an order is armed and by ``spark-live.yml`` when it
 finishes with work left. It sleeps until 08:40 Taipei of the next session
 (at most WAIT_MAX per run; if that is not enough it dispatches itself again),
 then dispatches ``spark-live.yml`` and checks that the watcher came up. If it
-did not, the owner gets a LINE alert. No Yuanta credentials here.
+did not, the owner gets a LINE alert. When the watcher failed too late to send
+orders but today's orders are not settled yet, it is started once more just for
+the after-close settlement (until SETTLE_START). No Yuanta credentials here.
 
 Prints one JSON line with counts and fixed codes only (public logs).
 Usage: python -m jobs.trade_wake
@@ -19,16 +21,19 @@ from app.services import spark_live as sl
 
 WAKE_AT = clock_time(8, 40)
 LAST_START = clock_time(13, 20)
+SETTLE_START = clock_time(13, 58)   # Later the watcher could not finish before live_executor.SETTLE_BY.
 WAIT_MAX = 5 * 3600 + 40 * 60      # The workflow allows 6 h; leave room for setup and the watchdog.
 WATCHDOG = 6 * 60                   # Seconds after dispatch to see the watcher's heartbeat.
 SELF = 'trade-wake.yml'
 SAME_DAY_RESTARTS = 2               # Watcher (re)starts after 08:40 on one day, e.g. after a failed run.
+SETTLE_RESTARTS = 2                 # Counted apart: morning restarts never use up the settlement's.
 RESTART_DELAY = 120                 # Seconds to wait before such a restart.
 WATCHER = 'spark-live.yml'
 
 
-def next_target(now, is_session, has_work=lambda day: True, horizon=60):
-    """08:40 (or now) on the first session day that can still run AND has work.
+def next_target(now, is_session, has_work=lambda day: True, horizon=60, has_settle=lambda day: False):
+    """08:40 (or now) on the first session day that can still run AND has work, or today when
+    only today's settlement is left to do.
 
     Returns (target, None), (None, 'calendar_unknown') or (None, 'nothing').
     """
@@ -37,6 +42,8 @@ def next_target(now, is_session, has_work=lambda day: True, horizon=60):
         state = is_session(day)
         if state is None:
             return None, 'calendar_unknown'
+        if state is True and day == now.date() and LAST_START <= now.time() < SETTLE_START and has_settle(day):
+            return now, None
         if state is True and (day > now.date() or now.time() < LAST_START) and has_work(day):
             if day > now.date():
                 return datetime.combine(day, WAKE_AT, now.tzinfo), None
@@ -70,7 +77,7 @@ def keyless_has_work(day):
 from jobs.github_dispatch import send_retrying  # noqa: E402  (shared; old name kept here)
 
 
-def run(env=None, *, clock=time.time, sleep=time.sleep, is_session=None, has_work=None,
+def run(env=None, *, clock=time.time, sleep=time.sleep, is_session=None, has_work=None, has_settle=None,
         send=dispatch, alert=None, read=None, reserve=None):
     env = os.environ if env is None else env
     if is_session is None or read is None:
@@ -80,17 +87,22 @@ def run(env=None, *, clock=time.time, sleep=time.sleep, is_session=None, has_wor
         is_session = is_session or (lambda day: calendar_session(day, read))
     if has_work is None:
         has_work = keyless_has_work
+    if has_settle is None:
+        from app.trading import live_ledger
+        from app.trading.live_executor import needs_settle
+        has_settle = lambda day: needs_settle(day, live_ledger.live_intents())  # noqa: E731
     if reserve is None:
         from app.db import reserve_budget as reserve
     now = datetime.fromtimestamp(clock(), sl.TAIPEI)
     started = clock()
-    target, why = next_target(now, is_session, has_work)
+    target, why = next_target(now, is_session, has_work, has_settle=has_settle)
     if why == 'calendar_unknown':
         if alert:
             alert('calendar', '下單排程：交易日曆讀不到，之後可能不會自動掛單，請檢查。')
         return {'state': 'failed', 'error': 'calendar_unknown'}
     if target is None:
         return {'state': 'nothing'}
+    settle = target.date() == now.date() and now.time() >= LAST_START  # Too late for orders.
     wait = (target - now).total_seconds()
     if wait > WAIT_MAX:
         sleep(WAIT_MAX)
@@ -103,13 +115,14 @@ def run(env=None, *, clock=time.time, sleep=time.sleep, is_session=None, has_wor
     else:
         # Started after 08:40 (a late order, or the previous watcher ended early): bounded restarts only,
         # so a watcher that keeps failing cannot loop on logins.
-        if not reserve(f'trade:wake:restart:{now.date().isoformat()}', SAME_DAY_RESTARTS):
+        budget = ('settle', SETTLE_RESTARTS) if settle else ('restart', SAME_DAY_RESTARTS)
+        if not reserve(f'trade:wake:{budget[0]}:{now.date().isoformat()}', budget[1]):
             if alert:
                 alert(f'restart_cap:{now.date().isoformat()}',
                       '下單排程：元大連線程式今天的自動重啟次數已用完，這次沒有自動重啟，請到元大 App 確認委託。')
             return {'state': 'failed', 'error': 'restart_cap'}
         sleep(RESTART_DELAY)
-    if not has_work(datetime.fromtimestamp(clock(), sl.TAIPEI).date()):
+    if not (has_settle if settle else has_work)(datetime.fromtimestamp(clock(), sl.TAIPEI).date()):
         return {'state': 'nothing'}
     if sl.watcher_alive(clock(), read(sl.HEARTBEAT_KEY, {})):
         return {'state': 'already_running', 'waited': int(clock() - started)}
@@ -118,7 +131,8 @@ def run(env=None, *, clock=time.time, sleep=time.sleep, is_session=None, has_wor
     if sl.watcher_alive(clock(), read(sl.HEARTBEAT_KEY, {})):
         return {'state': 'started', 'waited': int(clock() - started)}
     if alert:
-        alert(f'watchdog:{target.date().isoformat()}',
+        alert(f"{'settle_' if settle else ''}watchdog:{target.date().isoformat()}",
+              '下單排程：元大連線程式沒有重新啟動，今天的委託可能沒有完成收盤對帳，請到元大 App 確認。' if settle else
               '下單排程：元大連線程式沒有在開盤前啟動，今天的買賣單可能不會送出。請到 GitHub Actions 或元大 App 確認。')
     return {'state': 'watcher_missing', 'waited': int(clock() - started)}
 
