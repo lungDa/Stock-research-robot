@@ -68,10 +68,11 @@ def parse_tpex(payload, day):
     return None if parsed is None else parsed[0]
 
 
-def parse_tpex_rows(payload, day):
+def parse_tpex_rows(payload, day, codes=CODE):
     """({code: close}, {code: name}, [codes listed without a close]) for
     ``day``, or None when TPEx reports no session that day. Every table used
-    must carry the requested date when it states one."""
+    must carry the requested date when it states one. ``codes``: which ids count
+    (default: four-digit stocks, as the year-end yield needs)."""
     if not isinstance(payload, dict) or str(payload.get('stat', '')).lower() != 'ok':
         raise ValueError('Invalid TPEx closing report')
     if trading_date(payload.get('date')) != day.isoformat():
@@ -101,7 +102,7 @@ def parse_tpex_rows(payload, day):
             if not isinstance(raw, list) or len(raw) != len(fields):
                 raise ValueError('Invalid TPEx closing row')
             code = str(raw[at]).strip()
-            if not CODE.fullmatch(code):
+            if not codes.fullmatch(code):
                 continue
             value = numeric(raw[close_at])
             if value is None or value <= 0:

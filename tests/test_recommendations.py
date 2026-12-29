@@ -655,3 +655,22 @@ def test_evening_builds_early_from_the_dated_twse_report(monkeypatch, capsys):
     assert r['status']=='sent' and built and built[0]<datetime(2026,11,10,19,20,tzinfo=TAIPEI)
     assert clock['top10_sent']==datetime(2026,11,10,19,30,tzinfo=TAIPEI)   # still held to the slot
     assert "'dated_coverage': {'TW': 1.0}" in capsys.readouterr().out
+
+
+def test_early_ready_counts_codes_the_dated_report_lists_without_a_trade():
+    """2026-12-29 19:30: TPEx listed 28 of ~1,022 codes without a trade, so even a full dated
+    report covered 97.3% and the early build never started (push 19:34). Listed without a
+    close is an answer for that day: it counts, a code missing from the report does not."""
+    import jobs.recommend as j
+    from datetime import date
+    target = date(2026, 11, 10)
+    universe = {'TW': {'2330'}, 'TWO': {f'{6000 + i}' for i in range(100)}}
+    tw = {'2330': {'date': '2026-11-10', 'close': 5.0}, '_meta': {'complete': True}}
+    codes = sorted(universe['TWO'])
+    two = _dated(codes[:96], source='TPEX_DAILY_QUOTES')
+    seen = {}
+    assert not j._snapshots_complete({'TW': tw, 'TWO': two}, target, universe, seen) and seen == {'TWO': 0.96}
+    two['_meta']['dated_no_close'] = codes[96:99]          # 3 listed without a trade, 1 absent
+    assert j._snapshots_complete({'TW': tw, 'TWO': two}, target, universe, seen) and seen == {'TWO': 0.99}
+    two['_meta']['dated_no_close'] = codes[96:97]           # 97%: still waits
+    assert not j._snapshots_complete({'TW': tw, 'TWO': two}, target, universe)
