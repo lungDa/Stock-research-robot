@@ -202,7 +202,7 @@ def run():
         waiting={(s,d) for s in ordered if s not in cooling for d in plan
                  if expected.get(d) and cached.get(keys[(s,d)]) and (s,d) not in queued
                  and not _has((cached.get(keys[(s,d)]) or {}).get('data'),expected[d])}
-        # A month that timed out goes once more to the end of this run's queue (the request
+        # A month that timed out goes once more into this run's queue, after the real gaps (the request
         # limit still applies): 2026-12-30 one ReadTimeout left its symbol failed and pending.
         queue=list(work);again={};retried=set()
         for item in queue:
