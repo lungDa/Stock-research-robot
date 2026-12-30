@@ -173,9 +173,24 @@ def run():
         for item in sorted(work,key=lambda item:(item[0],item[2],plan.index(item[4]))):
             item[1]=turns[(item[0],item[3])]=turns.get((item[0],item[3]),-1)+1
         work=[tuple(item) for item in work]
-        work.sort(key=lambda item:(item[0],item[3] not in watched,item[1],item[2]))
+        # Rank 3 is ordinary expiry (current month hourly, older months weekly). When the month
+        # already holds its expected last session, that is a routine re-check, never missing
+        # data, so it neither counts as pending nor keeps the run partial.
+        def routine(item):
+            rank,_,_,symbol,first=item
+            want=expected.get(first)
+            return rank==3 and (want is None or _has((cached.get(keys[(symbol,first)]) or {}).get('data'),want))
+        # Within rank 3, a month still missing its expected session goes before a routine
+        # re-check (2026-12-30 18:20: 9 of 16 requests went to rank 3, 3 gaps left pending).
+        # A re-check overdue by twice its expiry is not deferred, so it cannot starve.
+        def deferred(item):
+            if not routine(item):return False
+            record=cached.get(keys[(item[3],item[4])]) or {}
+            ttl=3600 if item[4]==plan[0] else 7*86400
+            return now-record.get('at',0)<2*ttl
+        work.sort(key=lambda item:(item[0],deferred(item),item[3] not in watched,item[1],item[2]))
         counts={'network':0,'cache_hits':0,'repaired':0,'still_missing':0,'verified_empty':0,'failed':0}
-        attempted=0;by_rank={};done=set();unresolved=set();failed=set();failed_reasons={}
+        attempted=0;by_rank={};done=set();unresolved=set();failed=set();failed_reasons={};repaired_by_rank={}
         rebuild={s for s in ordered if state(s).get('rebuild')}   # left over from earlier runs
         queued={(item[3],item[4]) for item in work}
         # Gaps that are not work this run: a month fetched after the close
@@ -222,12 +237,14 @@ def run():
                 # no trade, late publish): it waits for ordinary expiry.
                 counts['still_missing']+=1;unresolved.add(item)
             else:
-                if want and not _has(report.get('previous'),want):counts['repaired']+=1
+                if want and not _has(report.get('previous'),want):
+                    counts['repaired']+=1;repaired_by_rank[rank]=repaired_by_rank.get(rank,0)+1
                 done.add(item)
             put('history:cursor',{'cursor':(cursor+position+1)%len(symbols)})
-        rebuilt=0;outcomes={}
+        rebuilt=0;outcomes={};rebuild_unattempted=0
         for symbol in sorted(rebuild,key=lambda s:(s not in watched,s)):
-            if late(REBUILD_EXTRA):break   # the persisted flag lets the next run resume
+            if late(REBUILD_EXTRA):   # the persisted flag lets the next run resume
+                rebuild_unattempted+=1;continue
             outcome=_rebuild(symbol);outcomes[outcome]=outcomes.get(outcome,0)+1
             if outcome=='rebuilt':rebuilt+=1
             if outcome in ('rebuilt','up_to_date','quote_behind','no_quote',None):
@@ -241,13 +258,6 @@ def run():
             if old.get('state')!=label and symbol not in cooling:
                 put('history:state:'+symbol,{**old,'state':label,'next_attempt':old.get('next_attempt',0) if symbol in failed else 0})
         left=[item for item in work if item not in done and item not in unresolved]
-        # Rank 3 is ordinary expiry (current month hourly, older months weekly). When the month
-        # already holds its expected last session, that is a routine re-check, never missing
-        # data, so it neither counts as pending nor keeps the run partial.
-        def routine(item):
-            rank,_,_,symbol,first=item
-            want=expected.get(first)
-            return rank==3 and (want is None or _has((cached.get(keys[(symbol,first)]) or {}).get('data'),want))
         pending=sum(1 for item in left if not routine(item))
         routine_due=len(left)-pending
         finished=not (pending or failed or cooling or rebuild_pending or unresolved or waiting)
@@ -258,6 +268,10 @@ def run():
                 'cooling_symbols':len(cooling),'rebuilt':rebuilt,'rebuild_pending':rebuild_pending,**counts,
                 'by_priority':{str(k):v for k,v in sorted(by_rank.items())},
                 **({'failed_reasons':dict(sorted(failed_reasons.items()))} if failed_reasons else {}),
+                'repaired_by_priority':{str(k):v for k,v in sorted(repaired_by_rank.items())},
+                'pending_by_priority':{str(r):sum(1 for item in left if item[0]==r and not routine(item))
+                                       for r in sorted({item[0] for item in left if not routine(item)})},
+                'rebuild_unattempted':rebuild_unattempted,
                 'latest_session':latest.isoformat() if latest else None}
         return _save(result)
 
