@@ -322,6 +322,9 @@ class Executor(ReconciliationMixin, SettlementMixin):
         problem = ledger.manifest_problem()
         if not problem and not ledger.live_intents():
             self.flush_notices()
+            # Idle passes do not renew the lease: give it back, so an order confirmed later in this
+            # run takes a new one instead of failing with lease_lost.
+            self.release()
             return
         self.hold_lease()
         if problem:  # A row was deleted or put back: trust nothing, send nothing, tell the owner once a day.
