@@ -311,3 +311,21 @@ def test_an_expired_month_still_missing_its_session_stays_pending_when_not_reach
     result = job.run()
     assert result['attempted'] == 0 and result['pending'] == 1 and result['routine_due'] == 0
     assert result['state'] == 'partial'
+
+
+def test_a_real_gap_in_rank_3_is_fetched_before_routine_rechecks(monkeypatch):
+    """12-30 18:20 Daily: 16 requests, 9 on rank 3 re-checks, 3 real gaps left pending."""
+    from datetime import timedelta
+    now, today, plan, want, served, calls, rebuilt, seed = _setup(monkeypatch, '9987.TW')
+    gap_day = (plan[0] - timedelta(days=1)).isoformat()   # last day of last month
+    monkeypatch.setattr(job, 'expected_last_rows', lambda plan_, latest, read: {plan[1]: gap_day})
+    monkeypatch.setattr(job, 'published_at', lambda day: now - 30 * 86400)
+    seed(plan[0], [plan[0].isoformat()], now - 2 * 3600)   # complete, past its 1 h expiry: routine
+    seed(plan[1], [plan[1].isoformat()], now - 8 * 86400)  # fetched after the close, lacks gap_day, expired
+    for first in plan[2:]:
+        seed(first, [first.isoformat()], now)
+    served[f'{plan[1]:%Y%m}'] = [plan[1].isoformat(), gap_day]
+    monkeypatch.setattr(job, 'MAX_REQUESTS', 1)
+    result = job.run()
+    assert calls == [f'{plan[1]:%Y%m}']
+    assert result['repaired'] == 1 and result['pending'] == 0 and result['routine_due'] == 1

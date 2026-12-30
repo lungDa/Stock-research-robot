@@ -173,7 +173,14 @@ def run():
         for item in sorted(work,key=lambda item:(item[0],item[2],plan.index(item[4]))):
             item[1]=turns[(item[0],item[3])]=turns.get((item[0],item[3]),-1)+1
         work=[tuple(item) for item in work]
-        work.sort(key=lambda item:(item[0],item[3] not in watched,item[1],item[2]))
+        # Within rank 3, a month still missing its expected session goes before a routine
+        # re-check of a complete month: 2026-12-30 18:20 spent 9 of 16 requests on rank 3
+        # (none repaired) and left 3 real gaps pending.
+        def gap_first(item):
+            rank,_,_,symbol,first=item
+            want=expected.get(first)
+            return rank==3 and (want is None or _has((cached.get(keys[(symbol,first)]) or {}).get('data'),want))
+        work.sort(key=lambda item:(item[0],gap_first(item),item[3] not in watched,item[1],item[2]))
         counts={'network':0,'cache_hits':0,'repaired':0,'still_missing':0,'verified_empty':0,'failed':0}
         attempted=0;by_rank={};done=set();unresolved=set();failed=set();failed_reasons={}
         rebuild={s for s in ordered if state(s).get('rebuild')}   # left over from earlier runs
