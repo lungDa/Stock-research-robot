@@ -320,7 +320,7 @@ def test_a_real_gap_in_rank_3_is_fetched_before_routine_rechecks(monkeypatch):
     gap_day = (plan[0] - timedelta(days=1)).isoformat()   # last day of last month
     monkeypatch.setattr(job, 'expected_last_rows', lambda plan_, latest, read: {plan[1]: gap_day})
     monkeypatch.setattr(job, 'published_at', lambda day: now - 30 * 86400)
-    seed(plan[0], [plan[0].isoformat()], now - 2 * 3600)   # complete, past its 1 h expiry: routine
+    seed(plan[0], [plan[0].isoformat()], now - 5400)       # complete, past its 1 h expiry: routine
     seed(plan[1], [plan[1].isoformat()], now - 8 * 86400)  # fetched after the close, lacks gap_day, expired
     for first in plan[2:]:
         seed(first, [first.isoformat()], now)
@@ -329,3 +329,22 @@ def test_a_real_gap_in_rank_3_is_fetched_before_routine_rechecks(monkeypatch):
     result = job.run()
     assert calls == [f'{plan[1]:%Y%m}']
     assert result['repaired'] == 1 and result['pending'] == 0 and result['routine_due'] == 1
+    assert result['repaired_by_priority'] == {'3': 1} and result['pending_by_priority'] == {}
+    assert result['rebuild_unattempted'] == 0
+
+
+def test_a_routine_recheck_overdue_twice_its_expiry_is_not_starved_by_gaps(monkeypatch):
+    from datetime import timedelta
+    now, today, plan, want, served, calls, rebuilt, seed = _setup(monkeypatch, '9986.TW')
+    gap_day = (plan[0] - timedelta(days=1)).isoformat()
+    monkeypatch.setattr(job, 'expected_last_rows', lambda plan_, latest, read: {plan[1]: gap_day})
+    monkeypatch.setattr(job, 'published_at', lambda day: now - 30 * 86400)
+    seed(plan[0], [plan[0].isoformat()], now - 3 * 3600)   # routine, 3 h old: past twice its 1 h expiry
+    seed(plan[1], [plan[1].isoformat()], now - 8 * 86400)  # a real gap
+    for first in plan[2:]:
+        seed(first, [first.isoformat()], now)
+    served[f'{plan[0]:%Y%m}'] = [plan[0].isoformat()]
+    monkeypatch.setattr(job, 'MAX_REQUESTS', 1)
+    result = job.run()
+    assert calls == [f'{plan[0]:%Y%m}']                     # ordinary order again
+    assert result['pending'] == 1 and result['pending_by_priority'] == {'3': 1}
