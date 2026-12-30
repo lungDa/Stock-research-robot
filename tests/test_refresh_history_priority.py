@@ -371,3 +371,16 @@ def test_one_timeout_is_retried_once_in_the_same_run(monkeypatch):
     served[f'{plan[0]:%Y%m}:timeouts'] = 2
     result = job.run()
     assert result['failed'] == 1 and result['failed_reasons'] == {'ReadTimeout': 1}
+
+
+def test_a_timeout_retry_that_never_gets_its_turn_keeps_the_cooldown_and_fails(monkeypatch):
+    from app.db import get
+    now, today, plan, want, served, calls, rebuilt, seed = _setup(monkeypatch, '9983.TW')
+    for first in plan[1:]:
+        seed(first, [first.isoformat()], now)
+    served[f'{plan[0]:%Y%m}:timeouts'] = 1
+    monkeypatch.setattr(job, 'MAX_REQUESTS', 1)
+    result = job.run()
+    assert calls == [f'{plan[0]:%Y%m}'] and result['timeout_retries'] == 0
+    assert result['failed'] == 1 and result['failed_reasons'] == {'ReadTimeout': 1}
+    assert get(f'official:month:TW:9983:{plan[0]:%Y%m}:failure')['until'] > now

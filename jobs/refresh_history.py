@@ -204,12 +204,17 @@ def run():
                  and not _has((cached.get(keys[(s,d)]) or {}).get('data'),expected[d])}
         # A month that timed out goes once more to the end of this run's queue (the request
         # limit still applies): 2026-12-30 one ReadTimeout left its symbol failed and pending.
-        queue=list(work);again=set()
+        queue=list(work);again={};retried=set()
         for item in queue:
             rank,turn,position,symbol,first=item
             # Leave room for the quote rebuilds below within the step's 65 s.
             if attempted>=MAX_REQUESTS or late():break
             if symbol in failed:continue
+            if item in again:
+                # The source cache marks the key as failing for 5 minutes; only this one retry,
+                # made now that the request limit allows it, goes past that.
+                put(keys[(symbol,first)]+':failure',{'until':0})
+                retried.add(item);counts['timeout_retries']+=1
             code,market=symbol.rsplit('.',1)
             want=expected.get(first)
             # A lagging month must be fetched again even inside its TTL:
@@ -227,17 +232,15 @@ def run():
                 rows=month(code,market,first,today,min_fetched_at=floor,report=report)
             except Exception as exc:
                 if type(exc).__name__ in TRANSIENT and item not in again:
-                    again.add(item);queue.append(item);counts['timeout_retries']+=1
-                    # The source cache marks the key as failing for 5 minutes; this one retry
-                    # in the same run is the only exception.
-                    put(keys[(symbol,first)]+':failure',{'until':0})
+                    again[item]=type(exc).__name__;queue.append(item)
+                    put('history:cursor',{'cursor':(cursor+position+1)%len(symbols)})
                     continue
                 counts['failed']+=1;failed.add(symbol)
                 # Exception class only: messages may carry source text.
                 failed_reasons[type(exc).__name__]=failed_reasons.get(type(exc).__name__,0)+1
                 states['history:state:'+symbol]={**state(symbol),'next_attempt':now+300}
                 put('history:state:'+symbol,states['history:state:'+symbol])
-                put('history:cursor',{'cursor':(cursor+position+1)%len(symbols)})
+                if item not in again:put('history:cursor',{'cursor':(cursor+position+1)%len(symbols)})
                 continue
             if report.get('source')=='network':
                 counts['network']+=1
@@ -252,7 +255,14 @@ def run():
                 if want and not _has(report.get('previous'),want):
                     counts['repaired']+=1;repaired_by_rank[rank]=repaired_by_rank.get(rank,0)+1
                 done.add(item)
-            put('history:cursor',{'cursor':(cursor+position+1)%len(symbols)})
+            if item not in again:put('history:cursor',{'cursor':(cursor+position+1)%len(symbols)})
+        for item in again:
+            if item in retried or item[3] in failed:continue
+            # The retry never got its turn (request or time limit): failed, as without a retry.
+            symbol=item[3];counts['failed']+=1;failed.add(symbol)
+            failed_reasons[again[item]]=failed_reasons.get(again[item],0)+1
+            states['history:state:'+symbol]={**state(symbol),'next_attempt':now+300}
+            put('history:state:'+symbol,states['history:state:'+symbol])
         rebuilt=0;outcomes={};rebuild_unattempted=0
         for symbol in sorted(rebuild,key=lambda s:(s not in watched,s)):
             if late(REBUILD_EXTRA):   # the persisted flag lets the next run resume
