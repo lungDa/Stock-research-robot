@@ -146,9 +146,11 @@ def _closure_moves(events, dates):
             current = date.fromisoformat(day)
             for _ in range(7):
                 current += timedelta(days=1)
-                if current.isoformat() in dates:
-                    target = current.isoformat();break
-                if current.isoformat() not in UNSCHEDULED_CLOSURES and current.weekday() < 5:break
+                closed = current.isoformat() in UNSCHEDULED_CLOSURES or current.weekday() >= 5
+                if current.isoformat() in dates and not closed:
+                    target = current.isoformat()
+                if current.isoformat() in dates or not closed:
+                    break   # first open weekday; a row on a closed day is suspect, so no move
             if target is not None:
                 if target in events or target in out:
                     raise ValueError('同日公司行動來源衝突，未重複套用係數')

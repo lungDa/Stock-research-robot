@@ -234,3 +234,17 @@ def test_before_close_rejects_same_day_and_after_close_accepts_verified_daily_ba
     after=before.replace(minute=30)
     assert status({'date':'2026-11-19'},before,read)['state']=='outdated'
     assert status({'date':'2026-11-19'},after,read)['state']=='current'
+
+
+def test_attach_verifies_a_dividend_dated_on_a_typhoon_closure():
+    # 2024-07-24/25 closed (Typhoon Gaemi): the ex-dividend takes effect on 07-26.
+    days=[d for d in (date(2024,6,3)+timedelta(days=i) for i in range(70))
+          if d.weekday()<5 and d.isoformat() not in ('2024-07-24','2024-07-25')]
+    prices=[{'date':d.isoformat(),'close':100. if d<date(2024,7,26) else 96.,'volume':1000.} for d in days]
+    source=feeds(prices)
+    source['TaiwanStockDividendResult']['events']=[{'date':'2024-07-25','before':100,'after':96}]
+    data={'symbol':'1308.TW','date':prices[-1]['date'],'price':96.,'history':prices}
+    result=attach(data,action_reader(source,'1308.TW'))
+    assert result['adjustment_status']=='verified'
+    assert result['adjustment_events'][0]['date']=='2024-07-26' and result['adjustment_events'][0]['moved_from']=='2024-07-25'
+    assert [r['adjusted_close'] for r in result['adjusted_history']]==pytest.approx([96.]*len(prices))

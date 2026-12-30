@@ -315,6 +315,13 @@ def test_event_on_a_typhoon_closure_moves_to_the_next_session_only_when_verified
     gap = [r for r in rows if r['date'] != '2024-07-26']
     with pytest.raises(EventMismatch):
         adjust(gap, feeds([event]), '1308.TW')
+    # A row on a closed day is suspect: the event is not moved onto it.
+    odd = rows[:2] + [{'date': '2024-07-25', 'close': 48.5}] + rows[2:]
+    with pytest.raises(EventMismatch):
+        adjust(odd, feeds([{**event, 'date': '2024-07-24'}]), '1308.TW')
+    # Events on both closure days would land on one session: a conflict.
+    with pytest.raises(ValueError, match='衝突'):
+        adjust(rows, feeds([{**event, 'date': '2024-07-24'}, event]), '1308.TW')
     # A second event already on the target session is a conflict, never applied twice.
     with pytest.raises(ValueError, match='衝突'):
         adjust(rows, feeds([event, {**event, 'date': '2024-07-26', 'before': 50, 'after': 49}]), '1308.TW')
