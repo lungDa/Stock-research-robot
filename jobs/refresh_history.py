@@ -118,6 +118,9 @@ def _rebuild(symbol):
     return 'not_rebuilt'
 
 
+TRANSIENT={'ReadTimeout','ConnectTimeout','Timeout','TimeoutError','ConnectionError','ChunkedEncodingError'}
+
+
 def _has(rows, day):
     return any(isinstance(r,dict) and r.get('date')==day for r in (rows or []))
 
@@ -189,7 +192,7 @@ def run():
             ttl=3600 if item[4]==plan[0] else 7*86400
             return now-record.get('at',0)<2*ttl
         work.sort(key=lambda item:(item[0],deferred(item),item[3] not in watched,item[1],item[2]))
-        counts={'network':0,'cache_hits':0,'repaired':0,'still_missing':0,'verified_empty':0,'failed':0}
+        counts={'network':0,'cache_hits':0,'repaired':0,'still_missing':0,'verified_empty':0,'failed':0,'timeout_retries':0}
         attempted=0;by_rank={};done=set();unresolved=set();failed=set();failed_reasons={};repaired_by_rank={}
         rebuild={s for s in ordered if state(s).get('rebuild')}   # left over from earlier runs
         queued={(item[3],item[4]) for item in work}
@@ -199,7 +202,10 @@ def run():
         waiting={(s,d) for s in ordered if s not in cooling for d in plan
                  if expected.get(d) and cached.get(keys[(s,d)]) and (s,d) not in queued
                  and not _has((cached.get(keys[(s,d)]) or {}).get('data'),expected[d])}
-        for item in work:
+        # A month that timed out goes once more to the end of this run's queue (the request
+        # limit still applies): 2026-12-30 one ReadTimeout left its symbol failed and pending.
+        queue=list(work);again=set()
+        for item in queue:
             rank,turn,position,symbol,first=item
             # Leave room for the quote rebuilds below within the step's 65 s.
             if attempted>=MAX_REQUESTS or late():break
@@ -220,6 +226,12 @@ def run():
             try:
                 rows=month(code,market,first,today,min_fetched_at=floor,report=report)
             except Exception as exc:
+                if type(exc).__name__ in TRANSIENT and item not in again:
+                    again.add(item);queue.append(item);counts['timeout_retries']+=1
+                    # The source cache marks the key as failing for 5 minutes; this one retry
+                    # in the same run is the only exception.
+                    put(keys[(symbol,first)]+':failure',{'until':0})
+                    continue
                 counts['failed']+=1;failed.add(symbol)
                 # Exception class only: messages may carry source text.
                 failed_reasons[type(exc).__name__]=failed_reasons.get(type(exc).__name__,0)+1

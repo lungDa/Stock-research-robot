@@ -119,6 +119,10 @@ def _setup(monkeypatch, symbol, want_for_current=True):
         calls.append(key)
         if served.get(key) == 'fail':
             raise RuntimeError('source down')
+        if served.get(key + ':timeouts', 0) > 0:
+            import requests
+            served[key + ':timeouts'] -= 1
+            raise requests.ReadTimeout('slow')
         roc = lambda iso: f"{int(iso[:4]) - 1911}/{iso[5:7]}/{iso[8:]}"
         return {'stat': 'OK', 'fields': ['日期', '成交股數', '收盤價'],
                 'data': [[roc(d), '1,000', '10.00'] for d in served.get(key, [])]}
@@ -348,3 +352,22 @@ def test_a_routine_recheck_overdue_twice_its_expiry_is_not_starved_by_gaps(monke
     result = job.run()
     assert calls == [f'{plan[0]:%Y%m}']                     # ordinary order again
     assert result['pending'] == 1 and result['pending_by_priority'] == {'3': 1}
+
+
+def test_one_timeout_is_retried_once_in_the_same_run(monkeypatch):
+    now, today, plan, want, served, calls, rebuilt, seed = _setup(monkeypatch, '9985.TW')
+    for first in plan[1:]:
+        seed(first, [first.isoformat()], now)
+    served[f'{plan[0]:%Y%m}'] = [want]
+    served[f'{plan[0]:%Y%m}:timeouts'] = 1
+    result = job.run()
+    assert calls == [f'{plan[0]:%Y%m}'] * 2
+    assert result['failed'] == 0 and result['timeout_retries'] == 1 and result['pending'] == 0
+    # Twice in a row: failed, as before.
+    now, today, plan, want, served, calls, rebuilt, seed = _setup(monkeypatch, '9984.TW')
+    for first in plan[1:]:
+        seed(first, [first.isoformat()], now)
+    served[f'{plan[0]:%Y%m}'] = [want]
+    served[f'{plan[0]:%Y%m}:timeouts'] = 2
+    result = job.run()
+    assert result['failed'] == 1 and result['failed_reasons'] == {'ReadTimeout': 1}
