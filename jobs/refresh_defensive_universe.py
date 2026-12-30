@@ -62,10 +62,13 @@ def run(now=None):
         turn = (stored.get('turn', 0) + 1) % 3
         double = bool(turn == 0 and len(due) >= BACKLOG)
         extra = due[1][1] if double else None
+        # A contract failure still waiting is not picked up as a new symbol when the lap wraps.
+        skip = {s for s in (retry, extra) if s} | {s for s, e in retries.items()
+                                                    if e.get('rules') == RULES and not is_due(e)}
         retried = {s for s in (retry, extra) if s}
-        fresh = [symbol for symbol in symbols if symbol > last and symbol not in retried]
+        fresh = [symbol for symbol in symbols if symbol > last and symbol not in skip]
         if not fresh:
-            fresh = [symbol for symbol in symbols if symbol not in retried]
+            fresh = [symbol for symbol in symbols if symbol not in skip]
         # New symbol first, unless the last run starved one side with a budget stop (which ends
         # the call there): then that side goes first. A run with no budget left at all keeps the
         # order, so neither side can be starved for good.
@@ -74,6 +77,8 @@ def run(now=None):
             batch = [retry, extra]
         else:
             batch = ([retry] if retry_first else []) + fresh[:1 if retry else 2] + ([retry] if retry and not retry_first else [])
+        if not batch:
+            return {'state': 'idle', 'universe': len(symbols), 'retry_queue': len(retries)}
         result = refresh_defensive_history.run(batch)
         statuses = result.get('symbols', {})
         advanced = []
@@ -111,6 +116,8 @@ def run(now=None):
         if changed:
             put(RETRY, {'symbols': retries, 'checked_at': now.isoformat(), 'turn': turn,
                         **({'first': first} if first != 'fresh' else {})})
+        # retried / retried_extra name the symbols put in the batch; whether each got a request
+        # is in batch.symbols (a budget stop can end the call before the second one).
         waiting = sum(1 for entry in retries.values() if entry.get('rules') == RULES)
         return {'state': result['state'], 'universe': len(symbols), 'batch': result,
                 'advanced': len(advanced), 'retried': retry, **({'retried_extra': extra} if extra else {}),

@@ -383,3 +383,24 @@ def test_contract_failure_waits_for_new_rules_or_a_week_and_backlog_gets_two_ret
     out = universe.run(later)
     assert len(batches[-1]) == 2 and out['retried_extra'] and all(s in ('1300.TW', '1301.TW', '1304.TW', '1310.TW', '1311.TW')
                                                                    for s in batches[-1])
+
+
+def test_a_waiting_contract_failure_is_not_taken_as_a_new_symbol_when_the_lap_wraps(monkeypatch):
+    from datetime import datetime
+    from app.db import get, put
+    from app.services.freshness import TAIPEI
+    from jobs import refresh_defensive_universe as universe
+
+    now = datetime(2026, 12, 30, 8, tzinfo=TAIPEI)
+    _universe(now, ['1300.TW', '1301.TW', '1302.TW'])
+    put(universe.CURSOR, {'last_symbol': '1302.TW'})    # lap wraps to the first symbol
+    put(universe.RETRY, {'symbols': {'1300.TW': {'since': 1.0, 'tried': now.timestamp() - 3600,
+                                                 'rules': universe.RULES}}})
+    batches = []
+    def refresh(batch):
+        batches.append(batch)
+        return {'state': 'finished', 'symbols': {s: {'state': 'updated'} for s in batch}}
+    monkeypatch.setattr(universe.refresh_defensive_history, 'run', refresh)
+    universe.run(now)
+    assert batches[-1] == ['1301.TW', '1302.TW']
+    assert get(universe.RETRY)['symbols']['1300.TW']['rules'] == universe.RULES
