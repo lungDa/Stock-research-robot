@@ -384,3 +384,22 @@ def test_a_timeout_retry_that_never_gets_its_turn_keeps_the_cooldown_and_fails(m
     assert calls == [f'{plan[0]:%Y%m}'] and result['timeout_retries'] == 0
     assert result['failed'] == 1 and result['failed_reasons'] == {'ReadTimeout': 1}
     assert get(f'official:month:TW:9983:{plan[0]:%Y%m}:failure')['until'] > now
+
+
+def test_a_timeout_retry_goes_before_deferred_routine_rechecks(monkeypatch):
+    from datetime import timedelta
+    now, today, plan, want, served, calls, rebuilt, seed = _setup(monkeypatch, '9982.TW')
+    gap_day = (plan[0] - timedelta(days=1)).isoformat()
+    monkeypatch.setattr(job, 'expected_last_rows', lambda plan_, latest, read: {plan[1]: gap_day})
+    monkeypatch.setattr(job, 'published_at', lambda day: now - 30 * 86400)
+    seed(plan[0], [plan[0].isoformat()], now - 5400)       # routine, deferred
+    seed(plan[1], [plan[1].isoformat()], now - 8 * 86400)  # a real gap
+    for first in plan[2:]:
+        seed(first, [first.isoformat()], now)
+    served[f'{plan[1]:%Y%m}'] = [plan[1].isoformat(), gap_day]
+    served[f'{plan[1]:%Y%m}:timeouts'] = 1
+    served[f'{plan[0]:%Y%m}'] = [plan[0].isoformat()]
+    monkeypatch.setattr(job, 'MAX_REQUESTS', 2)
+    result = job.run()
+    assert calls == [f'{plan[1]:%Y%m}'] * 2          # the retry, not the routine re-check
+    assert result['repaired'] == 1 and result['failed'] == 0 and result['pending'] == 0

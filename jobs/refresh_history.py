@@ -232,7 +232,11 @@ def run():
                 rows=month(code,market,first,today,min_fetched_at=floor,report=report)
             except Exception as exc:
                 if type(exc).__name__ in TRANSIENT and item not in again:
-                    again[item]=type(exc).__name__;queue.append(item)
+                    again[item]=type(exc).__name__
+                    # After the real gaps, before the deferred routine re-checks.
+                    here=queue.index(item)
+                    at=next((j for j in range(here+1,len(queue)) if deferred(queue[j])),len(queue))
+                    queue.insert(at,item)
                     put('history:cursor',{'cursor':(cursor+position+1)%len(symbols)})
                     continue
                 counts['failed']+=1;failed.add(symbol)
