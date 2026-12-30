@@ -12,6 +12,11 @@ STEPS = [
     "coverage_diagnostic", "annual", "us_prices", "paid",
 ]
 STEP_TIMEOUT = max(15, int(os.getenv("REFRESH_STEP_TIMEOUT_SECONDS", "65")))
+# History holds its lease for SECONDS + REBUILD_EXTRA (+30) and checks the clock itself, so its
+# subprocess limit follows those budgets instead of the shared 65 s.
+HISTORY_STEP_TIMEOUT = max(STEP_TIMEOUT, int(float(os.getenv("HISTORY_SECONDS", "24"))
+                                             + float(os.getenv("HISTORY_REBUILD_EXTRA", "15"))) + 45)
+STEP_TIMEOUTS = {"cash_dividends": 90, "history": HISTORY_STEP_TIMEOUT}
 
 
 # Source-side conditions that keep existing data and retry on a later run.
@@ -107,7 +112,7 @@ def run():
             try:
                 proc = subprocess.run(
                     [sys.executable, "-m", "jobs.refresh_step", name],
-                    capture_output=True, text=True, timeout=(90 if name == 'cash_dividends' else STEP_TIMEOUT),
+                    capture_output=True, text=True, timeout=STEP_TIMEOUTS.get(name, STEP_TIMEOUT),
                     check=False,
                 )
                 if proc.stdout:
@@ -135,7 +140,7 @@ def run():
                     except (ValueError, IndexError):
                         entry = {"state": "failed", "reason": "missing structured result"}
             except subprocess.TimeoutExpired:
-                entry = {"state": "timeout", "timeout_seconds": (90 if name == 'cash_dividends' else STEP_TIMEOUT)}
+                entry = {"state": "timeout", "timeout_seconds": STEP_TIMEOUTS.get(name, STEP_TIMEOUT)}
                 print(f"TIMEOUT {name} after {entry['timeout_seconds']}s", flush=True)
             except Exception as exc:
                 entry = {"state": "failed", "reason": type(exc).__name__}

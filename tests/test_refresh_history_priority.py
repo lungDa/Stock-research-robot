@@ -200,6 +200,9 @@ def test_partial_failure_still_rebuilds_fetched_months_and_stays_partial(monkeyp
     served[f'{plan[1]:%Y%m}'] = 'fail'
     result = job.run()   # four missing months: first ok, second fails
     assert result['network'] == 1 and result['failed'] == 1
+    # Counted by exception class only, adding up to failed.
+    assert sum(result['failed_reasons'].values()) == result['failed'] and all(
+        name.isidentifier() for name in result['failed_reasons'])
     assert rebuilt == ['9993.TW'] and result['state'] == 'partial'
     assert get('history:state:9993.TW')['state'] == 'partial'
 

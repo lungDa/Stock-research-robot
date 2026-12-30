@@ -50,11 +50,19 @@ def valid_calendar(row, year):
     return True
 
 
+# Weekdays the exchanges closed without a scheduled holiday (typhoons). The TWSE holiday
+# schedule only lists planned closures. Each date was checked against the TPEx month page
+# (afterTrading/tradingStock, 6488, 2024-07 and 2024-10): no session on these days, while
+# the days around them traded. Bloomberg reported TWSE closed on 2024-07-24 and 07-25 as well.
+UNSCHEDULED_CLOSURES = frozenset({'2024-07-24', '2024-07-25', '2024-10-02', '2024-10-03', '2024-10-31'})
+
+
 def session(day, read):
     overrides = read('recommendations:session_overrides', {})
     if day.isoformat() in overrides:
         value = overrides[day.isoformat()]
         return value if type(value) is bool else None
+    if day.isoformat() in UNSCHEDULED_CLOSURES:return False
     row = read('recommendations:calendar:' + str(day.year), {})
     if not valid_calendar(row, day.year):return None
     return str(day) in row['opened'] or (day.weekday() < 5 and str(day) not in row['closed'])

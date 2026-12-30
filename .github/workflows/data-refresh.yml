@@ -40,6 +40,12 @@ jobs:
         run: python -c "import os; assert os.environ.get('DATABASE_URL','').startswith(('postgres','postgresql')), 'Set PostgreSQL DATABASE_URL secret'"
       - name: Replenish in bounded independent batches
         timeout-minutes: 22
+        env:
+          # History only (read by jobs.refresh_history): 6 requests / 24 s fetched 3 a run and
+          # left 3 pending (2026-12-29/30). The history subprocess limit follows these (120 s).
+          HISTORY_MAX_REQUESTS: '10'
+          HISTORY_SECONDS: '45'
+          HISTORY_REBUILD_EXTRA: '30'
         run: |
           python -m jobs.maintenance_guard
           python -m jobs.refresh_data
