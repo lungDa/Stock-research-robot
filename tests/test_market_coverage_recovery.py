@@ -347,6 +347,7 @@ def test_real_dated_tpex_path_into_collect(monkeypatch, no_live_tpex_dated_repor
     snaps = recommend.ranking_snapshots(DAY)
     assert snaps['TWO']['6488']['close'] == 500 and snaps['TWO']['7402']['close'] == 68.3
     assert snaps['TWO']['5556']['close'] == 12.0
+    assert snaps['TWO']['_meta']['dated_no_close'] == ['5555']   # Listed, no trade: an answer.
     items, stats = collect(['6488.TWO', '7402.TWO', '5555.TWO', '5556.TWO', '8069.TWO'], snaps, DAY, 'public', time.monotonic() + 10)
     assert stats['snapshot_quotes'] == 3
     assert stats['missing_price_reasons'] == {'TWO:no_close_on_target': 1, 'TWO:absent_from_snapshot': 1}
@@ -414,3 +415,26 @@ def test_daily_history_keeps_the_listed_years_ratio():
     day = daily_history({}, summary, '2026-12-22')['days'][-1]
     assert day['coverage_ratio_listed_years'] == 0.985
     assert day['markets']['TW']['coverage_ratio_listed_years'] == 0.987
+
+
+def test_dated_tpex_report_keeps_otc_etfs_but_year_end_parse_stays_stocks_only(monkeypatch, no_live_tpex_dated_report):
+    """2026-12-29: the dated TPEx report dropped every OTC ETF (four-digit ids only), so its
+    share of the ranking universe (which lists 00-funds) stayed ~86% and the early build
+    never started. The dated report now takes the same ids as the universe."""
+    from app.providers import year_end_close as yc
+    payload = tpex_report(DAY, [('6488', '532.00'), ('00679B', '26.25'), ('006201', '20.10'), ('7402', '68.30')])
+    monkeypatch.setattr(yc, '_get_json', lambda url, params, session=None: payload)
+    snap = no_live_tpex_dated_report(DAY)
+    assert {'6488', '00679B', '006201', '7402'} <= set(snap)
+    closes, _, _ = yc.parse_tpex_rows(payload, DAY)
+    assert '00679B' not in closes and '6488' in closes
+
+
+def test_only_a_no_trade_dash_counts_as_no_close_in_the_dated_report(monkeypatch, no_live_tpex_dated_report):
+    """A garbled close is neither a price nor an answer: it must not count toward readiness."""
+    from app.providers import year_end_close as yc
+    payload = tpex_report(DAY, [('6488', '532.00'), ('7402', '---'), ('8069', 'N/A'), ('00679B', '0.00')])
+    monkeypatch.setattr(yc, '_get_json', lambda url, params, session=None: payload)
+    meta = no_live_tpex_dated_report(DAY)['_meta']
+    assert set(meta['no_close']) == {'7402'} and meta['malformed_close'] == 2
+    assert set(yc.parse_tpex_rows(payload, DAY)[2]) == {'7402', '8069'}   # Year-end view unchanged.

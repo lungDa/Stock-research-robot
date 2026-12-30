@@ -238,12 +238,19 @@ def dated_tpex_snapshot(day):
     later run can still fill it (the failure cooldown is 5 minutes)."""
     from app.providers.year_end_close import TPEX_URL, _get_json, parse_tpex_rows
     def load():
-        parsed=parse_tpex_rows(_get_json(TPEX_URL,{'date':day.strftime('%Y/%m/%d'),'id':'','response':'json'}),day)
+        # Same ids as the ranking universe (jobs/refresh_universe: stocks and 00-funds) and the
+        # TWSE dated report: with four-digit stocks only, TPEx ETFs were never covered, so the
+        # dated share stayed ~86% and the early build could not start (2026-12-29 19:30).
+        parsed=parse_tpex_rows(_get_json(TPEX_URL,{'date':day.strftime('%Y/%m/%d'),'id':'','response':'json'}),day,
+                               codes=re.compile(r'\d{4}|00\d{3,4}[A-Z]?'),split_malformed=True)
         if parsed is None:
             raise ValueError('TPEx dated report has no session rows yet')
-        closes,names,no_close=parsed
+        # Only a no-trade dash is a no-close answer; any other unusable close is neither a price
+        # nor an answer, so it never counts toward early readiness.
+        closes,names,no_close,malformed=parsed
         out={code:{'date':day.isoformat(),'close':close,'name':names.get(code,code)} for code,close in closes.items()}
-        out['_meta']={'complete':False,'source':'TPEX_DAILY_QUOTES','no_close':{code:day.isoformat() for code in no_close}}
+        out['_meta']={'complete':False,'source':'TPEX_DAILY_QUOTES','no_close':{code:day.isoformat() for code in no_close},
+                      **({'malformed_close':len(malformed)} if malformed else {})}
         return out
     return cached('dated_tpex_snapshot:'+day.isoformat(),86400,load)
 

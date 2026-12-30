@@ -68,10 +68,13 @@ def parse_tpex(payload, day):
     return None if parsed is None else parsed[0]
 
 
-def parse_tpex_rows(payload, day):
+def parse_tpex_rows(payload, day, codes=CODE, split_malformed=False):
     """({code: close}, {code: name}, [codes listed without a close]) for
     ``day``, or None when TPEx reports no session that day. Every table used
-    must carry the requested date when it states one."""
+    must carry the requested date when it states one. ``codes``: which ids count
+    (default: four-digit stocks, as the year-end yield needs). ``split_malformed``: return a
+    fourth item, the codes whose close is neither a price nor a no-trade dash ('---'), which
+    then stay out of the no-close list."""
     if not isinstance(payload, dict) or str(payload.get('stat', '')).lower() != 'ok':
         raise ValueError('Invalid TPEx closing report')
     if trading_date(payload.get('date')) != day.isoformat():
@@ -86,7 +89,7 @@ def parse_tpex_rows(payload, day):
         if main[0].get('totalCount') in (0, '0'):
             return None
         raise ValueError('TPEx closing table without rows')
-    out, names, no_close = {}, {}, []
+    out, names, no_close, malformed = {}, {}, [], []
     for table in tables:
         if table.get('title') not in TPEX_TABLES or not table.get('data'):
             continue
@@ -101,11 +104,14 @@ def parse_tpex_rows(payload, day):
             if not isinstance(raw, list) or len(raw) != len(fields):
                 raise ValueError('Invalid TPEx closing row')
             code = str(raw[at]).strip()
-            if not CODE.fullmatch(code):
+            if not codes.fullmatch(code):
                 continue
             value = numeric(raw[close_at])
             if value is None or value <= 0:
-                no_close.append(code)
+                if split_malformed and not re.fullmatch(r'-{1,3}', str(raw[close_at]).strip()):
+                    malformed.append(code)
+                else:
+                    no_close.append(code)
                 continue
             if code in out and out[code] != value:
                 raise ValueError('Conflicting TPEx closing rows')
@@ -114,7 +120,8 @@ def parse_tpex_rows(payload, day):
                 names[code] = str(raw[name_at]).strip()
     if not out:
         raise ValueError('No usable TPEx closing prices')
-    return out, names, sorted(set(no_close) - set(out))
+    result = out, names, sorted(set(no_close) - set(out))
+    return (*result, sorted(set(malformed) - set(out))) if split_malformed else result
 
 
 def fetch_day(market, day, session=None):

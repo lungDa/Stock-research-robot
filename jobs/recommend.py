@@ -245,7 +245,10 @@ def ranking_snapshots(target):
                 # the report alone, never on rows merged in from a cache or a cut-short primary.
                 source={**date_rows(backup,target),**date_rows(quotes,target),
                         '_meta':{**backup.get('_meta',{}),'complete':False,
-                                 'dated_codes':sorted(date_rows(backup,target))}}
+                                 'dated_codes':sorted(date_rows(backup,target)),
+                                 # Listed in the report with no trade that day: answered, no price.
+                                 'dated_no_close':sorted(code for code,day in ((backup.get('_meta') or {}).get('no_close') or {}).items()
+                                                         if day==str(target))}}
                 quotes=merge_date_snapshot(quotes,source,target)
                 if quotes:put(key,quotes)
             except Exception as exc:
@@ -572,7 +575,10 @@ def _snapshots_complete(snapshots,target,universe=None,seen=None):
         dated=set(meta.get('dated_codes') or ())
         if not codes or meta.get('source') not in DATED_SOURCES or not dated:
             ready=False;continue
-        share=len(codes & dated & set(rows))/len(codes)
+        # A code the dated report lists without a trade that day is accounted for: it cannot
+        # get a close later that evening (TPEx lists ~3% so; 2026-12-29 share stayed below 98%).
+        answered=(dated & set(rows)) | set(meta.get('dated_no_close') or ())
+        share=len(codes & answered)/len(codes)
         if seen is not None:seen[m]=round(share,4)
         ready=ready and share>=EARLY_DATED_COVERAGE
     return ready
