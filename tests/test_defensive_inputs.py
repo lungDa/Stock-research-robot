@@ -284,3 +284,55 @@ def test_a_symbol_that_spent_requests_before_the_cap_had_its_turn(monkeypatch):
     assert batches[-1] == ['1215.TW', '1213.TW'] and get(universe.RETRY)['first'] == 'retry'
     universe.run(now)
     assert batches[-1][0] == '1213.TW' and 'first' not in get(universe.RETRY)
+
+
+def test_event_on_a_typhoon_closure_moves_to_the_next_session_only_when_verified():
+    import pytest
+    from app.providers.corporate_actions import EventMismatch, adjust, FEEDS
+    def feeds(events, start='2024-07-22', end='2024-07-29'):
+        ok = {'status': 'ok', 'coverage_windows': [{'start': start, 'end': end}], 'events': []}
+        out = {f: dict(ok) for f in FEEDS}
+        out['TaiwanStockDividendResult'] = {**ok, 'events': events}
+        return out
+    # 2024-07-24/25 closed (Typhoon Gaemi); 07-26 the next session.
+    rows = [{'date': d, 'close': c} for d, c in
+            [('2024-07-22', 50.0), ('2024-07-23', 50.0), ('2024-07-26', 48.5), ('2024-07-29', 48.0)]]
+    event = {'date': '2024-07-25', 'before': 50, 'after': 48, 'feed': 'TaiwanStockDividendResult'}
+    adjusted, events = adjust(rows, feeds([event]), '1308.TW')
+    assert events[0]['date'] == '2024-07-26' and events[0]['moved_from'] == '2024-07-25'
+    factors = [r['adjustment_factor'] for r in adjusted]
+    assert factors[:2] == [pytest.approx(.96)] * 2 and factors[2:] == [1, 1]
+    # The previous-close check still runs after the move.
+    with pytest.raises(EventMismatch) as info:
+        adjust(rows, feeds([{**event, 'before': 52}]), '1308.TW')
+    assert info.value.detail['check'] == 'previous_close_mismatch'
+    # A missing day that is not a verified closure still fails closed.
+    plain = [{'date': d, 'close': 50.0} for d in ('2026-07-01', '2026-07-03')]
+    with pytest.raises(EventMismatch) as info:
+        adjust(plain, feeds([{**event, 'date': '2026-07-02'}], '2026-07-01', '2026-07-03'), '1308.TW')
+    assert info.value.detail['check'] == 'event_day_missing'
+    # A trading weekday between the closure and the next row (a gap in the rows) does not move.
+    gap = [r for r in rows if r['date'] != '2024-07-26']
+    with pytest.raises(EventMismatch):
+        adjust(gap, feeds([event]), '1308.TW')
+    # A row on a closed day is suspect: the event is not moved onto it.
+    odd = rows[:2] + [{'date': '2024-07-25', 'close': 48.5}] + rows[2:]
+    with pytest.raises(EventMismatch):
+        adjust(odd, feeds([{**event, 'date': '2024-07-24'}]), '1308.TW')
+    # Events on both closure days would land on one session: a conflict.
+    with pytest.raises(ValueError, match='衝突'):
+        adjust(rows, feeds([{**event, 'date': '2024-07-24'}, event]), '1308.TW')
+    # A second event already on the target session is a conflict, never applied twice.
+    with pytest.raises(ValueError, match='衝突'):
+        adjust(rows, feeds([event, {**event, 'date': '2024-07-26', 'before': 50, 'after': 49}]), '1308.TW')
+
+
+def test_verified_typhoon_closures_are_not_sessions():
+    from datetime import date
+    from app.services.trading_calendar import session
+    row = {'year': 2024, 'closed': [], 'opened': []}
+    read = lambda key, default=None: row if key == 'recommendations:calendar:2024' else default
+    assert session(date(2024, 7, 25), read) is False and session(date(2024, 7, 26), read) is True
+    overrides = {'2024-07-25': True}
+    read2 = lambda key, default=None: overrides if key == 'recommendations:session_overrides' else read(key, default)
+    assert session(date(2024, 7, 25), read2) is True   # an explicit override still wins

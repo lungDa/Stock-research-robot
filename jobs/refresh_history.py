@@ -175,7 +175,7 @@ def run():
         work=[tuple(item) for item in work]
         work.sort(key=lambda item:(item[0],item[3] not in watched,item[1],item[2]))
         counts={'network':0,'cache_hits':0,'repaired':0,'still_missing':0,'verified_empty':0,'failed':0}
-        attempted=0;by_rank={};done=set();unresolved=set();failed=set()
+        attempted=0;by_rank={};done=set();unresolved=set();failed=set();failed_reasons={}
         rebuild={s for s in ordered if state(s).get('rebuild')}   # left over from earlier runs
         queued={(item[3],item[4]) for item in work}
         # Gaps that are not work this run: a month fetched after the close
@@ -204,8 +204,10 @@ def run():
                 put('history:state:'+symbol,states['history:state:'+symbol])
             try:
                 rows=month(code,market,first,today,min_fetched_at=floor,report=report)
-            except Exception:
+            except Exception as exc:
                 counts['failed']+=1;failed.add(symbol)
+                # Exception class only: messages may carry source text.
+                failed_reasons[type(exc).__name__]=failed_reasons.get(type(exc).__name__,0)+1
                 states['history:state:'+symbol]={**state(symbol),'next_attempt':now+300}
                 put('history:state:'+symbol,states['history:state:'+symbol])
                 put('history:cursor',{'cursor':(cursor+position+1)%len(symbols)})
@@ -255,6 +257,7 @@ def run():
                 'rebuild_outcomes':outcomes,
                 'cooling_symbols':len(cooling),'rebuilt':rebuilt,'rebuild_pending':rebuild_pending,**counts,
                 'by_priority':{str(k):v for k,v in sorted(by_rank.items())},
+                **({'failed_reasons':dict(sorted(failed_reasons.items()))} if failed_reasons else {}),
                 'latest_session':latest.isoformat() if latest else None}
         return _save(result)
 

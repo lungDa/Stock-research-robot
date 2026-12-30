@@ -368,7 +368,9 @@ def run(symbols):
                                    'total_feeds':len(states)}
                 continue
             put(key, history)
-            results[symbol] = {'state':'updated','coverage':history['coverage']}
+            moved = sum(1 for event in history.get('adjustment_events') or () if event.get('moved_from'))
+            results[symbol] = {'state':'updated','coverage':history['coverage'],
+                               **({'closure_moved_events': moved} if moved else {})}
         return {'state':'finished' if len(results)==len(symbols) and all(
                     row['state'] in ('cached','updated') for row in results.values()) else 'partial',
                 'as_of':str(end),'symbols':results}

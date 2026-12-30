@@ -52,3 +52,18 @@ def test_summary_exception_does_not_interrupt_later_steps():
     assert result["state"] == "partial"
     assert result["steps"]["tw_financials"]["state"] == "partial"
     assert result["steps"]["paid"]["state"] == "finished"
+
+
+def test_history_subprocess_limit_follows_its_own_budgets(monkeypatch):
+    import importlib
+    monkeypatch.setenv("HISTORY_SECONDS", "45")
+    monkeypatch.setenv("HISTORY_REBUILD_EXTRA", "30")
+    monkeypatch.delenv("REFRESH_STEP_TIMEOUT_SECONDS", raising=False)
+    try:
+        module = importlib.reload(refresh_data)
+        assert module.STEP_TIMEOUTS["history"] == 120          # lease 105 s + margin
+        assert module.STEP_TIMEOUTS["cash_dividends"] == 90
+        assert module.STEP_TIMEOUTS.get("fundamentals", module.STEP_TIMEOUT) == 65
+    finally:
+        monkeypatch.undo()
+        importlib.reload(refresh_data)

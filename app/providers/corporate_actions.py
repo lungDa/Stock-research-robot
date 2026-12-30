@@ -131,6 +131,35 @@ class EventMismatch(ValueError):
                        **({'gap_bps': gap_bps} if gap_bps is not None else {})}
 
 
+def _closure_moves(events, dates):
+    """An event dated on a verified unscheduled closure (typhoon) takes effect on the next
+    session. Only that case moves: the original day has no row, it is in UNSCHEDULED_CLOSURES,
+    every day up to the next row is such a closure or a weekend, and the row is at most 7 days
+    later. The factor applies to the same rows either way (those before the event); the
+    previous-close check below still runs. Anything else stays where it is and fails closed."""
+    from datetime import timedelta
+    from app.services.trading_calendar import UNSCHEDULED_CLOSURES
+    out = {}
+    for day, event in sorted(events.items()):
+        if day not in dates and day in UNSCHEDULED_CLOSURES:
+            target = None
+            current = date.fromisoformat(day)
+            for _ in range(7):
+                current += timedelta(days=1)
+                closed = current.isoformat() in UNSCHEDULED_CLOSURES or current.weekday() >= 5
+                if current.isoformat() in dates and not closed:
+                    target = current.isoformat()
+                if current.isoformat() in dates or not closed:
+                    break   # first open weekday; a row on a closed day is suspect, so no move
+            if target is not None:
+                if target in events or target in out:
+                    raise ValueError('同日公司行動來源衝突，未重複套用係數')
+                event = {**event, 'date': target, 'moved_from': day}
+                day = target
+        out[day] = event
+    return out
+
+
 def adjust(rows, feeds, symbol):
     """Reject incomplete coverage, conflicts and unmatched pre-event closes."""
     rows = sorted(rows, key=lambda r:r['date'])
@@ -157,6 +186,7 @@ def adjust(rows, feeds, symbol):
                     raise ValueError('同日公司行動來源衝突，未重複套用係數')
                 continue
             events[day] = {**event,'before':before,'after':after,'factor':factor}
+    events = _closure_moves(events, {r['date'] for r in rows})
     for day, event in events.items():
         index = next((i for i,r in enumerate(rows) if r['date'] == day),None)
         if not index:   # 0 cannot happen (events are after the first row); kept fail-closed.
