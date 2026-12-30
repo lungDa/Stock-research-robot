@@ -336,3 +336,50 @@ def test_verified_typhoon_closures_are_not_sessions():
     overrides = {'2024-07-25': True}
     read2 = lambda key, default=None: overrides if key == 'recommendations:session_overrides' else read(key, default)
     assert session(date(2024, 7, 25), read2) is True   # an explicit override still wins
+
+
+def test_contract_failure_waits_for_new_rules_or_a_week_and_backlog_gets_two_retry_runs(monkeypatch):
+    from datetime import datetime, timedelta
+    from app.db import get, put
+    from app.services.freshness import TAIPEI
+    from jobs import refresh_defensive_universe as universe
+
+    now = datetime(2026, 12, 30, 8, tzinfo=TAIPEI)
+    symbols = [f'{1300 + i}.TW' for i in range(12)]
+    _universe(now, symbols)
+    put(universe.CURSOR, {'last_symbol': '1305.TW'})
+    old = now.timestamp() - 86400
+    # 1300: contract failure under the current rules; 1301: under older rules; 1302-1304: transient.
+    put(universe.RETRY, {'symbols': {
+        '1300.TW': {'since': old, 'tried': old, 'rules': universe.RULES},
+        '1301.TW': {'since': old, 'tried': old - 1, 'rules': 'older'},
+        '1302.TW': {'since': old, 'tried': old},
+        '1303.TW': {'since': old, 'tried': old + 1},
+        '1304.TW': {'since': old, 'tried': old + 2}}})
+    batches, outcome = [], {}
+
+    def refresh(batch):
+        batches.append(batch)
+        return {'state': 'partial', 'symbols': {
+            s: ({'state': 'failed', 'error_code': 'contract'} if outcome.get(s) == 'contract'
+                else {'state': outcome.get(s, 'updated')}) for s in batch}}
+
+    monkeypatch.setattr(universe.refresh_defensive_history, 'run', refresh)
+    outcome['1301.TW'] = 'contract'
+    out = universe.run(now)                     # turn 1: one new + the oldest due retry
+    assert batches[-1] == ['1306.TW', '1301.TW'] and out['retry_due'] == 4   # 1300 waits
+    assert get(universe.RETRY)['symbols']['1301.TW']['rules'] == universe.RULES
+    universe.run(now + timedelta(minutes=1))   # turn 2
+    assert batches[-1] == ['1307.TW', '1302.TW']
+    out = universe.run(now + timedelta(minutes=2))   # turn 0 with 2 due: below the backlog
+    assert batches[-1] == ['1308.TW', '1303.TW'] and 'retried_extra' not in out
+    assert out['contract_waiting'] == 2 and out['retry_queue'] == 3
+    # A week later the contract failures are due again; with 4 due, turn 0 spends both slots.
+    later = now + timedelta(days=8)
+    _universe(later, symbols)
+    put(universe.RETRY, {**get(universe.RETRY), 'symbols': {
+        **get(universe.RETRY)['symbols'], '1310.TW': {'since': old, 'tried': old},
+        '1311.TW': {'since': old, 'tried': old}}, 'turn': 2})
+    out = universe.run(later)
+    assert len(batches[-1]) == 2 and out['retried_extra'] and all(s in ('1300.TW', '1301.TW', '1304.TW', '1310.TW', '1311.TW')
+                                                                   for s in batches[-1])
