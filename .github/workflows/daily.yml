@@ -14,9 +14,10 @@ concurrency:
 jobs:
   scan:
     runs-on: ubuntu-latest
-    # Backfill steps are best-effort (continue-on-error) with 19 minutes of
+    # Backfill steps are best-effort (continue-on-error) with 21 minutes of
     # combined ceilings; keep room for install (4) and the scan step (3).
-    timeout-minutes: 29
+    # A ceiling only: the job took 11.4 minutes on 2026-12-29.
+    timeout-minutes: 31
     env:
       DATABASE_URL: ${{ github.ref == 'refs/heads/main' && secrets.DATABASE_URL || '' }}
       PRODUCTION_DB_REQUIRED: 'true'
