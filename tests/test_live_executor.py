@@ -1917,3 +1917,46 @@ def test_waiting_day_without_orders_needs_no_settlement_run():
     broker.band = {'limit_up': 1100.0, 'limit_down': 950.0}
     run(make(broker), at(DAY1, 9, 0, 5))
     assert ledger.get_intent('i' * 20).state == 'active' and lx.needs_settle(DAY1) is False
+
+
+def test_order_confirmed_after_an_idle_stretch_is_sent_by_the_same_run():
+    """2026-12-30: the only live order ended at 08:41, the next one was confirmed at 09:48. The
+    unused lease had run out, and every pass failed with lease_lost until the run gave up."""
+    from app.db import Lease, Session
+    arm(**ODD10)
+    broker = Broker()
+    ex = make(broker)
+    run(ex, at(DAY1, 8, 45))  # Takes the lease.
+    assert ex._owner_token
+    assert ledger.request_cancel('i' * 20, OWNER) == 'cancelled'
+    run(ex, at(DAY1, 8, 46))  # Nothing live: idle.
+    with Session.begin() as s:  # More than LEASE_SECONDS later.
+        s.query(Lease).delete()
+    assert ledger.create_intent(KEY, 'n' * 20, OWNER, intent(**ODD10), now=1_765_000_100)
+    run(ex, at(DAY1, 9, 48))
+    assert len(broker.sent) == 1 and ledger.get_intent('n' * 20).state == 'active'
+
+
+def test_failed_idle_release_is_retried_on_the_next_pass(monkeypatch):
+    from app import db
+    arm(**ODD10)
+    broker = Broker()
+    ex = make(broker)
+    run(ex, at(DAY1, 8, 45))
+    assert ledger.request_cancel('i' * 20, OWNER) == 'cancelled'
+    real, calls = db.release_lease, []
+
+    def flaky(key, owner):
+        calls.append(owner)
+        real(key, owner)
+        if len(calls) == 1:
+            raise RuntimeError('connection lost after commit')
+    monkeypatch.setattr(db, 'release_lease', flaky)
+    with pytest.raises(RuntimeError):
+        run(ex, at(DAY1, 8, 46))
+    run(ex, at(DAY1, 8, 46, 5))
+    assert ex._owner_token is None and len(calls) == 2
+    other = make(broker)
+    other.hold_lease()  # Free for another executor.
+    with pytest.raises(lx.Halt):
+        ex.hold_lease()
