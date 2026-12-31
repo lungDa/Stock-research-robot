@@ -2,7 +2,7 @@
 
 FinMind's user_info endpoint (the same one its official client uses for api_usage and
 api_usage_limit) returns ``user_count`` (requests counted so far) and ``api_request_limit``.
-Our own budget is a self-imposed daily cap (source_slot('finmind', 100)). One sample per run,
+Our own budget is a self-imposed daily cap (app.services.finmind_budget.DAILY). One sample per run,
 kept for 60 samples, so the two can be compared before any cap is changed.
 
 Prints one ``FINMIND_QUOTA`` JSON line with numbers only (public logs): never the token.
@@ -15,7 +15,7 @@ import time
 URL = 'https://api.web.finmindtrade.com/v2/user_info'
 KEY = 'finmind:quota:history'
 KEEP = 60
-OWN_CAP = 100
+from app.services.finmind_budget import DAILY as OWN_CAP  # noqa: E402
 
 
 def sample(fetch, own_used, now):

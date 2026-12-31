@@ -35,7 +35,7 @@ def test_loops_until_no_progress_and_reserves_source_caps(monkeypatch):
                                         'last_state': 'limited'}
     assert summary['annual']['batches'] == 2 and summary['annual']['stopped'] == 'no_requests'
     env = runner.calls[0][1]
-    assert env['BACKGROUND_SOURCE_CAPS'] == 'mopsfin=36,finmind=70'
+    assert env['BACKGROUND_SOURCE_CAPS'] == 'mopsfin=36,finmind=240'
     assert env['MOPS_MARKET_BATCH'] == '1'
 
 

@@ -224,7 +224,7 @@ def lookup(code, now=None):
     return oi.Reference(code, kind, close, target), data
 
 
-FINMIND_DAILY_CAP = 100  # Shared daily FinMind budget; background jobs stop at a lower cap.
+from app.services.finmind_budget import DAILY as FINMIND_DAILY_CAP  # noqa: E402  (shared daily budget)
 
 
 def _price(value):
@@ -315,7 +315,8 @@ def year_range(code, until, market='TW'):
         cached = get(key)
         if _usable(cached):
             return cached
-        if not reserve_budget('finmind:' + local_now().date().isoformat(), FINMIND_DAILY_CAP):
+        from app.services.finmind_budget import hourly_slot
+        if not hourly_slot() or not reserve_budget('finmind:' + local_now().date().isoformat(), FINMIND_DAILY_CAP):
             result = _range_result(code, 'budget')
         else:
             result = _fetch_year_range(code, start, until, token)

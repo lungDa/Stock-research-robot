@@ -10,6 +10,7 @@ from app.providers.us_daily import parse
 from app.services.accounts import member_users
 from app.services.watchlist import watched_symbols
 from app.services.freshness import local_now
+from app.services.finmind_budget import DAILY as FINMIND_DAILY
 
 
 def run():
@@ -41,7 +42,7 @@ def _run():
         put('usdaily:cursor',{'value':(i+1)%len(symbols)})
         state=get('usdaily:state:'+symbol,{})
         if now<state.get('next_attempt',0):continue
-        if not source_slot('finmind',100):break
+        if not source_slot('finmind',FINMIND_DAILY):break
         put('usdaily:state:'+symbol,{'next_attempt':now+86400})
         try:
             count+=1
