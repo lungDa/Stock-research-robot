@@ -113,6 +113,8 @@ def check(url, *, readiness=False, sleep=time.sleep, stats=None):
         raise RuntimeError('Render readiness JSON did not confirm database=ok')
     if stats is not None and type(payload.get('database_ms')) is int and 0 <= payload['database_ms'] < 600000:
         stats['database_ms'] = payload['database_ms']
+    if stats is not None and type(payload.get('rss_mb')) is int and 0 <= payload['rss_mb'] < 100000:
+        stats['rss_mb'] = payload['rss_mb']   # Render process memory, for scripts/stability_report.py
     endpoint = '/ready' if readiness else '/health'
     print(f'Confirmed Render {endpoint}: HTTP 200 and status=ok.')
     print(f'Render health response time: {time.monotonic()-started:.2f}s'
@@ -124,7 +126,8 @@ def result_line(ok, stats, elapsed, reason):
     Fixed fields only: no URL, no reply text."""
     return json.dumps({'schema': 1, 'ok': ok, 'attempts': int(stats.get('attempts', 0)),
                        'elapsed_ms': int(elapsed * 1000), 'reason': reason,
-                       **({'database_ms': stats['database_ms']} if 'database_ms' in stats else {})}, sort_keys=True)
+                       **({'database_ms': stats['database_ms']} if 'database_ms' in stats else {}),
+                       **({'rss_mb': stats['rss_mb']} if 'rss_mb' in stats else {})}, sort_keys=True)
 
 
 def _reason(exc):

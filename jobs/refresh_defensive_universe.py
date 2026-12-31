@@ -124,5 +124,79 @@ def run(now=None):
                 'retry_queue': len(retries), 'retry_due': len(due), 'contract_waiting': waiting}
 
 
+# One batch is two symbols (about 45 s measured 2026-12-31); GitHub starts this workflow about 3
+# times a day instead of 12, so one batch a run capped the backfill at ~6 symbols a day while
+# FinMind budget was left. A run now repeats batches for up to SECONDS. The inner worker allows
+# 60 s a symbol, so a batch starts only with room for two (BATCH_ROOM). The job's other steps
+# take about two minutes; the step and job timeouts in defensive-history.yml leave room.
+SECONDS = 240
+BATCH_ROOM = 2 * refresh_defensive_history.SYMBOL_SECONDS + 10
+MAX_BATCHES = 30   # A hard stop on DB use if every batch were instant (cached symbols).
+# The inner worker holds the 'annual:worker' lease that Daily's and data-refresh's annual,
+# price, EPS and dividend steps also take; they return 'busy' at once and the step still passes.
+# While those usually run (Daily 18:20, data-refresh around 19:50, Taipei) only one batch runs.
+QUIET = ((17, 50), (20, 30))
+_GO_ON = ('finished', 'partial', 'calendar_updated')
+
+
+def run_many(now=None, seconds=SECONDS, clock=None):
+    """Repeat run() until time, budget, a stop state or a batch that did nothing new.
+
+    Selection, retries and persistence stay exactly those of run(); each batch re-reads them.
+    Stops: a state other than finished/partial/calendar_updated (busy, idle, universe or
+    calendar problems, not_configured), any symbol stopped by a budget, a shared cool-down
+    (a cooling symbol in a batch that made no request: going on would only queue more), or
+    MAX_BATCHES."""
+    import time
+    from app.db import budget_used
+    clock = clock or time.monotonic
+    init_db()   # Once, before the first budget read (run() also calls it; that is cheap).
+    deadline = clock() + seconds
+    totals, batches, stop = {}, 0, 'time'
+    last = None
+    def used(day):
+        return budget_used('defensive_history:' + str(day))
+    while batches < MAX_BATCHES:
+        if deadline - clock() < BATCH_ROOM:
+            stop = 'time'
+            break
+        current = now or local_now()
+        if batches and QUIET[0] <= (current.hour, current.minute) < QUIET[1]:
+            stop = 'quiet_hours'
+            break
+        day = current.date()
+        before = used(day)
+        out = run(now)
+        batches += 1
+        last = out
+        after_day = (now or local_now()).date()
+        spent = used(day) - before + (used(after_day) if after_day != day else 0)
+        totals['requests'] = totals.get('requests', 0) + max(spent, 0)
+        symbols = (out.get('batch') or {}).get('symbols') or {}
+        for status in symbols.values():
+            state = status.get('state', 'unknown')
+            totals[state] = totals.get(state, 0) + 1
+        if out.get('state') not in _GO_ON:
+            stop = out.get('state')
+            break
+        if out.get('batch', {}).get('state') not in (None, *_GO_ON):
+            stop = 'batch_' + str(out['batch'].get('state'))
+            break
+        if any(status.get('state') == 'budget' for status in symbols.values()):
+            stop = 'budget'
+            break
+        if spent <= 0 and any(status.get('state') == 'cooldown' for status in symbols.values()):
+            stop = 'cooldown'
+            break
+    else:
+        stop = 'max_batches'
+    summary = {'batches': batches, 'stop': stop, 'counts': totals}
+    if last is not None:
+        for key in ('universe', 'retry_queue', 'retry_due', 'contract_waiting'):
+            if key in last:
+                summary[key] = last[key]
+    return {**(last or {}), 'state': (last or {}).get('state', 'idle'), 'run': summary}
+
+
 if __name__ == '__main__':
-    print(json.dumps(run(), ensure_ascii=False, allow_nan=False))
+    print(json.dumps(run_many(), ensure_ascii=False, allow_nan=False))
