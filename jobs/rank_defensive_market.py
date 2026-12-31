@@ -120,6 +120,9 @@ def run(now=None, progress=None):
             'screened_periods': {str(years): rank_candidates(rows, THRESHOLDS) for years, rows in screened.items()},
         }
         put(SNAPSHOT, result)
+        if result['periods']['1']['combined']['eligible'] > 0:
+            from app.services.factor_archive import DEFENSIVE, keep
+            keep(DEFENSIVE, end, result)
         return result
 
 
