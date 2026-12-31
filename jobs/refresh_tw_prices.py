@@ -11,6 +11,7 @@ from app.services.freshness import local_now
 from app.services.data_queue import requested,source_slot
 from app.services.accounts import member_users
 from app.services.watchlist import watched_symbols
+from app.services.finmind_budget import DAILY as FINMIND_DAILY
 
 
 def run(symbols=None,max_requests=2):
@@ -44,7 +45,7 @@ def run(symbols=None,max_requests=2):
             key='twdaily:state:'+symbol
             if next_cursor is not None:put('twdaily:cursor',{'value':next_cursor})
             if now<get(key,{}).get('next_attempt',0):continue
-            if not source_slot('finmind',100):break
+            if not source_slot('finmind',FINMIND_DAILY):break
             count+=1
             if next_cursor is None:gap_requests+=1
             # Reserve before HTTP. Failures retry in an hour, never per page poll.

@@ -12,6 +12,7 @@ from app.services.accounts import member_users
 from app.services.watchlist import watched_symbols
 from app.services.freshness import local_now
 from app.providers.trailing import sec_period_records,us_trailing,taiwan_trailing,taiwan_eps_four_quarters
+from app.services.finmind_budget import DAILY as FINMIND_DAILY
 PERIOD_SCHEMA=1
 TW_EPS_SCHEMA=1
 
@@ -165,7 +166,7 @@ def _run(symbols=None,max_requests=8,seconds=48,query=False):
         if count>=max_requests or time.monotonic()-started>=seconds:raise StopIteration
         from app.services.data_queue import source_slot
         source='finmind' if url==FINMIND else 'sec'
-        if not source_slot(source,100 if source=='finmind' else 60):
+        if not source_slot(source,FINMIND_DAILY if source=='finmind' else 60):
             skipped_budget+=1
             raise StopIteration
         if time.monotonic()-started>=seconds:raise StopIteration

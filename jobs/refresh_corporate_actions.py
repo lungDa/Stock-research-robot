@@ -24,6 +24,7 @@ from app.services.data_queue import requested, source_slot
 from app.services.accounts import member_users
 from app.services.watchlist import watched_symbols
 from app.providers.date_windows import covers
+from app.services.finmind_budget import DAILY as FINMIND_DAILY
 
 MAX_REQUESTS_CAP = 30
 CERTIFY_HOUR = 18
@@ -97,7 +98,7 @@ def _blocked_reason(count, limit, started, seconds, now):
     # Corporate events may use at most CORPORATE_DAILY_SHARE of the shared
     # 100-request FinMind day, so other backfills keep a floor.
     if not source_slot('finmind_corporate',CORPORATE_DAILY_SHARE):return 'corporate_share'
-    if not source_slot('finmind',100):return 'source_quota'
+    if not source_slot('finmind',FINMIND_DAILY):return 'source_quota'
     return None
 
 

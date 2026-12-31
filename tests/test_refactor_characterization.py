@@ -125,7 +125,7 @@ def corporate(monkeypatch, slots):
 
 # Fixed here on purpose: a change to the corporate share must change this test.
 SHARE = ('finmind_corporate', 40)
-QUOTA = ('finmind', 100)
+QUOTA = ('finmind', 300)   # 2026-12-31: shared daily cap 100 -> 300 (finmind_budget)
 
 
 @pytest.mark.parametrize('denied,reason,expected_calls', [
