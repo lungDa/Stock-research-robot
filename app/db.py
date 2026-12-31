@@ -235,11 +235,14 @@ def get(key,default=None):
     _timed_read(started)
     if state is not None:_remember(state,key,payload)
     return json.loads(payload) if payload is not None else default
-def claim(key,value):
+def claim(key,value,timeout_seconds=None):
     from sqlalchemy.exc import IntegrityError
     _forget([key])
     try:
-        with Session.begin() as s: s.add(Document(key=key,payload=json.dumps(value)))
+        deadline = _deadline(timeout_seconds)
+        with Session.begin() as s:
+            _limit_statements(s, deadline)
+            s.add(Document(key=key,payload=json.dumps(value)))
         return True
     except IntegrityError: return False
 

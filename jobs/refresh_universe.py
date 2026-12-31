@@ -4,7 +4,7 @@ import os
 import re
 import time
 from pathlib import Path
-from app.db import init_db, get, put
+from app.db import init_db, get, put, put_many
 from app.providers.taiwan_official import SourceCooldown, snapshot
 from app.services import source_health
 
@@ -49,15 +49,63 @@ def finmind_backup():
         return {}
 
 
+SAMPLE = 20   # codes listed per difference; the rest are counted
+CODE = re.compile(r'\d{4}|00\d{3,4}[A-Z]?')
+STOCK = re.compile(r'[1-9]\d{3}')   # 00xx are funds, not companies
+CHECK_KEY = 'universe:registry_check'
+
+
+def registry_check(current, registries, baseline):
+    """Reconcile the scan universe with the validated official company registries.
+
+    current: {market: set(codes)} for the markets built this run. registries: {market:
+    (validated registry data, its 'at')}. baseline: {market: codes} from the previous
+    Taipei day. Public company codes only."""
+    out = {}
+    for market, mine in current.items():
+        stocks = {c for c in mine if STOCK.fullmatch(c)}
+        official, at = registries.get(market, ({}, None))
+        entry = {'universe': len(mine), 'stocks': len(stocks), 'registry': len(official),
+                 'registry_age_hours': round((time.time() - at) / 3600, 1) if type(at) in (int, float) else None}
+        if official:
+            extra, missing = sorted(stocks - set(official)), sorted(set(official) - mine)
+            entry.update({'not_in_registry': len(extra), 'not_in_registry_codes': extra[:SAMPLE],
+                          'missing_from_universe': len(missing), 'missing_codes': missing[:SAMPLE]})
+        before = {c for c in (baseline or {}).get(market) or [] if isinstance(c, str) and CODE.fullmatch(c)}
+        if before:
+            added, removed = sorted(mine - before), sorted(before - mine)
+            entry.update({'added': len(added), 'added_codes': added[:SAMPLE],
+                          'removed': len(removed), 'removed_codes': removed[:SAMPLE]})
+        out[market] = entry
+    return out
+
+
+def record_check(current, registries, stored, today):
+    """(result, document): the baseline is the last snapshot of an earlier day, so reruns on
+    the same day keep comparing with yesterday. A market not built this run keeps its codes."""
+    stored = stored if isinstance(stored, dict) else {}
+    if stored.get('date') == today:
+        baseline = stored.get('baseline') or {}
+    else:
+        baseline = stored.get('symbols') or {}
+    result = registry_check(current, registries, baseline)
+    symbols = {**(stored.get('symbols') or {}), **{m: sorted(c) for m, c in current.items()}}
+    return result, {'date': today, 'baseline': baseline, 'symbols': symbols, 'at': time.time(),
+                    'markets': result}
+
+
 def build():
     init_db()
     rows = []
     partial = False
     backup=None
     market_status={}
+    registries={}
     from app.services.market_coverage import registry
     for market in ('TW', 'TWO'):
-        official=registry(get('official:catalog:'+market,{}),market)
+        record=get('official:catalog:'+market,{})
+        official=registry(record,market)
+        registries[market]=(official,record.get('at') if official else None)
         key = 'universe:small:' + market
         prior = get(key)
         ttl = 7 * 86400 if prior and prior.get('complete') else 3600
@@ -128,9 +176,22 @@ def build():
     with temp.open('w',encoding='utf-8',newline='') as f:
         writer=csv.DictWriter(f,fieldnames=['symbol','name']);writer.writeheader();writer.writerows(rows)
     temp.replace(out)
-    put('universe:scope', {'partial':partial, 'count':len(rows), 'market':'TW/TWO',
-                          'updated_at':time.time(),'markets':market_status})
+    scope={'partial':partial, 'count':len(rows), 'market':'TW/TWO',
+           'updated_at':time.time(),'markets':market_status}
+    check=None
+    import json
+    try:   # Diagnostic only: never stops the scan.
+        from app.services.freshness import local_now
+        current={m:{r['symbol'].split('.')[0] for r in rows if r['symbol'].endswith('.'+m)} for m in market_status}
+        check,document=record_check(current,registries,get(CHECK_KEY),str(local_now().date()))
+        put_many({'universe:scope':scope,CHECK_KEY:document})
+        print('UNIVERSE_CHECK '+json.dumps(check,ensure_ascii=False,sort_keys=True),flush=True)
+    except Exception as exc:
+        check=None
+        put('universe:scope',scope)
+        print('UNIVERSE_CHECK '+json.dumps({'error':type(exc).__name__}),flush=True)
     print(f'台股候選母體{len(rows)}檔；部分涵蓋={partial}；美股本階段不主動掃描')
-    return {'state':'partial' if partial else 'finished','market_symbols':len(rows),'market_complete':not partial,'markets':market_status}
+    return {'state':'partial' if partial else 'finished','market_symbols':len(rows),'market_complete':not partial,
+            'markets':market_status,'registry_check':check}
 
 if __name__ == '__main__': build()
