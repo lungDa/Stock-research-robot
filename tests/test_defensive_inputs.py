@@ -404,3 +404,94 @@ def test_a_waiting_contract_failure_is_not_taken_as_a_new_symbol_when_the_lap_wr
     universe.run(now)
     assert batches[-1] == ['1301.TW', '1302.TW']
     assert get(universe.RETRY)['symbols']['1300.TW']['rules'] == universe.RULES
+
+
+MORNING = __import__('datetime').datetime(2026, 12, 31, 10, 0, tzinfo=__import__('zoneinfo').ZoneInfo('Asia/Taipei'))
+
+
+def _many_setup(monkeypatch, outcomes, spent_per_batch=3):
+    from jobs import refresh_defensive_universe as universe
+    import app.db as db
+    calls, used = [], {'n': 0}
+    def fake_run(now=None):
+        calls.append(now)
+        used['n'] += spent_per_batch
+        return outcomes[min(len(calls), len(outcomes)) - 1]
+    monkeypatch.setattr(universe, 'run', fake_run)
+    monkeypatch.setattr(db, 'budget_used', lambda key: used['n'])
+    return universe, calls
+
+
+def _batch(*states, state='partial'):
+    return {'state': state, 'universe': 2001, 'retry_queue': 18, 'retry_due': 18, 'contract_waiting': 2,
+            'batch': {'state': state, 'symbols': {f'{1100 + i}.TW': {'state': s} for i, s in enumerate(states)}}}
+
+
+def test_run_many_repeats_batches_until_the_time_is_used(monkeypatch):
+    universe, calls = _many_setup(monkeypatch, [_batch('updated', 'failed')])
+    ticks = iter(range(0, 10_000, 45))     # Each batch takes 45 s.
+    out = universe.run_many(MORNING, seconds=240, clock=lambda: next(ticks))
+    # Deadline 240; a batch starts only with 130 s left: at 45 and 90, not at 135 (105 left).
+    assert out['run']['stop'] == 'time' and out['run']['batches'] == len(calls) == 2
+    assert out['run']['counts'] == {'requests': 6, 'updated': 2, 'failed': 2}
+    assert out['run']['retry_queue'] == 18
+
+
+def test_run_many_stops_on_budget_busy_and_shared_cooldown(monkeypatch):
+    for outcome, stop in ((_batch('updated', 'budget'), 'budget'), ({'state': 'busy'}, 'busy'),
+                          ({'state': 'idle', 'universe': 3, 'retry_queue': 0}, 'idle')):
+        universe, calls = _many_setup(monkeypatch, [outcome])
+        out = universe.run_many(MORNING, seconds=10_000, clock=lambda: 0)
+        assert out['run']['stop'] == stop and len(calls) == 1
+    universe, calls = _many_setup(monkeypatch, [_batch('cooldown', 'cooldown')], spent_per_batch=0)
+    assert universe.run_many(MORNING, seconds=10_000, clock=lambda: 0)['run']['stop'] == 'cooldown' and len(calls) == 1
+
+
+def test_run_many_keeps_going_over_cached_symbols_but_has_a_hard_cap(monkeypatch):
+    universe, calls = _many_setup(monkeypatch, [_batch('cached', 'cached', state='finished')], spent_per_batch=0)
+    out = universe.run_many(MORNING, seconds=10_000, clock=lambda: 0)
+    assert out['run']['stop'] == 'max_batches' and len(calls) == universe.MAX_BATCHES
+
+
+def test_workflow_gives_the_batches_room():
+    import re
+    from pathlib import Path
+    from jobs import refresh_defensive_universe as universe
+    text = Path('.github/workflows/defensive-history.yml').read_text(encoding='utf-8')
+    job = int(re.search(r'\n    timeout-minutes: (\d+)', text).group(1))
+    step = text.split('jobs.refresh_defensive_universe')[0].rsplit('- name:', 1)[1]
+    step_minutes = int(re.search(r'timeout-minutes: (\d+)', step).group(1))
+    # The last batch starts with BATCH_ROOM left, so the loop ends by SECONDS; 2 min for setup.
+    assert step_minutes * 60 >= universe.SECONDS + 120
+    others = sum(int(x) for x in re.findall(r'\n        timeout-minutes: (\d+)', text)) - step_minutes
+    assert job >= step_minutes + others + 3   # install and the benchmark step have no own timeout
+
+
+def test_run_many_runs_one_batch_while_daily_and_data_refresh_usually_run(monkeypatch):
+    from datetime import timedelta
+    universe, calls = _many_setup(monkeypatch, [_batch('updated', 'updated')])
+    out = universe.run_many(MORNING.replace(hour=18, minute=20), seconds=10_000, clock=lambda: 0)
+    assert out['run']['stop'] == 'quiet_hours' and len(calls) == 1
+    universe, calls = _many_setup(monkeypatch, [_batch('updated', 'updated')])
+    out = universe.run_many(MORNING.replace(hour=20, minute=30), seconds=10_000, clock=lambda: 0)
+    assert out['run']['stop'] == 'max_batches'
+
+
+def test_run_many_counts_requests_on_both_days_across_midnight(monkeypatch):
+    from datetime import timedelta
+    from jobs import refresh_defensive_universe as universe
+    import app.db as db
+    late = MORNING.replace(hour=23, minute=59, second=30)
+    clock = {'now': late}
+    used = {}
+    def fake_run(now=None):
+        used['defensive_history:2026-12-31'] = used.get('defensive_history:2026-12-31', 0) + 1
+        clock['now'] = clock['now'] + timedelta(minutes=1)
+        used['defensive_history:2027-01-01'] = used.get('defensive_history:2027-01-01', 0) + 2
+        return _batch('cooldown', 'updated')
+    monkeypatch.setattr(universe, 'run', fake_run)
+    monkeypatch.setattr(universe, 'local_now', lambda: clock['now'])
+    monkeypatch.setattr(db, 'budget_used', lambda key: used.get(key, 0))
+    ticks = iter([0, 0, 200])
+    out = universe.run_many(seconds=240, clock=lambda: next(ticks))
+    assert out['run']['counts']['requests'] == 3 and out['run']['stop'] == 'time'
