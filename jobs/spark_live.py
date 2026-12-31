@@ -127,6 +127,7 @@ def run(env=None, *, session_factory=ys.SparkSession, clock=time.time, sleep=tim
     started = clock()
     log_dir = tempfile.mkdtemp(prefix='spark-log-')
     failures = []
+    certificate = {}
     session = None
     try:
         with ys.pfx_from_env(env, failures) as pfx:
@@ -136,11 +137,10 @@ def run(env=None, *, session_factory=ys.SparkSession, clock=time.time, sleep=tim
             session = session_factory(settings, log_dir=log_dir, allow_orders=allow)
             result['orders_allowed'] = allow
             result['safety'] = safety(env, read)
+            if production:  # PROD's certificate only; stored with the heartbeats, also when the login fails.
+                result['certificate'], certificate = ys.cert_expiry_docs(pfx, env)
             with session:
                 result['state'] = 'running'
-                certificate = {}
-                if production:  # PROD's certificate only; stored with the first heartbeat (one write).
-                    result['certificate'], certificate = ys.cert_expiry_docs(pfx, env)
                 if executor_factory is None:
                     from app.services.trading_calendar import session as calendar_session
                     from app.trading.live_executor import Executor
@@ -212,7 +212,7 @@ def run(env=None, *, session_factory=ys.SparkSession, clock=time.time, sleep=tim
         result['error'] = type(exc).__name__ if type(exc).__name__ in SAFE_ERRORS else 'exception'
     finally:
         try:
-            write({sl.HEARTBEAT_KEY: {'state': 'stopped', 'at': clock()}})
+            write({sl.HEARTBEAT_KEY: {'state': 'stopped', 'at': clock()}, **certificate})
         except Exception:
             failures.append('heartbeat')
         failures += list(getattr(session, 'cleanup_failures', []) or [])

@@ -57,6 +57,7 @@ DAY_LIMIT_CODES = ("over_orders_per_day", "over_notional_per_day")  # Tomorrow i
 FINAL = frozenset(ledger.FINAL_STATES)
 CANCEL_TRIES = 3               # Per order and run. Cancelling again is harmless; a missed cancel is not.
 NOTICE_RETRY = (0, 15, 30, 60, 120, 300)  # Seconds before the next try of a LINE notice that failed.
+INVENTORY_EVERY = 300          # Seconds between inventory reads for the holding cap.
 NOTICE_PAUSE = 15              # Seconds without any push after a failed one.
 CANCEL_LIMITS = so.POSITION_ONLY   # Cancels add no shares or money; validate() still wants limits.
 LIMIT_SKIP_CODES = DAY_LIMIT_CODES + ("over_shares_per_order", "over_notional_per_order")
@@ -130,6 +131,7 @@ class Executor(ReconciliationMixin, SettlementMixin):
         self.clock = clock                      # () -> aware datetime, for the last pre-send check (tests)
         self.max_holding = max_holding          # The owner's cap on the system's total holding cost.
         self._released = Decimal(0)             # Ended intents' cost no longer in the account (this pass's buy).
+        self._inventory = None                  # (report time, stock rows) for the holding cap.
         self.counters = Counters()
         self._last_report = None
         self._report = None
@@ -351,7 +353,9 @@ class Executor(ReconciliationMixin, SettlementMixin):
             self.refresh(today, monotonic, local)
         self._entry_gate = None  # Decided again at this pass's first buy (after reconciliation).
         window = OPEN <= local.time() < LAST_SEND
-        for row in self.live_rows():  # Re-read after reconciliation: freezes take effect now.
+        # Re-read after reconciliation: freezes take effect now. Cancels first: a query that fails
+        # for another order ends the session, and must not keep an order the owner took back alive.
+        for row in sorted(self.live_rows(), key=lambda r: r.state != "cancel_requested"):
             try:
                 self.act(row, local, today, window)
             except so.OrderRejected as exc:
@@ -519,25 +523,37 @@ class Executor(ReconciliationMixin, SettlementMixin):
         inventory is read only when shares of ended intents, sold in the App since, could decide it."""
         intents, orders = self.verified()
         self._released = Decimal(0)
-        now = total(intents, orders)
+        day = today.isoformat()
+        now = total(intents, orders, day)
         if now + adding <= self.max_holding:
             return None
-        ended = exposure(intents, orders)[1]
+        _, ended, live_shares = exposure(intents, orders, day)
         if ended:
-            store = self.broker.store_summary()
-            rows = store.get("StkStoreList") if isinstance(store, dict) else None
+            rows = self.inventory_rows()
 
             def available(symbol):
-                if not isinstance(rows, list):
+                """The larger of two views, so shares in a resting App sell are not taken as gone:
+                sellable now (less what live intents still have to place) and the whole stock."""
+                if rows is None:
                     return None
                 mine = [i for i in rows if str(i.get("StkCode", "")).strip() == symbol and _int(i.get("TradeKind")) == 0]
-                counts = [_int(i.get("TradingQty")) for i in mine]
-                if any(c is None or c < 0 for c in counts):
+                sellable, stock = ([_int(i.get(name)) for i in mine] for name in ("TradingQty", "StockQty"))
+                if any(c is None or c < 0 for c in sellable + stock):
                     return None
-                return max(0, sum(counts) - self.unplaced_needs(symbol, today.isoformat())[0])
+                return max(0, sum(sellable) - self.unplaced_needs(symbol, day)[0],
+                           sum(stock) - live_shares.get(symbol, 0))
             self._released = released(ended, available)
         now -= self._released
         return now if now + adding > self.max_holding else None
+
+    def inventory_rows(self):
+        """The account's stock rows for the holding cap, read at most every INVENTORY_EVERY seconds
+        (each query can fail and end the session); None when unreadable."""
+        if self._inventory is None or self._last_report - self._inventory[0] >= INVENTORY_EVERY:
+            store = self.broker.store_summary()
+            rows = store.get("StkStoreList") if isinstance(store, dict) else None
+            self._inventory = (self._last_report, rows if isinstance(rows, list) else None)
+        return self._inventory[1]
 
     def sell(self, row, intent, local):
         today = local.date()
@@ -729,7 +745,7 @@ class Executor(ReconciliationMixin, SettlementMixin):
             if self.usage_before(order, today, orders) != sent_usage:
                 return False  # Today's usage of this side changed since it was checked.
             if request.side == "buy":  # The reservation itself is already counted in the total.
-                return total(intents, orders) - self._released <= self.max_holding
+                return total(intents, orders, today.isoformat()) - self._released <= self.max_holding
             # Sell: re-derive what may be sold, and the lowest price, from the same snapshot.
             own = [o for o in orders if o.intent_id == row.id]
             bought, cost, sold = position(own)
@@ -874,13 +890,14 @@ class Executor(ReconciliationMixin, SettlementMixin):
                 state = "not_sent"
             except Exception:
                 state = "unknown"
-            ledger.move_order(order, cancel_state=state)
+            given_up = state in ("not_sent", "unknown") and tries + 1 >= CANCEL_TRIES
+            ledger.move_order(order, cancel_state="gave_up" if given_up else state)
             if state in ("not_sent", "unknown") and tries == 0:  # Said at the first failure, not after the last.
                 word = "沒有送出" if state == "not_sent" else "結果不明"
                 self.notice(row, f"{order.request_id}:cancel_retry",
                             f"{order.symbol} 委託 {order.order_no} 的撤單{word}，現在仍可能成交。系統會再試，"
                             "急的話請直接到元大 App 刪單。")
-            if state == "rejected" or (state != "sent" and tries + 1 >= CANCEL_TRIES):  # The owner has to look now.
+            if state == "rejected" or given_up:  # The owner has to look now.
                 word = {"rejected": "被元大拒絕", "not_sent": "一直沒有送出"}.get(state, "結果不明")
                 self.notice(row, f"{order.request_id}:cancel_{state}",
                             f"{order.symbol} 委託 {order.order_no} 的撤單{word}，可能還會成交，請到元大 App 確認並自行刪單。")

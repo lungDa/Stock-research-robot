@@ -172,8 +172,8 @@ def cancel_reply(owner, intent_id):
         if now().time() >= CANCEL_END:
             return (f'已收到取消，之後不再掛單。但已過撤單截止時間 {CANCEL_END:%H:%M}，今天 {count} 筆委託系統撤不掉，'
                     '可能還會成交，請到元大 App 確認。收盤對帳後用 LINE 通知結果。')
-        if any(o.cancel_state == 'rejected' for _, o in resting):
-            return ('元大已拒絕這筆的撤單，系統不會再試，委託仍可能成交。請現在到元大 App 刪單。之後不再掛單。')
+        if any(o.cancel_state in ('rejected', 'gave_up') for _, o in resting):
+            return ('這筆的撤單已被元大拒絕或試了多次沒有成功，委託仍可能成交。請現在到元大 App 刪單。之後不再掛單。')
         heartbeat = get(spark_live.HEARTBEAT_KEY, {})
         alive = spark_live.watcher_alive(time.time(), heartbeat) and heartbeat.get('orders', True) is not False
     except Exception:
@@ -295,12 +295,13 @@ def _resting_text(owner):
 
 def _holding_text():
     from app.trading import live_ledger as ledger
+    from app.services.freshness import local_now as now
     from app.trading.live_exposure import MAX_HOLDING_COST, total
     try:
         problem, intents, orders = ledger.snapshot()
         if problem:
             raise RuntimeError(problem)
-        return f'總持倉成本（含未成交買單，帳本估算）：{total(intents, orders):,.0f} / 上限 {MAX_HOLDING_COST:,.0f} 元'
+        return f'總持倉成本（含未成交買單，帳本估算）：{total(intents, orders, now().date().isoformat()):,.0f} / 上限 {MAX_HOLDING_COST:,.0f} 元'
     except Exception:
         return '總持倉成本：讀不到'
 

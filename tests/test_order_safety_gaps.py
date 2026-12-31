@@ -79,7 +79,7 @@ def test_unclear_cancel_stops_after_three_tries_and_tells_the_owner():
     ledger.request_cancel(ID, OWNER)
     for minute in range(1, 9):
         run(ex, at(DAY1, 9, minute))
-    assert len(cancels(broker)) == 3
+    assert len(cancels(broker)) == 3 and ledger.orders_for(ID)[0].cancel_state == 'gave_up'
     assert [key.rsplit(':', 1)[1] for _, _, key in notices if 'cancel_' in key] == ['cancel_retry', 'cancel_unknown']
 
 
@@ -286,7 +286,8 @@ def test_slow_line_costs_one_try_per_pause_not_one_per_notice():
 
 
 @pytest.mark.parametrize('change, expected', [
-    (lambda state, o: ledger.move_order(o, cancel_state='rejected'), '元大已拒絕'),
+    (lambda state, o: ledger.move_order(o, cancel_state='rejected'), '被元大拒絕'),
+    (lambda state, o: ledger.move_order(o, cancel_state='gave_up'), '試了多次'),
     (lambda state, o: state.__setitem__('heartbeat', {'orders': False}), '沒有在執行')])
 def test_cancel_reply_never_promises_what_cannot_happen(line, change, expected):
     started()

@@ -32,7 +32,6 @@ from app.trading import order_intents as oi
 router = APIRouter(prefix='/trade')
 SESSION_SECONDS = 600
 CONFIRM_SECONDS = 300
-CONFIRM_LOCK_SECONDS = 20
 PIN_WINDOW = 900
 PIN_FAILURES = 5
 QUOTE_MAX_AGE_DAYS = 5
@@ -765,21 +764,13 @@ async def create_intent(request: Request, authorization: str = Header(default=''
         # ledger); a retried confirmation finds the same row and creates nothing.
         from app.trading import live_ledger
         stored['status'] = 'armed'
-        # One confirmation at a time, and nothing new on this stock since the preview: two cards
-        # opened side by side can no longer both be confirmed without the second one saying so.
-        lock_key = 'trade:confirm-lock:' + digest(owner)
-        lock = acquire_lease(lock_key, CONFIRM_LOCK_SECONDS)
-        if not lock:
-            raise HTTPException(409, '另一筆下單正在確認，請稍後再按一次')
+        # Nothing new on this stock since the preview: of two cards opened side by side, the
+        # second one confirmed is refused and has to be previewed again.
         try:
-            now_open = _same_symbol_open(owner, record['intent'])
-            if now_open is None:
-                raise HTTPException(503, '讀不到現有委託，沒有下單，請稍後再試')
-            if {o['id'] for o in now_open} - set(record.get('seen') or []) - {intent_id[:8]}:
-                raise HTTPException(409, '預覽後又多了同一檔股票的下單，這筆沒有送出。請重新預覽確認')
-            created = live_ledger.create_intent(os.environ['TRADE_SIGNING_KEY'], intent_id, owner, record['intent'])
-        finally:
-            release_lease(lock_key, lock)
+            created = live_ledger.create_intent(os.environ['TRADE_SIGNING_KEY'], intent_id, owner, record['intent'],
+                                                seen=set(record.get('seen') or []))
+        except live_ledger.IntentsChanged:
+            raise HTTPException(409, '預覽後又多了同一檔股票的下單，這筆沒有送出。請重新預覽確認')
         if not created:
             done = _already_armed(intent_id, owner, record)
             if done is None:

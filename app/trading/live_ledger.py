@@ -285,8 +285,16 @@ class _Stale(Exception):
 
 
 # Intents ------------------------------------------------------------------
-def create_intent(key, intent_id, owner, intent, now=None):
-    """Store a signed, armed intent. Returns False when the id already exists."""
+class IntentsChanged(Exception):
+    """create_intent(seen=...): the owner has another live order on this stock not seen before."""
+
+
+def create_intent(key, intent_id, owner, intent, now=None, seen=None):
+    """Store a signed, armed intent. Returns False when the id already exists.
+
+    seen: id prefixes (8 characters) of the live orders on this stock the owner was shown. Any
+    other one raises IntentsChanged. Checked while holding the manifest row, which every keyed
+    write locks, so two cards confirmed at the same moment cannot both pass."""
     created = int(time.time() if now is None else now)
     signature = sign(key, signed_fields(intent_id, owner, intent, created))
     values = dict(id=intent_id, owner=owner, policy=POLICY, payload=canonical(intent), signature=signature,
@@ -296,6 +304,12 @@ def create_intent(key, intent_id, owner, intent, now=None):
     mac = _row_mac("intent", values, INTENT_FIELDS)
     try:
         with Session.begin() as s:
+            if seen is not None and s.get(LiveIntent, intent_id) is None:
+                s.scalars(select(LiveManifest).where(LiveManifest.id == "main").with_for_update()).first()
+                for other in s.scalars(select(LiveIntent).where(LiveIntent.owner == owner,
+                                                                LiveIntent.state.in_(LIVE_STATES))):
+                    if json.loads(other.payload).get("symbol") == intent["symbol"] and other.id[:8] not in seen:
+                        raise IntentsChanged()
             s.add(LiveIntent(**values, updated_at=time.time(), mac=mac))
             s.flush()
             _record(s, "i", intent_id, mac, None)
