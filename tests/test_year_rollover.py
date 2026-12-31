@@ -246,3 +246,16 @@ def test_one_fiscal_year_among_paid_ones_does_not_hold_back_a_paid_window():
     rows['2026'] = {'cash_dividend_per_share': 0.0, 'cash_yield_pct': 0.0, 'yield_basis': PAID_YIELD_BASIS, 'currency': 'TWD'}
     year, value = judged(rows, 'yield_avg', date(2027, 1, 4))
     assert year == 2026 and value == pytest.approx(4.8)
+
+
+@pytest.mark.parametrize('row', [{'cash_dividends_paid': 0.0}, {'cash_dividends_paid': 0.0, 'cash_dividend_per_share': 0.0}])
+def test_a_year_without_any_payment_is_used_at_once(row):
+    for basis in (MOPS_YIELD_BASIS, PAID_YIELD_BASIS):
+        rows = history()
+        if basis == PAID_YIELD_BASIS:
+            for year, old in rows.items():
+                if year != '2024':
+                    old.update(field_sources={}, yield_basis=PAID_YIELD_BASIS)
+        rows['2026'] = {**row, 'currency': 'TWD'}
+        assert judged(rows, 'dividend_streak', date(2027, 3, 1), 10) == (2026, 0)
+        assert judged(rows, 'yield_avg', date(2027, 3, 1)) == (2026, None)

@@ -238,7 +238,9 @@ def latest_annual_year(rows,metric,years,today):
     # extend a fiscal-year window (double count, or a silent change of yield definition).
     # Once the dividend is resolved the year is public, even if its yield cannot be computed yet.
     if metric=='yield_avg' and not _finite(value):value,basis=row.get('cash_dividend_per_share'),'paid'
-    published=_resolved_dividend(row) is not None or (_finite(value) and not (basis=='paid' and fiscal))
+    # A year in which nothing at all was paid is bad news and never waits.
+    nothing_paid=row.get('cash_dividends_paid')==0 or (metric=='dividend_streak' and value==0)
+    published=nothing_paid or _resolved_dividend(row) is not None or (_finite(value) and not (basis=='paid' and fiscal))
     return window_end('dividend' if fiscal else 'financial',today,published)
 
 
