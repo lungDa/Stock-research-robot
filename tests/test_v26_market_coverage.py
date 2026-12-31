@@ -117,8 +117,9 @@ def test_documents_pair_with_their_symbol_across_the_sixteen_boundary(monkeypatc
     import jobs.v26_market_coverage as cov
     from app.db import put
     from app.services.freshness import local_now
+    from jobs.v26_six_factor_coverage import field_ends
     symbols = _seed_universe(40)
-    year = str(local_now().year - 1)
+    year = str(field_ends(local_now().date())['eps'])
     put('financial:official:' + symbols[15], {'rows': {year: {'eps': 2.5}}})
     put('cashflow:official:' + symbols[16], {'rows': {year: {'cash_dividends_paid': 1.0}}})
     monkeypatch.setenv('COVERAGE_BATCH_LIMIT', 'all')
@@ -277,8 +278,9 @@ def test_early_stop_never_replaces_todays_whole_market_point(monkeypatch):
     from app.services.freshness import local_now
     symbols = _seed_universe(40)
     now = time.time()
+    from jobs.v26_six_factor_coverage import field_ends
     put('v27:coverage:rolling_observations', {
-        'year': local_now().year, 'universe_verified': True,
+        'year': local_now().year, 'window': field_ends(local_now().date()), 'universe_verified': True,
         'entries': {s: {'six_known': 1, 'six_expected': 2, 'missing_by_factor': {}, 'at': now,
                         'waiting_since': now} for s in symbols}})
     today = str(local_now().date())
