@@ -289,11 +289,11 @@ class IntentsChanged(Exception):
     """create_intent(seen=...): the owner has another live order on this stock not seen before."""
 
 
-def create_intent(key, intent_id, owner, intent, now=None, seen=None):
+def create_intent(key, intent_id, owner, intent, now=None, seen=None, day=""):
     """Store a signed, armed intent. Returns False when the id already exists.
 
-    seen: id prefixes (8 characters) of the live orders on this stock the owner was shown. Any
-    other one raises IntentsChanged. Checked while holding the manifest row, which every keyed
+    seen: id prefixes (8 characters) of the live orders on this stock the owner was shown (also a
+    frozen one whose order of `day` may still be at the broker). Any other one raises IntentsChanged. Checked while holding the manifest row, which every keyed
     write locks, so two cards confirmed at the same moment cannot both pass."""
     created = int(time.time() if now is None else now)
     signature = sign(key, signed_fields(intent_id, owner, intent, created))
@@ -306,8 +306,11 @@ def create_intent(key, intent_id, owner, intent, now=None, seen=None):
         with Session.begin() as s:
             if seen is not None and s.get(LiveIntent, intent_id) is None:
                 s.scalars(select(LiveManifest).where(LiveManifest.id == "main").with_for_update()).first()
-                for other in s.scalars(select(LiveIntent).where(LiveIntent.owner == owner,
-                                                                LiveIntent.state.in_(LIVE_STATES))):
+                resting = select(LiveOrder.intent_id).where(LiveOrder.trade_date == day,
+                                                            LiveOrder.state.in_(OPEN_ORDER_STATES))
+                for other in s.scalars(select(LiveIntent).where(
+                        LiveIntent.owner == owner, LiveIntent.state.in_(LIVE_STATES)
+                        | ((LiveIntent.state == "frozen") & LiveIntent.id.in_(resting)))):
                     if json.loads(other.payload).get("symbol") == intent["symbol"] and other.id[:8] not in seen:
                         raise IntentsChanged()
             s.add(LiveIntent(**values, updated_at=time.time(), mac=mac))

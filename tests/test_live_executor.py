@@ -1549,8 +1549,10 @@ def test_sell_is_skipped_when_another_orders_resting_buy_would_trade_with_it():
     broker.store['StkStoreList'][0].update(TradingQty=10, OddTradingQty=10)
     ex = make(broker, notices=notices)
     original = ex.live_rows
-    ex.live_rows = lambda: sorted(original(), key=lambda r: r.id != 'j' * 20)  # The other order's buy goes first.
-    run(ex, at(DAY2, 9, 0, 5))
+    ex.live_rows = lambda: [r for r in original() if r.id == 'j' * 20]  # Sells go first in a pass, so
+    run(ex, at(DAY2, 9, 0, 5))                                          # the other buy rests from an earlier one.
+    ex.live_rows = original
+    run(ex, at(DAY2, 9, 1))
     assert [(r.side, r.price) for r in broker.sent[1:]] == [('buy', Decimal('940.00'))]
     assert any('賣單先不掛' in t for _, t, _ in notices)
     broker.fill(broker.sent[1], 10, 940.0)  # The other order's buy is filled: the sell goes out now.

@@ -131,6 +131,7 @@ class Executor(ReconciliationMixin, SettlementMixin):
         self.clock = clock                      # () -> aware datetime, for the last pre-send check (tests)
         self.max_holding = max_holding          # The owner's cap on the system's total holding cost.
         self._released = Decimal(0)             # Ended intents' cost no longer in the account (this pass's buy).
+        self._buys = []                         # This pass's buys, run after every cancel and sell.
         self._inventory = None                  # (report time, stock rows) for the holding cap.
         self.counters = Counters()
         self._last_report = None
@@ -355,9 +356,18 @@ class Executor(ReconciliationMixin, SettlementMixin):
         window = OPEN <= local.time() < LAST_SEND
         # Re-read after reconciliation: freezes take effect now. Cancels first: a query that fails
         # for another order ends the session, and must not keep an order the owner took back alive.
+        self._buys = []  # Filled by act(): every sell goes first, then the buys, for the same reason.
         for row in sorted(self.live_rows(), key=lambda r: r.state != "cancel_requested"):
             try:
                 self.act(row, local, today, window)
+            except so.OrderRejected as exc:
+                self.freeze(row, "rejected_" + exc.code, f"檢查未通過（{exc.code}）")
+        for intent_id, intent, rule in self._buys:
+            row = self.intent(intent_id)  # Sells of other orders ran since: read it again.
+            if row is None or row.state not in ("armed", "active", "holding") or not self.trusted(row):
+                continue
+            try:
+                self.buy(row, intent, local, rule)
             except so.OrderRejected as exc:
                 self.freeze(row, "rejected_" + exc.code, f"檢查未通過（{exc.code}）")
         if local.time() >= SETTLE_FROM:
@@ -394,7 +404,7 @@ class Executor(ReconciliationMixin, SettlementMixin):
             return
         if session == today and row.state == "armed":
             if window:
-                self.buy(row, intent, local, rule)
+                self._buys.append((row.id, intent, rule))
             return
         if row.state in ("active", "holding") and session <= today:
             if session < today:
@@ -427,7 +437,7 @@ class Executor(ReconciliationMixin, SettlementMixin):
                     return
             # Unfilled buy shares are placed again every session until bought in full or cancelled
             # (orders confirmed under the session-only rule: on their session only, see buy_left).
-            self.buy(row, intent, local, rule)
+            self._buys.append((row.id, intent, rule))
 
     def buy(self, row, intent, local, rule):
         today = local.date()
@@ -532,16 +542,16 @@ class Executor(ReconciliationMixin, SettlementMixin):
             rows = self.inventory_rows()
 
             def available(symbol):
-                """The larger of two views, so shares in a resting App sell are not taken as gone:
-                sellable now (less what live intents still have to place) and the whole stock."""
-                if rows is None:
+                """The larger of sellable now and the whole stock, so shares in a resting App sell are
+                not taken as gone. Unknown while a live intent holds the same stock: which of the
+                shares the owner sold cannot be told apart."""
+                if rows is None or live_shares.get(symbol):
                     return None
                 mine = [i for i in rows if str(i.get("StkCode", "")).strip() == symbol and _int(i.get("TradeKind")) == 0]
                 sellable, stock = ([_int(i.get(name)) for i in mine] for name in ("TradingQty", "StockQty"))
                 if any(c is None or c < 0 for c in sellable + stock):
                     return None
-                return max(0, sum(sellable) - self.unplaced_needs(symbol, day)[0],
-                           sum(stock) - live_shares.get(symbol, 0))
+                return max(sum(sellable), sum(stock))
             self._released = released(ended, available)
         now -= self._released
         return now if now + adding > self.max_holding else None

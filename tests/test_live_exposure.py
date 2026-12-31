@@ -228,3 +228,52 @@ def test_a_failed_inventory_read_does_not_come_before_a_cancel():
     with pytest.raises(ConnectionError):
         run(executor, at(DAY2, 9, 1))
     assert [r.action for r in broker.sent][-1] == 'cancel'
+
+
+# -- Codex review round 3 (2026-12-31) ---------------------------------------------------------
+def test_nothing_is_released_while_a_live_order_holds_the_same_stock():
+    """Which shares were sold in the App cannot be told apart, so the dearer ended ones stay counted."""
+    broker = Broker()
+    held_then_next_day(broker, Decimal('100000'))        # 'a' bought on DAY1; make 'c' a live holding too.
+    row = ledger.get_intent('a' * 20)
+    assert ledger.move_intent(row, state='cancelled', reason='owner_cancel')
+    executor = make(broker, cap=Decimal('100000'))
+    run(executor, at(DAY2, 9, 0, 5))
+    bought(broker, executor, DAY2)
+    assert ledger.get_intent('b' * 20).state == 'holding'
+    drop_lease()
+    day3 = base.DAY3
+    new_day(broker, day3)
+    broker.orders, broker.trades = [], []
+    broker.store['StkStoreList'][0].update(TradingQty=10, OddTradingQty=10, StockQty=10)  # 10 of 20 sold in the App.
+    card('c', day3)
+    run(make(broker, cap=Decimal('20000')), at(day3, 9, 0, 5))
+    assert len(buys(broker)) == 2
+
+
+def test_a_failed_inventory_read_for_a_buy_does_not_come_before_another_orders_sell():
+    broker = Broker()
+    card('h', sell_price='990.00')
+    card('e', symbol='2317')
+    executor = make(broker, cap=Decimal('100000'))
+    run(executor, at(DAY1, 9, 0, 5))
+    bought(broker, executor, DAY1)
+    assert ledger.move_intent(ledger.get_intent('e' * 20), state='cancelled', reason='owner_cancel')
+    drop_lease()
+    new_day(broker, DAY2)
+    broker.orders, broker.trades = [], []
+    broker.store['StkStoreList'][0].update(TradingQty=10, OddTradingQty=10, StockQty=10)
+    # An older buy that needs the inventory, listed before the holding order.
+    assert ledger.create_intent(KEY, 'z' * 20, OWNER, intent(
+        session=DAY2.isoformat(), shares=10, notional='9400.00', legs=[{'board': 'odd', 'shares': 10}]), now=1_764_000_000)
+    real, calls = broker.store_summary, []
+
+    def first_only():
+        calls.append(1)
+        if len(calls) > 1:                      # The sell's own read works, the cap's read fails.
+            raise ConnectionError()
+        return real()
+    broker.store_summary = first_only
+    with pytest.raises(ConnectionError):
+        run(make(broker, cap=Decimal('20000')), at(DAY2, 9, 0, 5))
+    assert [r.side for r in broker.sent][-1] == 'sell'

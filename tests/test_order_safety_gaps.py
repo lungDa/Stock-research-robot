@@ -353,3 +353,13 @@ def test_second_card_previewed_before_the_first_was_confirmed_is_refused(monkeyp
         again = client.post('/trade/preview', json=body).json()       # Seen now: buying more on purpose works.
         assert len(again['same_symbol_open']) == 1 and confirm(again).status_code == 200
     assert len(ledger.owner_intents(OWNER)) == 2
+
+
+def test_confirmation_is_refused_when_the_first_order_froze_with_an_order_at_the_broker():
+    started()
+    assert ledger.move_intent(ledger.get_intent(ID), state='frozen', reason='test')
+    card = base.intent(**ODD)
+    with pytest.raises(ledger.IntentsChanged):
+        ledger.create_intent(KEY, 'n' * 20, OWNER, card, seen=set(), day=DAY1.isoformat())
+    assert ledger.get_intent('n' * 20) is None
+    assert ledger.create_intent(KEY, 'n' * 20, OWNER, card, seen={'iiiiiiii'}, day=DAY1.isoformat())

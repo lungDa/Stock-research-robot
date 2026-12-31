@@ -80,7 +80,7 @@ def total(intents, orders, today):
 def released(ended, available):
     """Cost of ended intents whose shares are no longer in the account.
 
-    available: symbol -> the account's shares not belonging to live intents, or None when unknown
+    available: symbol -> the account's shares, or None when unknown or shared with a live intent
     (then nothing is released). Which lot was sold is not known, so the dearest ones are kept."""
     out = Decimal(0)
     for symbol, lots in ended.items():

@@ -691,7 +691,7 @@ def _same_symbol_open(owner, intent):
         today = local_now().date().isoformat()
         # A frozen order is out of the system's hands, but today's order may still be at the broker.
         resting = {o.intent_id for o in live_ledger.orders_on(today)
-                   if o.state in live_ledger.OPEN_ORDER_STATES and o.filled < o.shares}
+                   if o.state in live_ledger.OPEN_ORDER_STATES}
         for row in live_ledger.owner_intents(owner, limit=200):
             if row.state in live_ledger.LIVE_STATES or (row.state == 'frozen' and row.id in resting):
                 other = json.loads(row.payload)
@@ -768,7 +768,8 @@ async def create_intent(request: Request, authorization: str = Header(default=''
         # second one confirmed is refused and has to be previewed again.
         try:
             created = live_ledger.create_intent(os.environ['TRADE_SIGNING_KEY'], intent_id, owner, record['intent'],
-                                                seen=set(record.get('seen') or []))
+                                                seen=set(record.get('seen') or []),
+                                                day=local_now().date().isoformat())
         except live_ledger.IntentsChanged:
             raise HTTPException(409, '預覽後又多了同一檔股票的下單，這筆沒有送出。請重新預覽確認')
         if not created:
