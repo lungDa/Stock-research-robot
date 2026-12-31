@@ -191,7 +191,7 @@ def test_rating_check_names_yield_basis_and_mixed_windows():
     rows = annual_rows('u1', '2330.TW', documents=docs)
     assert yield_window(rows, 5, today) == (None, 'mixed_basis')
     rating = {'checks': [{'metric': 'yield_avg', 'label': '殖利率', 'passed': None, 'years': 5,
-                          'required': True, 'basis': 'mixed_basis'}]}
+                          'required': True, 'through_year': 2025, 'basis': 'mixed_basis'}]}
     labels = data_quality.report({'symbol': '2330.TW'}, rows, rating, lambda k, d=None: d)
     label = labels['rule_fields'][0]
     assert '口徑不一致' in label['reason'] and label['missing_years'] == []

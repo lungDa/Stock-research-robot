@@ -2,6 +2,7 @@
 import copy,hashlib,json,math
 from app.services.trading_calendar import calendar_snapshot
 from datetime import date
+from app.services.fiscal_year import window_end
 from app.services.freshness import local_now
 
 METRICS={'eps_latest':'最近完整年度EPS（報表幣別／股）','eps_avg':'多年平均年度EPS（報表幣別／股）',
@@ -116,6 +117,11 @@ def annual_rows(user,symbol,documents=None):
             current[PAID_YIELD]={'value':current['cash_yield_pct'],'yield_basis':current.pop('yield_basis')}
             current['cash_yield_pct']=row['cash_yield_pct']
             current.setdefault('field_sources',{})['cash_yield_pct']=copy.deepcopy(row['field_sources']['cash_yield_pct'])
+        meta=row.get('field_sources',{}).get('cash_dividend_per_share',{})
+        if (meta.get('basis')==FY_DIVIDEND and _finite(row.get('cash_dividend_per_share'))
+                and current.get('cash_dividend_per_share') is not None and current.get('currency') in (None,'TWD')):
+            # Kept beside a paid-in-year amount: the resolution itself (above all a zero) is news.
+            current[RESOLVED_DIVIDEND]=row['cash_dividend_per_share']
         for field in ('revenue','cash_dividend_per_share','cash_yield_pct'):
             if field not in row or current.get(field) is not None or current.get('currency') not in (None,'TWD'):continue
             if not current:current.update(_row_meta(row))
@@ -195,8 +201,56 @@ def _yield_avg(selected):
     return None,('mixed_basis' if complete else 'missing')
 
 
+# Fields of one report become public together: once any of them is in, a metric that lacks its own
+# field is missing data, never a reason to go back to the older, possibly better-looking window.
+INCOME_FIELDS=('eps','roe_pct','revenue','net_income')
+CASH_FLOW_FIELDS=('operating_cash_flow','capital_expenditure','cash_dividends_paid')
+FY_DIVIDEND='resolved_cash_dividend_for_fiscal_year'
+RESOLVED_DIVIDEND='resolved_dividend_per_share'   # the resolution when another source holds the main field
+
+
+def _finite(v):return type(v) in (int,float) and math.isfinite(v)
+
+
+def _dividend_state(row,metric):
+    """(value, 'fiscal'|'paid'|'unspecified') of one year's dividend evidence; 'fiscal' = resolved."""
+    if metric=='yield_avg':
+        basis={MOPS_YIELD_BASIS:'fiscal',PAID_YIELD_BASIS:'paid'}.get(_yield_basis(row),'unspecified')
+        return row.get('cash_yield_pct'),basis
+    return _paid_or_resolved(row),'paid' if _resolved_dividend(row) is None else 'fiscal'
+
+
+def latest_annual_year(rows,metric,years,today):
+    """The newest fiscal year `metric` is judged on, for this company, on `today`.
+
+    The previous calendar year as soon as the company's figures are in; until the publication
+    deadline the year before it, with the whole window moved (never a skipped year inside)."""
+    last=today.year-1;row=rows.get(str(last),{})
+    if metric not in ('yield_avg','dividend_streak'):
+        fields=CASH_FLOW_FIELDS if metric.startswith('fcf') else INCOME_FIELDS
+        return window_end('financial',today,any(_finite(row.get(f)) for f in fields))
+    value,basis=_dividend_state(row,metric)
+    older=[rows.get(str(last-i),{}) for i in range(1,years+1)]
+    fiscal=any(_dividend_state(r,metric)[1]=='fiscal' for r in older)
+    # Cash paid in the year is known in January, long before that fiscal year's own dividend is
+    # resolved, and it is mostly the dividend already counted for the year before. It must not
+    # extend a fiscal-year window (double count, or a silent change of yield definition).
+    # Once the dividend is resolved the year is public, even if its yield cannot be computed yet.
+    if metric=='yield_avg' and not _finite(value):value,basis=row.get('cash_dividend_per_share'),'paid'
+    published=_resolved_dividend(row) is not None or (_finite(value) and not (basis=='paid' and fiscal))
+    return window_end('dividend' if fiscal else 'financial',today,published)
+
+
+def _resolved_dividend(row):
+    """Cash dividend per share the company resolved for this fiscal year, or None."""
+    if (row.get('field_sources') or {}).get('cash_dividend_per_share',{}).get('basis')==FY_DIVIDEND:
+        value=row.get('cash_dividend_per_share')
+    else:value=row.get(RESOLVED_DIVIDEND)
+    return value if _finite(value) else None
+
+
 def yield_window(rows,years,today):
-    end=today.year-1
+    end=latest_annual_year(rows,'yield_avg',years,today)
     return _yield_avg([rows.get(str(end-i),{}) for i in range(years)])
 
 
@@ -237,27 +291,31 @@ def _fcf_pair_consistent(row):
     return all(mops) and bool(metas[0].get('filing')) and metas[0].get('filing')==metas[1].get('filing')
 
 
+def _paid_or_resolved(r):
+    # A directly reported paid common-dividend total also proves a year
+    # paid dividends. A declared dividend never qualifies as paid.
+    # The per-share dividend keeps priority, except a MOPS fiscal-year
+    # resolution (AGM/board-final, not yet a payment) yields to a
+    # paid total reported for the same year. Resolved to pay nothing ends the
+    # streak: cash paid in that year belongs to the year before.
+    if _resolved_dividend(r)==0:return 0
+    paid=r.get('cash_dividends_paid')
+    basis=(r.get('field_sources') or {}).get('cash_dividend_per_share',{}).get('basis')
+    if basis==FY_DIVIDEND and _finite(paid):
+        return paid
+    return r.get('cash_dividend_per_share',paid)
+
+
 def value_for(data,rows,metric,years,today,*,market_check=None):
-    end=today.year-1
     if metric in ANNUAL:
+        end=latest_annual_year(rows,metric,years,today)
         needed=1 if metric=='eps_latest' else years+1 if metric=='revenue_cagr' else years
         selected=[rows.get(str(end-i),{}) for i in range(needed)]
         def series(key):
             vals=[r.get(key) for r in selected]
             return vals if all(type(v) in (int,float) and math.isfinite(v) for v in vals) else None
         if metric=='dividend_streak':
-            # A directly reported paid common-dividend total also proves a year
-            # paid dividends. A declared dividend never qualifies as paid.
-            # The per-share dividend keeps priority, except a MOPS fiscal-year
-            # resolution (AGM/board-final, not yet a payment) yields to a
-            # paid total reported for the same year.
-            def paid_or_resolved(r):
-                paid=r.get('cash_dividends_paid')
-                basis=(r.get('field_sources') or {}).get('cash_dividend_per_share',{}).get('basis')
-                if basis=='resolved_cash_dividend_for_fiscal_year' and type(paid) in (int,float) and math.isfinite(paid):
-                    return paid
-                return r.get('cash_dividend_per_share',paid)
-            vals=[paid_or_resolved(r) for r in selected]
+            vals=[_paid_or_resolved(r) for r in selected]
             if not all(type(v) in (int,float) and math.isfinite(v) for v in vals):vals=None
             return None if vals is None else sum(1 for _ in _positive_prefix(vals))
         key={'eps_latest':'eps','eps_avg':'eps','yield_avg':'cash_yield_pct','roe_avg':'roe_pct','revenue_cagr':'revenue'}.get(metric)
@@ -319,6 +377,7 @@ def evaluate(data,c,rows=None,today=None,*,market_check=None):
         v=value_for(data,rows,r['metric'],r['years'],today,market_check=market_check)
         if v is not None and (not isinstance(v,(int,float)) or not math.isfinite(v)):v=None
         check={**r,'label':METRICS[r['metric']],'value':v,'passed':None if v is None else ops[r['op']](v,r['threshold'])}
+        if r['metric'] in ANNUAL:check['through_year']=latest_annual_year(rows,r['metric'],r['years'],today)
         if r['metric']=='yield_avg' and kind=='STOCK':
             # Which yield definition the rating used, or why none was usable.
             check['basis']=yield_window(rows,r['years'],today)[1]

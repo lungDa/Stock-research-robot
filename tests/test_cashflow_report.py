@@ -9,6 +9,18 @@ from app.services.multifactor import annual_rows,rated,rated_many
 from app.services.freshness import local_now
 
 TODAY=date(2026,11,9)
+
+
+@pytest.fixture(autouse=True)
+def report_year(monkeypatch):
+    """The fixtures are fiscal 2025 reports: pin the jobs' clock so they stay the latest year."""
+    from datetime import datetime
+    import jobs.refresh_cash_dividends as job
+    from app.services import multifactor,query_fundamentals
+    from app.services.freshness import TAIPEI
+    for module in (job,multifactor,query_fundamentals):
+        monkeypatch.setattr(module,'local_now',lambda:datetime(2026,11,9,12,tzinfo=TAIPEI))
+
 METRIC={'code':'CashFlowStatement','unit':'新台幣仟元'}
 CATALOG='<a class="compareClass companyClass ysoClass" name="CashFlowStatement" label="新台幣仟元">● 現金流量表(累計)</a>'
 SYMBOLS=['2330.TW','2412.TW','6488.TWO','2886.TW']
