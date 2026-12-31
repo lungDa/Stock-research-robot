@@ -38,7 +38,13 @@ async def lifespan(app):
     stop=threading.Event()
     watcher=(asyncio.create_task(asyncio.to_thread(watch_after_start,stop))
              if os.getenv('LINE_QUEUE_STARTUP_WATCH','1')=='1' else None)
+    # Fixed-time workflow dispatches (off unless RENDER_WORKFLOW_SCHEDULER=1).
+    from app.services import workflow_scheduler
+    scheduler_stop=threading.Event()
+    scheduler=workflow_scheduler.start(os.environ,scheduler_stop)
     yield
+    scheduler_stop.set()
+    if scheduler:scheduler.join(timeout=5)
     stop.set()
     if watcher:await asyncio.wait({watcher},timeout=5)
     if drainer:await asyncio.wait({drainer},timeout=5)
