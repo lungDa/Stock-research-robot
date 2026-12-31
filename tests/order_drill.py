@@ -101,7 +101,7 @@ class DrillBroker:
         self.settings = type('S', (), {'account': ACCOUNT, 'environment': 'PROD'})()
         self.faults, self.rewrite, self.rng = faults, rewrite_basket, rng
         self.orders, self.now, self.lag, self.rival = [], None, timedelta(0), None
-        self.seen = None
+        self.seen, self.late = None, 0   # late: share of orders whose fills no same-day report shows
         self.own = {}             # symbol -> shares the owner held before, and buys or sells in the App
         self.app_sold = Counter()  # intent -> shares of it the owner sold in the App
         self.low_band = set()     # symbols whose range is under every buy price today
@@ -152,7 +152,7 @@ class DrillBroker:
                 continue
             base = {'OrderNo': o['no'], 'CompanyNo': o['symbol'], 'Account': ACCOUNT, 'OrderType': 0,
                     'MarketNo': 'TWSE', 'BS': 'B' if o['side'] == 'buy' else 'S'}
-            fills = [f for f in o['fills'] if f[2] <= seen]
+            fills = [] if o['late'] else [f for f in o['fills'] if f[2] <= seen]
             rows.append({**base, 'TradeDate': {'ushtYear': o['day'].year, 'bytMon': o['day'].month, 'bytDay': o['day'].day},
                          'BasketNo': 'Y' * 20 + o['no'] if self.rewrite else o['request'],
                          'APCode': 0 if o['board'] == 'regular' else 4, 'Price': float(o['price']),
@@ -164,7 +164,7 @@ class DrillBroker:
 
     def store_summary(self):
         self.faults.hit('broker:stock')
-        rows = []
+        rows = [{'StkCode': '0050', 'TradeKind': 0, 'TradingQty': 5, 'StockQty': 5, 'OddTradingQty': 5, 'LotSize': 1000}]
         for symbol in ('2330', '2317'):
             have = self.own.get(symbol, 0)
             for o in self.of(symbol=symbol):
@@ -174,6 +174,19 @@ class DrillBroker:
                 rows.append({'StkCode': symbol, 'TradeKind': 0, 'TradingQty': have, 'StockQty': have,
                              'OddTradingQty': have, 'LotSize': 1000})
         return {'StkStoreList': rows}
+
+    def unrealized_detail(self, symbol):
+        """Lots still held, oldest sold first; sells made today are not taken off yet."""
+        self.faults.hit('broker:lots')
+        symbol, lots = symbol.split('.')[0], []
+        for o in sorted(self.of(symbol=symbol, side='buy'), key=lambda o: o['day']):
+            if o['day'] < self.now.date():
+                lots += [[o['day'], q, p] for q, p, _ in o['fills']]
+        sold = sum(self.filled(o) for o in self.of(symbol=symbol, side='sell')) - self.own.get(symbol, 0)
+        for lot in lots:
+            lot[1], sold = max(0, lot[1] - sold), max(0, sold - lot[1])
+        return {'UnGainLossDetailList': [{'StkCode': symbol, 'TradeKind': 0, 'StockQty': q, 'Price': float(p),
+                                          'TradeDate': f'{d:%Y/%m/%d}'} for d, q, p in lots if q]}
 
     def place_stock_order(self, request, *, limits, usage, instrument, trading_day, market='TW', original=None,
                           confirmed=frozenset(), guard=None):
@@ -236,7 +249,8 @@ class DrillBroker:
         if self.of(intent=key, side=r.side, board=r.board, day=today):
             raise Violation(f'same {r.side} sent twice in one day')
         o = dict(request=r.request_id, intent=key, symbol=r.symbol, side=r.side, board=r.board, shares=r.shares,
-                 price=r.price, day=today, at=self.now, status=OPEN, ended=None, fills=[], no='')
+                 price=r.price, day=today, at=self.now, status=OPEN, ended=None, fills=[], no='',
+                 late=self.rng.random() < self.late)
         o.update({k: v for k, v in extra.items() if k == 'no'})
         if extra.get('refused'):
             o['status'], o['ended'] = 10, self.now
@@ -264,7 +278,8 @@ class DrillBroker:
             raise Violation('over a daily or single-order limit')
         risk = sum((self.resting(b) * b['price'] for b in self.of(side='buy')), Decimal(0)) + sum(
             (self.held(i)[1] for i in {b['intent'] for b in self.orders}), Decimal(0))
-        if risk > MAX_HOLD:
+        # A fill no report ever showed is outside the cap until the next session finds it (known limit).
+        if risk > MAX_HOLD and not any(b['late'] and b['fills'] for b in self.orders):
             raise Violation(f'over the total holding cap: {risk}')
 
 
@@ -279,7 +294,7 @@ class Episode:
     """A few sessions of one account. `calm`: no faults and no surprises, so nothing may freeze."""
 
     def __init__(self, seed, *, plan=None, calm=False, faults=None, days=3, single=False,
-                 cancel=False):
+                 cancel=False, late=0):
         self.rng = random.Random(seed)
         r = self.rng
         # single: a calm market with one planned fault, which may freeze but must break no rule.
@@ -289,6 +304,7 @@ class Episode:
             plan = {r.randint(1, 3500): r.choice(('die', 'die', 'error', 'down')) for _ in range(r.randint(1, 8))}
         self.faults = faults or Faults(plan)
         self.broker = DrillBroker(self.faults, rewrite_basket=r.random() < .6, rng=r)
+        self.broker.late = late
         self.pushed, self.stats, self.line_down, self.made = {}, Counter(), False, 0
 
     def executor(self):
@@ -434,7 +450,7 @@ class Episode:
                     k in told for k in (f'{row.id}:close:{day.isoformat()}', f'{row.id}:cancelled')):
                 raise Violation(f'{row.state} without telling the owner')
             settled = row.reconciled_through == day.isoformat() or row.state in ('done', 'cancelled')
-            if settled and row.bought - row.sold != shares:
+            if settled and not any(o['late'] for o in self.broker.of(intent=row.id)) and row.bought - row.sold != shares:
                 raise Violation(f'ledger holds {row.bought - row.sold}, broker {shares}')
             if ran and sent and not settled:
                 raise Violation('neither settled nor frozen after the close')
@@ -458,6 +474,7 @@ def main(argv=None):
     p.add_argument('--seeds', type=int, default=200)
     p.add_argument('--start', type=int, default=0)
     p.add_argument('--jobs', type=int, default=4)
+    p.add_argument('--late', type=float, default=0, help='share of orders whose fills are reported too late')
     p.add_argument('--sweep', help='SEED:KIND:PART/PARTS, one fault at every point of a calm episode')
     a = p.parse_args(argv)
     if a.sweep:
@@ -466,7 +483,7 @@ def main(argv=None):
     chunks = [range(i, min(i + size, a.start + a.seeds)) for i in range(a.start, a.start + a.seeds, size)]
     stats, bad = Counter(), {}
     with ProcessPoolExecutor(a.jobs, initializer=_own_database) as pool:
-        for s, b in pool.map(_many, chunks, repeat(None)):
+        for s, b in pool.map(_many, chunks, repeat(a.late)):
             stats += s
             for k, v in b.items():
                 bad.setdefault(k, []).extend(v)
@@ -512,10 +529,10 @@ def _own_database(url=''):
     db.Base.metadata.create_all(engine)
 
 
-def _many(seeds, _):
+def _many(seeds, late):
     stats, bad = Counter(), {}
     for seed in seeds:
-        e = Episode(seed)
+        e = Episode(seed, late=late)
         try:
             e.run()
         except Violation as exc:
@@ -524,6 +541,7 @@ def _many(seeds, _):
             bad.setdefault(f'crash {type(exc).__name__}: {str(exc)[:80]}', []).append(seed)
         stats += e.stats
         stats['orders'] += len(e.broker.orders)
+        stats['late'] += sum(o['late'] and bool(o['fills']) for o in e.broker.orders)
         stats['faults'] += len(e.faults.fired)
         for f in e.faults.fired:
             stats['fired:' + f.split('@')[0]] += 1

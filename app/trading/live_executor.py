@@ -74,10 +74,11 @@ class Counters:
     closed_days: int = 0
     notices_sent: int = 0
     halted: int = 0
+    rebuy_checks: set = field(default_factory=set)   # live_rebuy_check codes seen this run.
     basket_shapes: set = field(default_factory=set)  # How the report's BasketNo relates to ours (no values).
 
 
-from app.trading import live_matching
+from app.trading import live_matching, live_rebuy_check
 from app.trading.live_common import Halt  # noqa: F401  (re-exported: old import path)
 from app.trading.live_settlement import SettlementMixin
 from app.trading.live_reconciliation import (  # noqa: F401  (re-exported: old import paths)
@@ -132,6 +133,8 @@ class Executor(ReconciliationMixin, SettlementMixin):
         self.clock = clock                      # () -> aware datetime, for the last pre-send check (tests)
         self.max_holding = max_holding          # The owner's cap on the system's total holding cost.
         self._buys = []                         # This pass's buys, run after every cancel and sell.
+        self._lots = {}                         # (day, symbol) -> (position detail, stock summary)
+        self._rebuy = {}                        # (day, intent id) -> live_rebuy_check verdict
         self._answers = {}                      # request_id -> (order, notice, values) not stored yet
         self.retry_wait = time.sleep
         self.counters = Counters()
@@ -471,7 +474,20 @@ class Executor(ReconciliationMixin, SettlementMixin):
         left = buy_left(intent, orders, rule, today)
         todo = [{"board": board, "shares": shares} for board, shares in left.items()
                 if shares > 0 and board not in existing]
-        if not todo or self.kill_switch_on():
+        if not todo or self.kill_switch_on() or row.reason == live_rebuy_check.HELD:
+            return
+        # At the day's first try, before any sell of today fills and takes lots of that day away.
+        doubt = self.rebuy_problem(row.id, intent, orders, today)
+        if doubt == "bought_more":  # Certain enough to stop for good: later sells would hide it again.
+            ledger.move_intent(row, reason=live_rebuy_check.HELD, notice=(
+                f"{row.id}:rebuy_held", f"{intent['symbol']} 不再續掛買單：{live_rebuy_check.TEXT[doubt]}。"
+                f"請到元大 App 確認實際股數，多出的股數系統不會幫你賣。還要買的話，請傳「取消 {row.id[:8]}」後重新下單。"))
+            return
+        if doubt:
+            # Nothing frozen: sells and cancels go on, and tomorrow it is checked again.
+            self.notice(row, f"{row.id}:rebuy:{today.isoformat()}",
+                        f"{intent['symbol']} 今天先不續掛買單：{live_rebuy_check.TEXT[doubt]}。為了避免重複買進，"
+                        f"請到元大 App 確認。確定沒買到還要買的話，請傳「取消 {row.id[:8]}」後重新下單。")
             return
         if self.buy_limits is None:  # No limit, no buying (owner, 2026-12-18); nothing frozen.
             self.limits_notice("buy", self.buy_limit_error, today)
@@ -554,6 +570,34 @@ class Executor(ReconciliationMixin, SettlementMixin):
         for request in requests:
             if not self.send(row, request, instrument, self.buy_limits, today, allowed=("active", "holding")):
                 break
+
+    def rebuy_problem(self, intent_id, intent, orders, today):
+        """Why unfilled shares of an earlier session must not be bought again today, or '' (see
+        live_rebuy_check). The broker's replies are read once per stock and day, and judged once."""
+        from app.db import budget_used, reserve_budget
+        day, symbol = today.isoformat(), intent["symbol"]
+        last = live_rebuy_check.open_day(orders, day)
+        if not last:
+            return ""
+        if (day, intent_id) in self._rebuy:
+            return self._rebuy[(day, intent_id)]
+        if (day, symbol) not in self._lots:
+            failed = live_rebuy_check.failure_key(day)
+            if budget_used(failed) >= live_rebuy_check.FAILURES_PER_DAY:
+                return self.count_rebuy("unreadable")
+            try:
+                self._lots[(day, symbol)] = (
+                    self.broker.unrealized_detail(f"{symbol}.{self.market_of(intent)}"), self.broker.store_summary())
+            except Exception:
+                reserve_budget(failed, live_rebuy_check.FAILURES_PER_DAY)
+                raise  # The session is gone; the next run tries once more, then holds the buy.
+        self._rebuy[(day, intent_id)] = code = self.count_rebuy(live_rebuy_check.problem(
+            *self._lots[(day, symbol)], symbol, last, self.verified()[1]))
+        return code
+
+    def count_rebuy(self, code):
+        self.counters.rebuy_checks.add(code or "ok")
+        return code
 
     def over_holding_cap(self, adding, today):
         """The cost already at risk when adding this buy would pass the cap, else None."""
@@ -754,6 +798,10 @@ class Executor(ReconciliationMixin, SettlementMixin):
             if self.usage_before(order, today, orders) != sent_usage:
                 return False  # Today's usage of this side changed since it was checked.
             if request.side == "buy":  # The reservation itself is already counted in the total.
+                mine = [o for o in orders if o.intent_id == row.id and o.side == "buy" and o.board == request.board]
+                leg = sum(int(x["shares"]) for x in json.loads(latest.payload)["legs"] if x["board"] == request.board)
+                if sum(o.filled if o.state in ("closed", "rejected") else o.shares for o in mine) > leg:
+                    return False  # More than the owner confirmed.
                 return self.at_risk(intents, orders) <= self.max_holding
             # Sell: re-derive what may be sold, and the lowest price, from the same snapshot.
             own = [o for o in orders if o.intent_id == row.id]

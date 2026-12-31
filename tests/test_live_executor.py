@@ -37,7 +37,8 @@ class Broker:
         self.orders = []      # StkOrderList rows
         self.trades = []      # StkTradeList rows
         self.store = {'StkStoreList': [{'StkCode': '2330', 'TradeKind': 0, 'TradingQty': 0, 'OddTradingQty': 999,
-                                        'LotSize': 1000}]}
+                                        'StockQty': 0, 'LotSize': 1000}]}
+        self.lots = []        # UnGainLossDetailList rows: every fill, by trade date
         self.band = {'limit_up': 1034.0, 'limit_down': 846.0}
         self.outcome = None   # override: callable(request) -> OrderOutcome
         self.counter = 0
@@ -49,6 +50,9 @@ class Broker:
 
     def order_trade_report(self):
         return {'StkOrderList': list(self.orders), 'StkTradeList': list(self.trades)}
+
+    def unrealized_detail(self, symbol):
+        return {'UnGainLossDetailList': [r for r in self.lots if r['StkCode'] == symbol.split('.')[0]]}
 
     def store_summary(self):
         return self.store
@@ -82,6 +86,9 @@ class Broker:
     def fill(self, request, shares, price):
         row = next(o for o in self.orders if o['BasketNo'] == request.request_id)
         row['OkQty'] += shares
+        if row['BS'] == 'B':
+            self.lots.append({'StkCode': row['CompanyNo'], 'TradeKind': 0, 'StockQty': shares, 'Price': price,
+                              'TradeDate': f'{self.today:%Y/%m/%d}'})
         self.trades.append({'OrderNo': row['OrderNo'], 'CompanyNo': row['CompanyNo'], 'OkQty': shares,
                             'Account': ACCOUNT, 'BS': row['BS'], 'OrderType': 0, 'MarketNo': 'TWSE', 'OPrice': row['Price'],
                             'SPrice': price, 'DateTime': at(self.today, 10, 30).isoformat()})
@@ -1527,10 +1534,9 @@ def test_rebuy_is_skipped_when_our_own_sell_would_trade_with_it():
     run(ex, at(DAY2, 9, 1))
     assert [(r.side, r.shares, r.price) for r in broker.sent[1:]] == [('sell', 4, Decimal('918'))]
     assert len([t for _, t, _ in notices if '互相成交' in t]) == 1
-    # The sell fills: nothing to trade with any more, so the held-back buy goes out (a new executor too).
+    # The sell fills: nothing to trade with any more, so the held-back buy goes out. (A new executor
+    # could not compare yesterday's lots any more after this sell: it waits until tomorrow.)
     broker.fill(broker.sent[1], 4, 918.0)
-    ex.release()
-    ex = make(broker, notices=notices)
     run(ex, at(DAY2, 9, 30), mono=at(DAY2, 9, 30).timestamp() + 100)
     assert [(r.side, r.shares, r.price) for r in broker.sent[2:]] == [('buy', 6, Decimal('940.00'))]
     assert len([t for _, t, _ in notices if '互相成交' in t]) == 1  # Said once.
