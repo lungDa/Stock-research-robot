@@ -36,7 +36,7 @@ from decimal import ROUND_HALF_UP, Decimal
 
 from app.providers import yuanta_spark_orders as so
 from app.trading import live_ledger as ledger
-from app.trading.live_exposure import MAX_HOLDING_COST, total
+from app.trading.live_exposure import MAX_HOLDING_COST, MORE_BOUGHT, total
 from app.trading.live_release import read_freed
 from app.trading.order_intents import BUY_RULE_SESSION_DAY, BUY_RULE_UNTIL_FILLED, gain_target
 from app.trading.sizing import on_tick_grid
@@ -479,6 +479,10 @@ class Executor(ReconciliationMixin, SettlementMixin):
         # At the day's first try, before any sell of today fills and takes lots of that day away.
         doubt = self.rebuy_problem(row.id, intent, orders, today)
         if doubt == "bought_more":  # Certain enough to stop for good: later sells would hide it again.
+            last = live_rebuy_check.open_day(orders, today.isoformat())
+            for o in orders:            # First, so the hidden shares use the holding cap from here on.
+                if o.side == "buy" and o.trade_date == last and o.state == "closed" and o.filled < o.shares:
+                    ledger.move_order(o, code=MORE_BOUGHT)
             ledger.move_intent(row, reason=live_rebuy_check.HELD, notice=(
                 f"{row.id}:rebuy_held", f"{intent['symbol']} 不再續掛買單：{live_rebuy_check.TEXT[doubt]}。"
                 f"請到元大 App 確認實際股數，多出的股數系統不會幫你賣。還要買的話，請傳「取消 {row.id[:8]}」後重新下單。"))

@@ -12,7 +12,7 @@ from collections import defaultdict
 from decimal import Decimal
 
 MAX_HOLDING_COST = Decimal("100000")
-REBUY_HELD = "rebuy_held"   # LiveIntent.reason: more was bought than the ledger knows.
+MORE_BOUGHT = "more_bought"   # LiveOrder.code: the broker bought more than its reports said in time.
 OPEN_STATES = ("submitting", "accepted", "unknown")
 
 
@@ -48,24 +48,22 @@ def total(intents, orders, freed=frozenset()):
     for o in orders:
         if o.intent_id not in freed:
             by_intent[o.intent_id].append(o)
-    return sum((cost_of(rows) + (missed(rows) if intents[key].reason == REBUY_HELD else 0)
-                for key, rows in by_intent.items()), Decimal(0))
+    return sum((cost_of(rows) for rows in by_intent.values()), Decimal(0))
 
 
-def missed(rows):
-    """Buys the broker filled without reporting it in time (live_rebuy_check): how many is not
-    certain, so everything unfilled on the intent's last buy day counts until the owner cancels it."""
-    last = max((o.trade_date for o in rows if o.side == "buy"), default="")
-    return sum((Decimal(o.price) * (o.shares - o.filled) for o in rows
-                if o.side == "buy" and o.trade_date == last and o.state == "closed"), Decimal(0))
+def _missed(rows):
+    """Buys the broker filled without reporting it in time (marked by live_rebuy_check). How many is
+    not certain, so all of them count, also after a cancel, until the owner releases the order."""
+    return [(o.shares - o.filled, Decimal(o.price)) for o in rows if o.code == MORE_BOUGHT]
 
 
 def cost_of(rows):
     """One order's cost at risk: shares still held plus buys that may have filled."""
     _, cost, pending = _held(rows)
-    return cost + sum((Decimal(o.price) * o.shares for o in pending), Decimal(0))
+    return (cost + sum((Decimal(o.price) * o.shares for o in pending), Decimal(0))
+            + sum((n * price for n, price in _missed(rows)), Decimal(0)))
 
 
 def shares_of(rows):
     shares, _, pending = _held(rows)
-    return shares + sum(o.shares for o in pending)
+    return shares + sum(o.shares for o in pending) + sum(n for n, _ in _missed(rows))

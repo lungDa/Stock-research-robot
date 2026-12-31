@@ -12,8 +12,8 @@ still on an older state that happens to match what the ledger knows.
 from datetime import datetime
 
 from app.trading.live_calculations import _int, reached_broker
-from app.trading.live_exposure import REBUY_HELD as HELD   # Once more shares showed up: no more buying.
 
+HELD = "rebuy_held"      # LiveIntent.reason once more shares showed up: no more buying, for good.
 FAILURES_PER_DAY = 2     # A failed query ends the broker session; do not use up the day's restarts.
 TEXT = {
     "bought_more": "元大顯示先前掛單那天買進的股數比系統紀錄多，可能那筆其實已經買到，或你自己在 App 買過",
@@ -80,6 +80,7 @@ def problem(detail, summary, symbol, day, orders):
         return "bought_more"
     if sum(shares for _, shares in lots) < sum(shares for _, shares in stock):
         return "incomplete"
-    if held > max(0, bought - sold):
-        return "sold_since"            # Our sells may have taken lots of that day: not comparable.
-    return "not_updated" if held < bought - sold else ""
+    # Every share of that day we know of is either still held or was sold by us since. More sells
+    # than that took other lots, maybe hidden ones of that day: no longer comparable.
+    left_by_sells = bought - held
+    return "sold_since" if sold > left_by_sells else "not_updated" if sold < left_by_sells else ""

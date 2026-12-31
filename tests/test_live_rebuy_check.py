@@ -54,6 +54,8 @@ def test_a_late_fill_is_not_bought_again_and_the_owner_is_told(monkeypatch):
     broker.lots = []                       # Sold in the App since: the stop still holds.
     run(make(broker), at(DAY3, 9, 0, 5))
     assert buys(broker) == [100] and ledger.get_intent('i' * 20).state == 'active'
+    assert ledger.move_intent(ledger.get_intent('i' * 20), state='cancelled', reason='owner_cancel')
+    assert ex.total(*ledger.snapshot()[1:]) == 94000    # A cancel does not hide them: only 「釋放」 does.
 
 
 @pytest.mark.parametrize('seen', [0, 40])
@@ -85,6 +87,7 @@ def order(day, side, filled):
 
 
 @pytest.mark.parametrize('held, sold, code', [(40, 0, ''), (0, 0, 'not_updated'), (0, 40, ''), (30, 40, 'sold_since'),
+                                              (0, 41, 'sold_since'),
                                               (50, 40, 'bought_more')])
 def test_sells_since_that_day_are_taken_into_account(held, sold, code):
     lots = {'UnGainLossDetailList': [{'StkCode': '2330', 'TradeKind': 0, 'StockQty': held,
