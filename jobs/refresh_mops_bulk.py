@@ -835,13 +835,16 @@ def dry_run_summary(store, years, today=None):
                     counts.setdefault(field, {}).setdefault(year, 0)
                     counts[field][year] += 1
     # What the six-factor coverage audit would actually accept from these rows.
-    current_year = (today or datetime.now(timezone.utc).date()).year
+    if today is None:
+        from app.services.freshness import local_now
+        today = local_now().date()
+    audit_day = today
     six = {}
     symbols = sorted(k.split(':', 2)[2] for k in store if k.startswith('financial:official:'))
     for symbol in symbols:
         try:
             result = from_documents(symbol, {'financial:official:' + symbol: store['financial:official:' + symbol]},
-                                    current_year=current_year)
+                                    today=audit_day)
         except ValueError:
             continue
         for field, gaps in result['missing_years'].items():
@@ -871,7 +874,7 @@ def main():
             parser.error(f'unknown report(s): {",".join(sorted(unknown))}')
         result = run(seconds=args.seconds, max_requests=args.max_requests, db=store.as_db(),
                      today=date.today(), allowed=_AllCodes(), reports=reports)
-        result['dry_run'] = dry_run_summary(store, HISTORY_YEARS, today=date.today())
+        result['dry_run'] = dry_run_summary(store, HISTORY_YEARS)
     else:
         result = run(seconds=args.seconds, max_requests=args.max_requests)
     print(json.dumps(result, ensure_ascii=False, default=str), flush=True)
