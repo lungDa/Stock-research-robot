@@ -113,10 +113,10 @@ def _numeric_present(row, field):
     return _finite(row.get(field))
 
 
-def from_documents(symbol, documents, current_year=None):
+def from_documents(symbol, documents, current_year=None, today=None):
     if not CODE.fullmatch(symbol):
         raise ValueError('限四碼台灣上市上櫃股票')
-    current_year = date.today().year if current_year is None else current_year
+    from jobs.v26_six_factor_coverage import field_ends
     factors = {field: {} for field in FIELDS}
     revenues={}
     present = {field: set() for field in FIELDS}
@@ -146,7 +146,7 @@ def from_documents(symbol, documents, current_year=None):
                     from jobs.v26_six_factor_coverage import valid_record
                     if valid_record(record, year, field):
                         factors[field][str(year)] = record
-    end=current_year-1
+    end=field_ends(today, current_year)['revenue_cagr']
     required=range(end-5,end+1)
     if str(end) not in factors['revenue_cagr'] and all(year in revenues for year in required):
         series=[revenues[year] for year in required]
@@ -155,7 +155,7 @@ def from_documents(symbol, documents, current_year=None):
             if math.isfinite(value):
                 factors['revenue_cagr'][str(end)]={'value':value,'year':end,'source_url':series[0][1],
                     'unit':'PERCENT_POINTS','period_end':f'{end}-12-31'}
-    result = inspect(symbol, factors, current_year=current_year)
+    result = inspect(symbol, factors, current_year=current_year, today=today)
     # Split each gap: a stored number without complete provenance, versus no
     # number at all. Always a subset of missing_years; coverage is unchanged.
     result['unproven_years'] = {field: [y for y in gaps if y in present[field]]

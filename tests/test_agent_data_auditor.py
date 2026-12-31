@@ -25,3 +25,17 @@ def test_conflict_and_invalid():
     assert ("eps","2025") in r["rows"][0]["conflicts"]
     assert ("cash_yield_pct","2025") in r["rows"][0]["invalid"]
     assert "secret" not in str(r)
+
+def test_years_follow_publication_windows_on_the_taipei_date():
+    def docs(year):
+        return {"financial:official:2330.TW":{"at":0,"rows":{year:{"eps":"x"}}}}
+    # 2027-04-30 18:00 Taipei: the deadline day, 2026 is still outside the window.
+    early=audit(["2330.TW"],docs("2026"),now=datetime(2027,4,30,10,tzinfo=timezone.utc))
+    assert ("eps","2026") not in early["rows"][0]["invalid"]
+    # 2027-05-01 04:00 Taipei (still 4/30 in UTC): the financial window now ends 2026.
+    late=audit(["2330.TW"],docs("2026"),now=datetime(2027,4,30,20,tzinfo=timezone.utc))
+    assert ("eps","2026") in late["rows"][0]["invalid"]
+    # The ten dividend years still reach back to 2016 while the dividend window ends 2025.
+    old=audit(["2330.TW"],{"financial:official:2330.TW":{"at":0,"rows":{"2016":{"cash_yield_pct":-1}}}},
+              now=datetime(2027,5,2,tzinfo=timezone.utc))
+    assert ("cash_yield_pct","2016") in old["rows"][0]["invalid"]
