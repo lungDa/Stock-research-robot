@@ -334,7 +334,7 @@ with query:
                     st.caption('五年殖利率口徑：優先用公開資訊觀測站股利所屬年度現金股利／該年未還原年底收盤價；未涵蓋全部年度時改用各年已實發現金股利／年底收盤價，兩種口徑不混合平均；美股EPS門檻以USD／股計，台股以TWD／股計。缺少欄位留白，不視為零。')
             st.caption('分數僅計已知資料；必要條件缺漏或行情過舊時，一律不取得買入級別。')
             st.caption(rating.get('reason',''))
-            st.dataframe([{'因子':x['label'],'期間（年）':x['years'],'實際值':x['value'],'門檻':str(x['op'])+' '+str(x['threshold']),'結果':'缺資料' if x['passed'] is None else ('符合' if x['passed'] else '未符合'),'口徑':YIELD_BASIS_LABELS.get(x.get('basis'),''),'必要':x['required'],'權重':x['weight']} for x in rating['checks']],hide_index=True)
+            st.dataframe([{'因子':x['label'],'期間（年）':x['years'],'最近年度':x.get('through_year'),'實際值':x['value'],'門檻':str(x['op'])+' '+str(x['threshold']),'結果':'缺資料' if x['passed'] is None else ('符合' if x['passed'] else '未符合'),'口徑':YIELD_BASIS_LABELS.get(x.get('basis'),''),'必要':x['required'],'權重':x['weight']} for x in rating['checks']],hide_index=True)
         quality=d.get('data_quality',{})
         with st.expander('各欄資料狀態與缺漏原因',expanded=bool(quality.get('required_missing'))):
             labels={'available':'可計算','unsupported':'尚未支援','verification_required':'需核對補登',

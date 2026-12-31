@@ -20,7 +20,8 @@ def report(data,rows,rating,read):
         years=[]
         if missing and fields:
             count=1 if metric=='eps_latest' else check['years']+1 if metric=='revenue_cagr' else check['years']
-            for year in range(today.year-1,today.year-count-1,-1):
+            last=check.get('through_year',today.year-1)
+            for year in range(last,last-count,-1):
                 row=rows.get(str(year),{})
                 if metric=='dividend_streak':
                     absent=row.get('cash_dividend_per_share',row.get('cash_dividends_paid')) is None

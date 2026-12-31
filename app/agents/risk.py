@@ -10,6 +10,7 @@ from app.agents.audit_policy import origin
 from app.services.trading_calendar import session
 from app.services.defensive_model import risk_level,BENCHMARK_WEIGHTS,single_benchmark_levels
 from app.services.freshness import TAIPEI
+from app.services.multifactor import latest_annual_year
 from app.agents.risk_evidence import valid_returns,sector_evidence,beta as taiex_beta
 from jobs.monitor_defensive_risk import DEFAULT_RULES
 from app.agents.portfolio_evidence import exposures, liquidity, continuous_sessions
@@ -43,7 +44,8 @@ def _add_position(p,x,symbol,now,values,sectors,reports,series):
     if sector=="unknown" and q["kind"]=="STOCK":report["warnings"].append("sector_unconfirmed")
     if r["confidence"]<100:report["warnings"].append("research_coverage_insufficient")
     if audit and (audit["conflicts"] or audit["invalid"] or audit["stale_sources"]):report["warnings"].append("financial_evidence_issue")
-    if audit and any(e["field"]=="eps" and e["value"]<0 and e["year"]==str(now.year-1) for e in r["annual_evidence"]):report["warnings"].append("negative_latest_annual_eps")
+    eps={e["year"]:{"eps":e["value"]} for e in r["annual_evidence"] if e["field"]=="eps"}
+    if audit and eps.get(str(latest_annual_year(eps,"eps_latest",1,now.date())),{}).get("eps",0)<0:report["warnings"].append("negative_latest_annual_eps")
     if r["technical"]["complete"]:
         bars=x["bars"]
         s=pd.Series([b["close"] for b in bars],index=[b["date"] for b in bars],dtype=float)
