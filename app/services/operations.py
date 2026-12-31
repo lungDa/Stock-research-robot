@@ -3,6 +3,7 @@ import os,time
 from app.db import get,documents_with_prefix,document_keys_with_prefix,Session,ProviderBudget
 from sqlalchemy import text
 from app.services.data_queue import requested
+from app.services.finmind_budget import DAILY as FINMIND_DAILY
 
 
 def overview():
@@ -43,7 +44,7 @@ def overview():
             'field_coverage_scope':'最多30檔既有行情，以公開預設規則抽樣；不是全市場完整率',
             'source_configured':{'finmind':bool(os.getenv('FINMIND_TOKEN','').strip()),
                                  'sec':bool(os.getenv('SEC_USER_AGENT','').strip())},
-            'daily_provider_requests':{s:{'used':usage[s],'cap':cap} for s,cap in [('finmind',100),('sec',60),('twse_eps',12),('mopsfin',48)]},
+            'daily_provider_requests':{s:{'used':usage[s],'cap':cap} for s,cap in [('finmind',FINMIND_DAILY),('sec',60),('twse_eps',12),('mopsfin',48)]},
             'source_retry_after_seconds':{s:max(0,round(get('annual:source:'+s,{}).get('next_attempt',0)-now)) for s in ('finmind','sec','mopsfin')},
             'jobs':{s:get('jobs:'+s,{}) for s in ('annual','fundamentals','tw_financials','cash_dividends','maintenance','data_refresh')},
             'scan':{k:v for k,v in get('scan:latest',{}).items() if k in ('updated_at','attempted','fresh_count','today_count','universe_size')},

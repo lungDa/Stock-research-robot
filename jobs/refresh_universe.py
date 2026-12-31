@@ -7,6 +7,7 @@ from pathlib import Path
 from app.db import init_db, get, put, put_many
 from app.providers.taiwan_official import SourceCooldown, snapshot
 from app.services import source_health
+from app.services.finmind_budget import DAILY as FINMIND_DAILY
 
 
 def finmind_backup():
@@ -20,7 +21,7 @@ def finmind_backup():
     from app.providers.annual_free import FINMIND,valid_day
     from app.services.data_queue import source_slot
     from app.services.freshness import local_now
-    if not source_slot('finmind',100):return {}
+    if not source_slot('finmind',FINMIND_DAILY):return {}
     put('universe:finmind_retry',{'next_attempt':now+3600})
     try:
         payload=fetch_json(FINMIND,{'dataset':'TaiwanStockInfo'},headers={'Authorization':'Bearer '+token},max_bytes=1048576,seconds=8)

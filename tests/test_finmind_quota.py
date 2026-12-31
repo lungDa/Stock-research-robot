@@ -9,7 +9,7 @@ def run(fetch, store=None, used=lambda day: 7):
 
 def test_sample_is_stored_and_printed_without_the_token():
     result, store = run(lambda: (200, {'user_count': 12, 'api_request_limit': 600}))
-    assert result == {'state': 'ok', 'stored': True, 'limit': 600, 'used': 12, 'own_used': 7, 'own_cap': 100}
+    assert result == {'state': 'ok', 'stored': True, 'limit': 600, 'used': 12, 'own_used': 7, 'own_cap': fq.OWN_CAP}
     assert store[fq.KEY]['samples'][0]['limit'] == 600 and 'tok' not in str(result)
 
 

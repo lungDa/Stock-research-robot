@@ -31,9 +31,10 @@ STEP_ENV = {
     'tw_financials': {'MOPS_MARKET_BATCH': '1'},
     'annual': {'ANNUAL_UNIVERSE_BATCH': '1', 'ANNUAL_REQUIRE_VERIFIED_MARKET': '1'},
 }
-# Keep 12 of 48 MOPS and 30 of 100 FinMind requests per Taipei day for the
-# Daily scan and on-demand queries.
-DEFAULT_BACKGROUND_CAPS = 'mopsfin=36,finmind=70'
+# Keep 12 of 48 MOPS and 60 of 300 FinMind requests per Taipei day for the
+# Daily scan and on-demand queries (app.services.finmind_budget).
+from app.services.finmind_budget import BACKGROUND as _FINMIND_BACKGROUND  # noqa: E402
+DEFAULT_BACKGROUND_CAPS = f'mopsfin=36,finmind={_FINMIND_BACKGROUND}'
 STOP_STATES = {'busy', 'idle', 'cooldown', 'failed', 'timeout', 'blocked_unverified_universe'}
 STOP_REASONS = {'source_quota', 'source_cooldown', 'feed_cooldown', 'worker_busy',
                 'no_symbols', 'catalog_failure', 'lease_lost'}
