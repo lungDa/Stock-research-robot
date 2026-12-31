@@ -181,7 +181,9 @@ def assemble(symbol, start, end, states, read):
     return history
 
 
-DEFENSIVE_DAILY = 24
+# 2026-12-30: 24 a day left the retry queue at 20 for days (about 6 requests a symbol). 36 for a
+# 3-7 day trial; the shared FinMind cap below is unchanged, so other jobs lose at most 12 a day.
+DEFENSIVE_DAILY = 36
 FINMIND_DAILY = 100
 
 
