@@ -80,7 +80,7 @@ def test_unclear_cancel_stops_after_three_tries_and_tells_the_owner():
     for minute in range(1, 9):
         run(ex, at(DAY1, 9, minute))
     assert len(cancels(broker)) == 3
-    assert sum('撤單結果不明' in text for _, text, _ in notices) == 1
+    assert [key.rsplit(':', 1)[1] for _, _, key in notices if 'cancel_' in key] == ['cancel_retry', 'cancel_unknown']
 
 
 def test_unclear_cancel_is_not_repeated_once_the_report_shows_it_gone():
@@ -139,12 +139,14 @@ def test_undelivered_notices_are_counted_for_the_order_list():
 def line(monkeypatch):
     from app.api import trade
     from app.services import freshness, spark_live
-    state = {'now': at(DAY1, 10, 0), 'alive': True, 'woken': 0}
+    state = {'now': at(DAY1, 10, 0), 'alive': True, 'woken': 0, 'heartbeat': {'orders': True}}
     monkeypatch.setenv('TRADE_OWNER_LINE_ID', OWNER)
     monkeypatch.setenv('TRADE_SIGNING_KEY', KEY)
     monkeypatch.setattr(trade, 'ready', lambda cfg=None: True)
     monkeypatch.setattr(freshness, 'local_now', lambda: state['now'])
     monkeypatch.setattr(spark_live, 'watcher_alive', lambda *a: state['alive'])
+    monkeypatch.setattr('app.db.get', lambda key, default=None, _real=__import__('app.db', fromlist=['get']).get: (
+        state['heartbeat'] if key == spark_live.HEARTBEAT_KEY else _real(key, default)))
     monkeypatch.setattr(trade, 'wake_executor', lambda: state.__setitem__('woken', state['woken'] + 1))
     return state
 
@@ -199,7 +201,7 @@ def test_card_shows_unfinished_orders_on_the_same_stock(monkeypatch):
     arm(**ODD)
     mine = base.intent(**ODD)
     assert trade._same_symbol_open(OWNER, mine) == [
-        {'id': 'iiiiiiii', 'buy_price': '940.00', 'shares': 10, 'same': True}]
+        {'id': 'iiiiiiii', 'buy_price': '940.00', 'shares': 10, 'bought': 0, 'sold': 0, 'same': True}]
     assert trade._same_symbol_open(OWNER, {**mine, 'buy_price': '939.00'})[0]['same'] is False
     assert trade._same_symbol_open(OWNER, {**mine, 'symbol': '2317'}) == []
     monkeypatch.setattr(ledger, 'owner_intents', lambda *a, **k: (_ for _ in ()).throw(RuntimeError()))
@@ -226,14 +228,11 @@ def pfx(tmp_path, days):
 
 
 def test_certificate_day_is_stored_without_anything_else(tmp_path):
-    stored = {}
     path = pfx(tmp_path, 20)
-    env = {'YUANTA_SPARK_PFX_PASSWORD': 'pw'}
-    assert ys.record_cert_expiry(path, env, stored.update) == 'recorded'
-    assert list(stored) == [ys.CERT_KEY] and list(stored[ys.CERT_KEY]) == ['not_after']
-    assert 'SECRET' not in json.dumps(stored)
-    assert ys.record_cert_expiry(path, {'YUANTA_SPARK_PFX_PASSWORD': 'bad'}, stored.update) == 'unreadable'
-    assert ys.record_cert_expiry(path, env, lambda docs: 1 / 0) == 'not_stored'
+    word, docs = ys.cert_expiry_docs(path, {'YUANTA_SPARK_PFX_PASSWORD': 'pw'})
+    assert word == 'read' and list(docs) == [ys.CERT_KEY] and list(docs[ys.CERT_KEY]) == ['not_after']
+    assert docs[ys.CERT_KEY]['not_after'] and 'SECRET' not in json.dumps(docs)
+    assert ys.cert_expiry_docs('', {}) == ('no_certificate', {})
 
 
 def test_certificate_reminders_once_per_step_then_daily_after_expiry():
@@ -255,3 +254,101 @@ def test_certificate_reminders_once_per_step_then_daily_after_expiry():
     assert len(sent) == 4 and '已在 2027-03-31 到期' in sent[-1][1]
     docs.clear()
     assert check(date(2027, 4, 3)) == 'unknown'
+
+
+# -- Codex review round 1 (2026-12-31) ------------------------------------------------
+def test_first_failed_cancel_warns_at_once_even_when_the_order_leaves_the_report():
+    notices = []
+    broker, ex = started(notices)
+    broker.outcome = lambda request: ys.OrderOutcome('unknown', 'reply_failed')
+    ledger.request_cancel(ID, OWNER)
+    run(ex, at(DAY1, 9, 1))
+    broker.orders = []                       # No report row from now on: no retry is possible.
+    run(ex, at(DAY1, 9, 2))
+    assert len(cancels(broker)) == 1 and any('現在仍可能成交' in text for _, text, _ in notices)
+
+
+def test_slow_line_costs_one_try_per_pause_not_one_per_notice():
+    broker, ex = started()
+    tries = []
+
+    def send(owner, text, key):
+        tries.append(key)
+        raise TimeoutError()
+    ex.notify_send = send
+    for n in range(5):
+        ledger.notify(f'n{n}', OWNER, 'x')
+    run(ex, at(DAY1, 9, 1))
+    run(ex, at(DAY1, 9, 1, 3))
+    assert len(tries) == 1
+    run(ex, at(DAY1, 9, 1, 20))
+    assert len(tries) == 2 and tries[0] != tries[1]   # The next notice, not the same one again.
+
+
+@pytest.mark.parametrize('change, expected', [
+    (lambda state, o: ledger.move_order(o, cancel_state='rejected'), '元大已拒絕'),
+    (lambda state, o: state.__setitem__('heartbeat', {'orders': False}), '沒有在執行')])
+def test_cancel_reply_never_promises_what_cannot_happen(line, change, expected):
+    started()
+    change(line, ledger.orders_for(ID)[0])
+    text = commands.cancel_reply(OWNER, ID)
+    assert expected in text and 'App 刪單' in text
+
+
+def test_frozen_order_still_resting_today_is_shown_on_the_card(monkeypatch):
+    from app.api import trade
+    started()
+    assert ledger.move_intent(ledger.get_intent(ID), state='frozen', reason='test')
+    monkeypatch.setattr(trade, 'local_now', lambda: at(DAY1, 11, 0))
+    assert len(trade._same_symbol_open(OWNER, base.intent(**ODD))) == 1
+    monkeypatch.setattr(trade, 'local_now', lambda: at(base.DAY2, 11, 0))
+    assert trade._same_symbol_open(OWNER, base.intent(**ODD)) == []
+
+
+def test_notice_left_after_the_last_run_goes_out_with_the_daily_check():
+    ledger.notify('close', OWNER, '今日收盤：買進 10 股')
+    sent = []
+    assert lc.late_notices(lambda *a: (_ for _ in ()).throw(TimeoutError())) == 0
+    assert lc.late_notices(lambda *a: sent.append(a)) == 1
+    assert '延遲通知' in sent[0][1] and sent[0][2] == 'close'
+    assert lc.late_notices(lambda *a: sent.append(a)) == 0
+
+
+def test_unreadable_certificate_replaces_the_old_day_and_is_said_once(tmp_path):
+    docs = {ys.CERT_KEY: {'not_after': '2030-01-01'}}
+    word, new = ys.cert_expiry_docs(pfx(tmp_path, 20), {'YUANTA_SPARK_PFX_PASSWORD': 'bad'})
+    docs.update(new)
+    assert word == 'unreadable'
+    sent = []
+    for day in (1, 2):
+        assert lc.certificate(OWNER, lambda *a: sent.append(a), date(2027, 1, day),
+                              read=lambda k, d=None: docs.get(k, d), write=docs.__setitem__) == 'unreadable'
+    assert len(sent) == 1
+
+
+def test_second_card_previewed_before_the_first_was_confirmed_is_refused(monkeypatch):
+    """Two cards opened side by side: both previews saw nothing, only one can be confirmed."""
+    from fastapi.testclient import TestClient
+    from app.api import trade
+    from app.api.server import app
+    monkeypatch.setenv('TRADE_SIGNING_KEY', KEY)
+    monkeypatch.setattr(trade, 'owner_from', lambda authorization: OWNER)
+    monkeypatch.setattr(trade, 'config', lambda: {'pin_hash': 'h'})
+    monkeypatch.setattr(trade, 'pin_matches', lambda pin, stored: True)
+    monkeypatch.setattr(trade, 'wake_executor', lambda: None)
+    monkeypatch.setattr(trade, '_build', lambda data: {**base.intent(**ODD), 'execution': 'live_v1', 'buy_waits': False})
+    body = {'execution': 'live_v1', 'buy_rule': 'until_filled', 'gain_only_text': True}
+    with TestClient(app) as client:
+        first, second = (client.post('/trade/preview', json=body).json() for _ in range(2))
+        assert first['same_symbol_open'] == second['same_symbol_open'] == []
+
+        def confirm(preview):
+            return client.post('/trade/intents', json={'confirm': preview['confirm'], 'pin': '123456'})
+        assert confirm(first).status_code == 200
+        refused = confirm(second)
+        assert refused.status_code == 409 and '重新預覽' in refused.json()['detail']
+        assert confirm(first).status_code == 200                      # A retry of the same card still answers.
+        assert len(ledger.owner_intents(OWNER)) == 1
+        again = client.post('/trade/preview', json=body).json()       # Seen now: buying more on purpose works.
+        assert len(again['same_symbol_open']) == 1 and confirm(again).status_code == 200
+    assert len(ledger.owner_intents(OWNER)) == 2

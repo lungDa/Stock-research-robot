@@ -269,17 +269,13 @@ def pfx_expiry(path, password):
 CERT_KEY = "spark:cert:expiry"
 
 
-def record_cert_expiry(path, env, write):
-    """Store the expiry day for jobs.ledger_check, which warns the owner. Never raises: a reminder
-    must not stop a run. Returns a fixed word for the public result line."""
-    day = pfx_expiry(path, env.get("YUANTA_SPARK_PFX_PASSWORD", "")) if path else ""
-    if not day:
-        return "unreadable"
-    try:
-        write({CERT_KEY: {"not_after": day}})
-        return "recorded"
-    except Exception:
-        return "not_stored"
+def cert_expiry_docs(path, env):
+    """(fixed word for the public result line, documents to store) for jobs.ledger_check, which
+    warns the owner. An unreadable certificate stores "", replacing an older one's day."""
+    if not path:
+        return "no_certificate", {}
+    day = pfx_expiry(path, env.get("YUANTA_SPARK_PFX_PASSWORD", ""))
+    return ("read" if day else "unreadable"), {CERT_KEY: {"not_after": day}}
 
 
 def split_symbol(symbol):

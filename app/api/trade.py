@@ -32,6 +32,7 @@ from app.trading import order_intents as oi
 router = APIRouter(prefix='/trade')
 SESSION_SECONDS = 600
 CONFIRM_SECONDS = 300
+CONFIRM_LOCK_SECONDS = 20
 PIN_WINDOW = 900
 PIN_FAILURES = 5
 QUOTE_MAX_AGE_DAYS = 5
@@ -673,11 +674,13 @@ async def preview(request: Request, authorization: str = Header(default='')):
     nonce = secrets.token_urlsafe(32)
     record = {'owner': owner, 'form': _form_fields(data), 'intent': intent, 'fingerprint': oi.fingerprint(intent),
               'expires': time.time() + CONFIRM_SECONDS}
+    same_open = _same_symbol_open(owner, intent) if intent['execution'] == 'live_v1' else []
     if intent['execution'] == 'live_v1':
+        record['seen'] = sorted(o['id'] for o in same_open or [])  # What the owner was shown.
         record['mac'] = _confirm_mac(digest(nonce), record)  # A database writer cannot swap what was shown.
     put('trade:confirm:' + digest(nonce), record)
     return {'intent': intent, 'confirm': nonce, 'expires_in': CONFIRM_SECONDS,
-            'same_symbol_open': _same_symbol_open(owner, intent) if intent['execution'] == 'live_v1' else []}
+            'same_symbol_open': same_open}
 
 
 def _same_symbol_open(owner, intent):
@@ -686,11 +689,16 @@ def _same_symbol_open(owner, intent):
     from app.trading import live_ledger
     try:
         out = []
-        for row in live_ledger.owner_intents(owner, limit=1):
-            if row.state in live_ledger.LIVE_STATES:
+        today = local_now().date().isoformat()
+        # A frozen order is out of the system's hands, but today's order may still be at the broker.
+        resting = {o.intent_id for o in live_ledger.orders_on(today)
+                   if o.state in live_ledger.OPEN_ORDER_STATES and o.filled < o.shares}
+        for row in live_ledger.owner_intents(owner, limit=200):
+            if row.state in live_ledger.LIVE_STATES or (row.state == 'frozen' and row.id in resting):
                 other = json.loads(row.payload)
                 if other.get('symbol') == intent['symbol']:
                     out.append({'id': row.id[:8], 'buy_price': other.get('buy_price'), 'shares': other.get('shares'),
+                                'bought': row.bought, 'sold': row.sold,
                                 'same': all(other.get(k) == intent.get(k) for k in
                                             ('buy_price', 'sell_price', 'sell_gain_pct', 'shares'))})
         return out
@@ -757,7 +765,22 @@ async def create_intent(request: Request, authorization: str = Header(default=''
         # ledger); a retried confirmation finds the same row and creates nothing.
         from app.trading import live_ledger
         stored['status'] = 'armed'
-        if not live_ledger.create_intent(os.environ['TRADE_SIGNING_KEY'], intent_id, owner, record['intent']):
+        # One confirmation at a time, and nothing new on this stock since the preview: two cards
+        # opened side by side can no longer both be confirmed without the second one saying so.
+        lock_key = 'trade:confirm-lock:' + digest(owner)
+        lock = acquire_lease(lock_key, CONFIRM_LOCK_SECONDS)
+        if not lock:
+            raise HTTPException(409, '另一筆下單正在確認，請稍後再按一次')
+        try:
+            now_open = _same_symbol_open(owner, record['intent'])
+            if now_open is None:
+                raise HTTPException(503, '讀不到現有委託，沒有下單，請稍後再試')
+            if {o['id'] for o in now_open} - set(record.get('seen') or []) - {intent_id[:8]}:
+                raise HTTPException(409, '預覽後又多了同一檔股票的下單，這筆沒有送出。請重新預覽確認')
+            created = live_ledger.create_intent(os.environ['TRADE_SIGNING_KEY'], intent_id, owner, record['intent'])
+        finally:
+            release_lease(lock_key, lock)
+        if not created:
             done = _already_armed(intent_id, owner, record)
             if done is None:
                 raise HTTPException(409, '確認碼已使用')
@@ -781,7 +804,7 @@ def _confirm_mac(nonce_digest, record):
     from app.trading import live_ledger
     fields = {'n': nonce_digest, 'owner': record.get('owner'), 'form': record.get('form'),
               'intent': record.get('intent'), 'fingerprint': record.get('fingerprint'),
-              'expires': repr(record.get('expires'))}
+              'expires': repr(record.get('expires')), 'seen': record.get('seen')}
     try:
         key = live_ledger.current_key()
     except RuntimeError:
@@ -926,7 +949,7 @@ $("preview").addEventListener("click",async()=>{err("");resetPreview();const seq
   confirmToken=d.confirm;waits=i.buy_waits===true;
   const wait=waits?`注意：買入價 ${i.buy_price} 低於跌停價 ${i.band[0]}（${i.session}），目前不會送出買單。${LIVE?"系統每個交易日檢查一次，還不在當日漲跌停內就不送單並用 LINE 通知，進入範圍才掛買單。":""}`:"";
   const legs=i.legs.map(l=>(l.board==="regular"?"一般盤 ":"盤中零股 ")+l.shares+" 股").join("、");
-  const open=d.same_symbol_open,dup=open===null?"注意：讀不到現有委託，請先傳「查單」確認沒有重複。":open&&open.length?`注意：${i.symbol} 已有 ${open.length} 筆未結束的下單（${open.map(o=>`${o.id} 買 ${o.buy_price}、${o.shares} 股${o.same?"，條件完全相同":""}`).join("；")}），確認後會再多買一筆。`:"";
+  const open=d.same_symbol_open,dup=open===null?"注意：讀不到現有委託，請先傳「查單」確認沒有重複。":open&&open.length?`注意：${i.symbol} 已有 ${open.length} 筆未結束的下單（${open.map(o=>`${o.id} 買 ${o.buy_price}、${o.shares} 股，已買 ${o.bought}、已賣 ${o.sold}${o.same?"，價格與股數相同":""}`).join("；")}），確認後會新增一筆獨立的下單。`:"";
   $("sum").textContent=`${dup}${wait}儲存的條件：${i.symbol} 買進價 ${i.buy_price}，${i.shares} 股（約 ${Number(i.notional).toLocaleString()} 元，${legs}）；${[i.sell_price&&`賣出價 ${i.sell_price}`,i.sell_gain_pct&&`比成交均價漲 ${i.sell_gain_pct}% 賣出（以 ${i.buy_price} 成交約 ${i.gain_target_at_buy}）`].filter(Boolean).join("，或")}；${LIVE?`${waits?"買入價進入當日漲跌停的交易日，":i.session+" 起每個交易日"}開盤掛限價買單，沒買到的股數隔天續掛，直到買滿；買到的股數隔一個交易日起每天掛限價賣單，直到賣完。買賣都可以傳「取消 編號」停止。`:`適用 ${i.session}。測試階段只儲存條件，不會自動送單。`}`;
   $("sum").style.display="block";$("pinbox").style.display="block"}catch(e){if(seq===previewSeq)err(e.message)}});
 const FIELDS=["code","buy","sell","gain","mode","qty","preview","confirm"];

@@ -87,13 +87,14 @@ class Broker:
                             'SPrice': price, 'DateTime': at(self.today, 10, 30).isoformat()})
 
 
-def make(broker, env=None, notices=None):
+def make(broker, env=None, notices=None, max_holding=Decimal('1000000000')):
     env = {'TRADE_SIGNING_KEY': KEY, 'TRADE_OWNER_LINE_ID': OWNER, 'SPARK_MAX_SHARES_PER_ORDER': '2000',
            'SPARK_MAX_NOTIONAL_PER_ORDER': '3000000', 'SPARK_MAX_ORDERS_PER_DAY': '5',
            'SPARK_MAX_NOTIONAL_PER_DAY': '5000000', **(env or {})}
     sink = notices if notices is not None else []
     ex = lx.Executor(broker, env=env, is_session=lambda day: day.weekday() < 5,
-                     notify_send=lambda owner, text, key: sink.append((owner, text, key)))
+                     notify_send=lambda owner, text, key: sink.append((owner, text, key)),
+                     max_holding=max_holding)
     return ex
 
 

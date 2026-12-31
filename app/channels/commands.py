@@ -130,7 +130,7 @@ def order_command(user, command, arg):
             lost = live_ledger.undelivered_notices(user)
         except Exception:
             lost = 0
-        note = f'\n注意：最近 7 天有 {lost} 則下單通知沒有送達，請以這裡和元大 App 為準。' if lost else ''
+        note = f'\n注意：最近 7 天有 {lost} 則下單通知尚未確認送達，請以這裡和元大 App 為準。' if lost else ''
         return '\n'.join(lines) + '\n取消請傳「取消 編號」。' + note
     matches = live_ledger.find_owner_intents(user, arg)
     if len(matches) != 1:
@@ -149,7 +149,7 @@ def _resting_today(owner, intent_id=None):
     from app.services.freshness import local_now as now
     from app.trading import live_ledger as ledger
     from app.trading.live_reconciliation import TERMINAL_STATUS
-    mine = {row.id: row for row in ledger.owner_intents(owner)}
+    mine = {row.id: row for row in ledger.owner_intents(owner, limit=200)}
     return [(mine[o.intent_id], o) for o in ledger.orders_on(now().date().isoformat())
             if o.intent_id in mine and (intent_id is None or o.intent_id == intent_id)
             and o.state in ledger.OPEN_ORDER_STATES and o.report_status not in TERMINAL_STATUS and o.filled < o.shares]
@@ -159,6 +159,7 @@ def cancel_reply(owner, intent_id):
     """What a cancel of a started order really does now: depends on whether an order is resting at
     Yuanta, on the time (cancels end 13:25) and on whether the order program is running."""
     import time
+    from app.db import get
     from app.services import spark_live
     from app.services.freshness import local_now as now
     from app.trading.live_executor import CANCEL_END
@@ -171,7 +172,10 @@ def cancel_reply(owner, intent_id):
         if now().time() >= CANCEL_END:
             return (f'已收到取消，之後不再掛單。但已過撤單截止時間 {CANCEL_END:%H:%M}，今天 {count} 筆委託系統撤不掉，'
                     '可能還會成交，請到元大 App 確認。收盤對帳後用 LINE 通知結果。')
-        alive = spark_live.watcher_alive(time.time())
+        if any(o.cancel_state == 'rejected' for _, o in resting):
+            return ('元大已拒絕這筆的撤單，系統不會再試，委託仍可能成交。請現在到元大 App 刪單。之後不再掛單。')
+        heartbeat = get(spark_live.HEARTBEAT_KEY, {})
+        alive = spark_live.watcher_alive(time.time(), heartbeat) and heartbeat.get('orders', True) is not False
     except Exception:
         return unsure
     if alive:
@@ -222,7 +226,7 @@ def kill_command(user, command, sent_at=None, *, require_stamp=False):
         mode = '正式下單' if live_orders_on() else '測試階段（只儲存條件）'
         when = event.get('at') if isinstance(event, dict) and isinstance(event.get('at'), str) else ''
         state = '已停止：不送新的買單與賣單，撤單照常' if on else '運作中'
-        return f"下單開關：{state}{f'（{when} 設定）' if when else ''}\n模式：{mode}\n{_resting_text(user)}\n進場風控：{entry_risk_text(user)}"
+        return f"下單開關：{state}{f'（{when} 設定）' if when else ''}\n模式：{mode}\n{_resting_text(user)}\n{_holding_text()}\n進場風控：{entry_risk_text(user)}"
     if command not in ('停止下單', '恢復下單'):
         return '目前沒有開放下單。'
     stop = command == '停止下單'
@@ -287,6 +291,18 @@ def _resting_text(owner):
                 else f'取消 {row.id[:8]}') for row, o in resting[:5]]
     more = f'\n另有 {len(resting) - 5} 筆，請傳「查單」。' if len(resting) > 5 else ''
     return f'現有委託：今天還有 {len(resting)} 筆在元大，可能成交，停止下單不會撤掉：\n' + '\n'.join(lines) + more
+
+
+def _holding_text():
+    from app.trading import live_ledger as ledger
+    from app.trading.live_exposure import MAX_HOLDING_COST, total
+    try:
+        problem, intents, orders = ledger.snapshot()
+        if problem:
+            raise RuntimeError(problem)
+        return f'總持倉成本（含未成交買單，帳本估算）：{total(intents, orders):,.0f} / 上限 {MAX_HOLDING_COST:,.0f} 元'
+    except Exception:
+        return '總持倉成本：讀不到'
 
 
 def _stamp_text(stamp):

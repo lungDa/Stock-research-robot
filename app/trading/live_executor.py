@@ -29,12 +29,14 @@ from __future__ import annotations
 import json
 import logging
 import os
+import time
 from dataclasses import dataclass, field
 from datetime import date, datetime, time as clock_time, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 
 from app.providers import yuanta_spark_orders as so
 from app.trading import live_ledger as ledger
+from app.trading.live_exposure import MAX_HOLDING_COST, exposure, released, total
 from app.trading.order_intents import BUY_RULE_SESSION_DAY, BUY_RULE_UNTIL_FILLED, gain_target
 from app.trading.sizing import on_tick_grid
 from app.services.freshness import TAIPEI
@@ -55,6 +57,7 @@ DAY_LIMIT_CODES = ("over_orders_per_day", "over_notional_per_day")  # Tomorrow i
 FINAL = frozenset(ledger.FINAL_STATES)
 CANCEL_TRIES = 3               # Per order and run. Cancelling again is harmless; a missed cancel is not.
 NOTICE_RETRY = (0, 15, 30, 60, 120, 300)  # Seconds before the next try of a LINE notice that failed.
+NOTICE_PAUSE = 15              # Seconds without any push after a failed one.
 CANCEL_LIMITS = so.POSITION_ONLY   # Cancels add no shares or money; validate() still wants limits.
 LIMIT_SKIP_CODES = DAY_LIMIT_CODES + ("over_shares_per_order", "over_notional_per_order")
 
@@ -103,7 +106,8 @@ from app.trading.live_calculations import (  # noqa: F401  (re-exported: old imp
 
 
 class Executor(ReconciliationMixin, SettlementMixin):
-    def __init__(self, broker, *, env=None, is_session=None, notify_send=None, lease=None, clock=None):
+    def __init__(self, broker, *, env=None, is_session=None, notify_send=None, lease=None, clock=None,
+                 max_holding=MAX_HOLDING_COST):
         env = os.environ if env is None else env
         self.broker = broker
         self.key = env.get("TRADE_SIGNING_KEY", "")
@@ -124,6 +128,8 @@ class Executor(ReconciliationMixin, SettlementMixin):
         self.notify_send = notify_send          # (owner, text, key) -> None, raises on failure
         self.lease = lease                      # (acquire, renew) or None for the database lease
         self.clock = clock                      # () -> aware datetime, for the last pre-send check (tests)
+        self.max_holding = max_holding          # The owner's cap on the system's total holding cost.
+        self._released = Decimal(0)             # Ended intents' cost no longer in the account (this pass's buy).
         self.counters = Counters()
         self._last_report = None
         self._report = None
@@ -134,6 +140,7 @@ class Executor(ReconciliationMixin, SettlementMixin):
         self._owner_token = None
         self._cancel_tries = {}                 # request_id -> (tries, report read before the last try)
         self._notice_tries = {}                 # event_id -> (failures, earliest next try, epoch seconds)
+        self._notices_after = 0.0               # No LINE push before this time (after a failed one).
         self._now = None                        # This pass's time (epoch seconds), for the notice retries.
         from app.trading.live_entry_gate import enforce_setting
         self.entry_enforced, self.entry_setting_valid = enforce_setting(env)
@@ -491,11 +498,46 @@ class Executor(ReconciliationMixin, SettlementMixin):
                         f"{intent['symbol']} {word}，這筆今天不掛買單，"
                         + ("下個交易日再掛。" if rule == BUY_RULE_UNTIL_FILLED else "這筆只在今天買進，收盤後結束。"))
             return
+        over = self.over_holding_cap(sum((r.price * r.shares for r in requests), Decimal("0")), today)
+        if over is not None:
+            # Same as a used-up quota: nothing frozen, tried again on every pass and session.
+            if row.state == "armed":
+                ledger.move_intent(row, state="active")
+            self.notice(row, f"{row.id}:holdcap:{today.isoformat()}",
+                        f"{intent['symbol']} 買單先不掛：系統持倉加未成交買單已有 {money(over.quantize(Decimal('1')))} 元，"
+                        f"加上這筆會超過總持倉成本上限 {money(self.max_holding)} 元。賣單和撤單照常，"
+                        + ("賣出後有空間會自動再掛。" if rule == BUY_RULE_UNTIL_FILLED else "這筆只在今天買進，收盤後結束。"))
+            return
         if row.state == "armed" and not ledger.move_intent(row, state="active"):
             return  # Someone else moved it; the next pass rereads.
         for request in requests:
             if not self.send(row, request, instrument, self.buy_limits, today, allowed=("active", "holding")):
                 break
+
+    def over_holding_cap(self, adding, today):
+        """The cost already at risk when adding this buy would pass the cap, else None. The broker's
+        inventory is read only when shares of ended intents, sold in the App since, could decide it."""
+        intents, orders = self.verified()
+        self._released = Decimal(0)
+        now = total(intents, orders)
+        if now + adding <= self.max_holding:
+            return None
+        ended = exposure(intents, orders)[1]
+        if ended:
+            store = self.broker.store_summary()
+            rows = store.get("StkStoreList") if isinstance(store, dict) else None
+
+            def available(symbol):
+                if not isinstance(rows, list):
+                    return None
+                mine = [i for i in rows if str(i.get("StkCode", "")).strip() == symbol and _int(i.get("TradeKind")) == 0]
+                counts = [_int(i.get("TradingQty")) for i in mine]
+                if any(c is None or c < 0 for c in counts):
+                    return None
+                return max(0, sum(counts) - self.unplaced_needs(symbol, today.isoformat())[0])
+            self._released = released(ended, available)
+        now -= self._released
+        return now if now + adding > self.max_holding else None
 
     def sell(self, row, intent, local):
         today = local.date()
@@ -686,8 +728,8 @@ class Executor(ReconciliationMixin, SettlementMixin):
                 return False  # The exact reservation must be there.
             if self.usage_before(order, today, orders) != sent_usage:
                 return False  # Today's usage of this side changed since it was checked.
-            if request.side == "buy":
-                return True
+            if request.side == "buy":  # The reservation itself is already counted in the total.
+                return total(intents, orders) - self._released <= self.max_holding
             # Sell: re-derive what may be sold, and the lowest price, from the same snapshot.
             own = [o for o in orders if o.intent_id == row.id]
             bought, cost, sold = position(own)
@@ -833,6 +875,11 @@ class Executor(ReconciliationMixin, SettlementMixin):
             except Exception:
                 state = "unknown"
             ledger.move_order(order, cancel_state=state)
+            if state in ("not_sent", "unknown") and tries == 0:  # Said at the first failure, not after the last.
+                word = "沒有送出" if state == "not_sent" else "結果不明"
+                self.notice(row, f"{order.request_id}:cancel_retry",
+                            f"{order.symbol} 委託 {order.order_no} 的撤單{word}，現在仍可能成交。系統會再試，"
+                            "急的話請直接到元大 App 刪單。")
             if state == "rejected" or (state != "sent" and tries + 1 >= CANCEL_TRIES):  # The owner has to look now.
                 word = {"rejected": "被元大拒絕", "not_sent": "一直沒有送出"}.get(state, "結果不明")
                 self.notice(row, f"{order.request_id}:cancel_{state}",
@@ -854,7 +901,11 @@ class Executor(ReconciliationMixin, SettlementMixin):
         if self.notify_send is None:
             return
         now = self._now if self._now is not None else datetime.now(TAIPEI).timestamp()
-        due = [n for n in ledger.pending_notices(100) if self._notice_tries.get(n.event_id, (0, 0))[1] <= now]
+        if now < self._notices_after:
+            return
+        began = time.monotonic()
+        due = [n for n in ledger.pending_notices(500) if self._notice_tries.get(n.event_id, (0, 0))[1] <= now]
+        due.sort(key=lambda n: self._notice_tries.get(n.event_id, (0, 0))[0])  # One bad notice never holds up others.
         for notice in due[:limit]:
             try:
                 self.notify_send(notice.owner, notice.text, notice.event_id)
@@ -862,9 +913,13 @@ class Executor(ReconciliationMixin, SettlementMixin):
                 # A short LINE outage must not use up every try within seconds.
                 failures = self._notice_tries.get(notice.event_id, (0, 0))[0] + 1
                 wait = NOTICE_RETRY[min(failures, len(NOTICE_RETRY) - 1)]
+                now += time.monotonic() - began
                 self._notice_tries[notice.event_id] = (failures, now + wait)
+                # LINE is slow or down: at most one timeout per NOTICE_PAUSE, so cancels, orders
+                # and reports are not kept waiting behind a queue of notices.
+                self._notices_after = now + NOTICE_PAUSE
                 ledger.mark_notice(notice.event_id, False)
-                continue
+                return
             ledger.mark_notice(notice.event_id, True)
             self._notice_tries.pop(notice.event_id, None)
             self.counters.notices_sent += 1

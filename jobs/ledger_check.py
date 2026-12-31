@@ -29,7 +29,7 @@ def entry_risk(env, intents, orders, today=None, gate=None):
             'reasons': list(verdict.get('reasons') or [])}
 
 
-CERT_DAYS = (30, 14, 7, 3, 1)   # Remind once when this many days or fewer are left; daily once expired.
+CERT_DAYS = (30, 14, 7, 3, 1, 0)   # Remind once when this many days or fewer are left; daily once expired.
 
 
 def certificate(owner, send, today, read=None, write=None):
@@ -41,6 +41,11 @@ def certificate(owner, send, today, read=None, write=None):
         from app import db
         read, write = read or db.get, write or db.put
     record = read(CERT_KEY, None)
+    if isinstance(record, dict) and record.get('not_after') == '':
+        if owner and send and read(CERT_KEY + ':reminded', None) != 'unreadable':
+            send(owner, '讀不到元大下單憑證的到期日，系統無法提醒到期。請自行在元大確認憑證有效期限。', 'cert:unreadable')
+            write(CERT_KEY + ':reminded', 'unreadable')
+        return 'unreadable'
     try:
         last = date.fromisoformat(record['not_after'])
     except (TypeError, KeyError, ValueError):
@@ -62,6 +67,26 @@ def certificate(owner, send, today, read=None, write=None):
     return 'reminded'
 
 
+def late_notices(send, limit=20):
+    """Order notices still waiting after the executor ended (LINE was down at the close and no
+    later run was needed). Returns how many went out."""
+    from app.trading import live_ledger as ledger
+    done = failed = 0
+    for notice in ledger.pending_notices(limit):
+        when = datetime.fromtimestamp(notice.created_at, TAIPEI).strftime('%m/%d %H:%M')
+        try:
+            send(notice.owner, f'（延遲通知，原時間 {when}）{notice.text}', notice.event_id)
+        except Exception:
+            ledger.mark_notice(notice.event_id, False)
+            failed += 1
+            if failed >= 3:
+                break  # LINE is still down: tomorrow's check tries again.
+            continue
+        ledger.mark_notice(notice.event_id, True)
+        done += 1
+    return done
+
+
 def run(env, snapshot=None, send=None, today=None, cert=certificate):
     if len(env.get('TRADE_SIGNING_KEY', '')) < 32:
         return {'state': 'failed', 'error': 'no_key'}
@@ -72,6 +97,11 @@ def run(env, snapshot=None, send=None, today=None, cert=certificate):
         cert_state = cert(owner, send, today or datetime.now(TAIPEI).date())
     except Exception:  # The reminder never hides the ledger result.
         cert_state = 'error'
+    if send:
+        try:
+            late_notices(send)
+        except Exception:
+            pass
     problem, intents, orders = snapshot()
     if not problem:
         return {'state': 'ok', 'entry_risk': entry_risk(env, intents, orders, today), 'certificate': cert_state}

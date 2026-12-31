@@ -131,7 +131,6 @@ def run(env=None, *, session_factory=ys.SparkSession, clock=time.time, sleep=tim
     try:
         with ys.pfx_from_env(env, failures) as pfx:
             settings = ys.SparkSettings.from_env(env, pfx_path=pfx)
-            result['certificate'] = ys.record_cert_expiry(pfx, env, write)
             production = production and str(getattr(settings, 'environment', '')).upper() == 'PROD'
             allow = production and env.get('YUANTA_SPARK_ALLOW_PROD_ORDERS', '').strip() == 'true'
             session = session_factory(settings, log_dir=log_dir, allow_orders=allow)
@@ -139,6 +138,9 @@ def run(env=None, *, session_factory=ys.SparkSession, clock=time.time, sleep=tim
             result['safety'] = safety(env, read)
             with session:
                 result['state'] = 'running'
+                certificate = {}
+                if production:  # PROD's certificate only; stored with the first heartbeat (one write).
+                    result['certificate'], certificate = ys.cert_expiry_docs(pfx, env)
                 if executor_factory is None:
                     from app.services.trading_calendar import session as calendar_session
                     from app.trading.live_executor import Executor
@@ -148,7 +150,8 @@ def run(env=None, *, session_factory=ys.SparkSession, clock=time.time, sleep=tim
                 executor = executor_factory(session) if orders_due and production else None
                 executor_errors = 0
                 next_order_check = monotonic() + ORDER_CHECK_SECONDS
-                write({sl.HEARTBEAT_KEY: {'state': 'running', 'at': clock(), 'symbols': 0}})
+                write({sl.HEARTBEAT_KEY: {'state': 'running', 'at': clock(), 'symbols': 0, 'orders': allow},
+                       **certificate})
                 misses = 0
                 while True:
                     tick = clock()
@@ -181,7 +184,8 @@ def run(env=None, *, session_factory=ys.SparkSession, clock=time.time, sleep=tim
                         quotes, _ = session.watchlist(wants)
                         fetched = clock()
                         docs = {sl.QUOTE_PREFIX + sym: sl.compact(snap, fetched) for sym, snap in quotes.items()}
-                    docs[sl.HEARTBEAT_KEY] = {'state': 'running', 'at': clock(), 'symbols': len(wants)}
+                    docs[sl.HEARTBEAT_KEY] = {'state': 'running', 'at': clock(), 'symbols': len(wants),
+                                               'orders': allow}
                     try:
                         write(docs)
                         misses = 0
