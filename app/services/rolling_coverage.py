@@ -5,13 +5,25 @@ MAX_OBSERVATION_AGE = 7 * 86400
 TARGET_RATIO = 0.95  # Read on listed years only (BOSS 2026-12-22); display, never a gate.
 
 
-def accumulate(previous, symbols, observations, year, now, universe_verified):
-    """Reconcile the current symbol set and observation age, never enable a gate."""
+def accumulate(previous, symbols, observations, year, now, universe_verified, window=None):
+    """Reconcile the current symbol set and observation age, never enable a gate.
+
+    window ({factor: last fiscal year}) names the audited years; observations are kept while
+    it is unchanged. Without it, the calendar year decides (the old behaviour), which
+    discarded every observation on 1 January although the due years had not changed."""
     symbols=list(dict.fromkeys(symbols))
     allowed = set(symbols)
     entries = {}
     previous=previous if isinstance(previous,dict) else {}
-    if previous.get('year') == year and previous.get('universe_verified') == universe_verified:
+    if window is None:
+        same = previous.get('year') == year
+    else:
+        # A document written before windows were stored audited previous year - 1 for every factor.
+        old = previous.get('window')
+        if old is None and type(previous.get('year')) is int:
+            old = {field: previous['year'] - 1 for field in window}
+        same = old == window
+    if same and previous.get('universe_verified') == universe_verified:
         for symbol, row in previous.get('entries', {}).items():
             if (symbol in allowed and isinstance(row, dict)
                     and type(row.get('at')) in (float, int)
@@ -99,7 +111,8 @@ def accumulate(previous, symbols, observations, year, now, universe_verified):
     total = len(allowed)
     audited = len(entries)
     full = universe_verified and total > 0 and total == audited
-    return {'year': year, 'universe_verified': universe_verified, 'entries': entries,
+    return {'year': year, **({'window': window} if window is not None else {}),
+            'universe_verified': universe_verified, 'entries': entries,
             'summary': {'at': now, 'scope': 'ROLLING_SIX_FACTOR_PROVISIONAL',
                         'universe_verified': universe_verified, 'verified': False,
                         'universe_symbols': total, 'audited_symbols': audited,
