@@ -189,6 +189,9 @@ def collect(symbols,snapshots,target,user,deadline):
                     d.update({k:old.get(k) for k in ('ma20','ma60')});break
             d=adjust_technicals(d,lambda k,default=None:docs.get(k,default))
             stats['stock_quotes']+=1;items.append((d,annual_rows(user,s,docs)))
+            if docs.get('annual:'+user+':'+s):
+                # Research archive only: this stock without the user's own imports.
+                stats.setdefault('public_rows',{})[s]=annual_rows(user,s,{**docs,'annual:'+user+':'+s:{}})
     return items,stats
 
 def messages(report):
