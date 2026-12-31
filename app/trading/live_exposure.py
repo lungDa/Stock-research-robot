@@ -53,8 +53,11 @@ def total(intents, orders, freed=frozenset()):
 
 def _missed(rows):
     """Buys the broker filled without reporting it in time (marked by live_rebuy_check). How many is
-    not certain, so all of them count, also after a cancel, until the owner releases the order."""
-    return [(o.shares - o.filled, Decimal(o.price)) for o in rows if o.code == MORE_BOUGHT]
+    not certain, so all of them count, also after a cancel, until the owner releases the order. One
+    marked leg speaks for every buy of that day: a crash or a cancel may come before the next mark."""
+    days = {o.trade_date for o in rows if o.code == MORE_BOUGHT}
+    return [(o.shares - o.filled, Decimal(o.price)) for o in rows
+            if o.side == "buy" and o.state == "closed" and o.trade_date in days]
 
 
 def cost_of(rows):

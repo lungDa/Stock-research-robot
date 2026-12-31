@@ -132,8 +132,8 @@ def test_the_check_comes_before_a_sell_that_fills_at_once():
     assert buys(broker) == [100] and [r.side for r in broker.sent] == ['buy', 'sell']
 
 
-@pytest.mark.parametrize('late, orders', [(50, 2), (0, 4)])
-def test_a_crash_between_the_two_legs_leaves_no_leg_unmarked(monkeypatch, late, orders):
+@pytest.mark.parametrize('late, cancel, orders', [(50, False, 2), (50, True, 2), (0, False, 4)])
+def test_a_crash_between_the_two_legs_leaves_no_leg_unmarked(monkeypatch, late, cancel, orders):
     arm(legs=[{'board': 'regular', 'shares': 1000}, {'board': 'odd', 'shares': 50}], shares=1050,
         notional='987000.00')
     broker = Broker()
@@ -157,11 +157,14 @@ def test_a_crash_between_the_two_legs_leaves_no_leg_unmarked(monkeypatch, late, 
     with pytest.raises(Crash):
         run(make(broker), at(DAY2, 9, 0, 5))
     drop_lease()
+    if late:             # One mark is enough for both legs, also when a cancel comes first.
+        assert ex.total(*ledger.snapshot()[1:]) == 987000
+    if cancel:
+        assert ledger.move_intent(ledger.live_intents()[0], state='cancel_requested')
     run(make(broker), at(DAY2, 9, 1))
     assert len(broker.sent) == orders
-    marked = [o.code for o in ledger.orders_for('i' * 20) if o.trade_date == DAY1.isoformat()]
     if late:
-        assert marked == [ex.MORE_BOUGHT] * 2 and ex.total(*ledger.snapshot()[1:]) == 987000
+        assert ex.total(*ledger.snapshot()[1:]) == 987000
 
 
 def test_the_last_check_refuses_more_than_confirmed(monkeypatch):
