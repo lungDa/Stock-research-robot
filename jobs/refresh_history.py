@@ -118,6 +118,9 @@ def _rebuild(symbol):
     return 'not_rebuilt'
 
 
+TRANSIENT={'ReadTimeout','ConnectTimeout','Timeout','TimeoutError','ConnectionError','ChunkedEncodingError'}
+
+
 def _has(rows, day):
     return any(isinstance(r,dict) and r.get('date')==day for r in (rows or []))
 
@@ -189,7 +192,7 @@ def run():
             ttl=3600 if item[4]==plan[0] else 7*86400
             return now-record.get('at',0)<2*ttl
         work.sort(key=lambda item:(item[0],deferred(item),item[3] not in watched,item[1],item[2]))
-        counts={'network':0,'cache_hits':0,'repaired':0,'still_missing':0,'verified_empty':0,'failed':0}
+        counts={'network':0,'cache_hits':0,'repaired':0,'still_missing':0,'verified_empty':0,'failed':0,'timeout_retries':0}
         attempted=0;by_rank={};done=set();unresolved=set();failed=set();failed_reasons={};repaired_by_rank={}
         rebuild={s for s in ordered if state(s).get('rebuild')}   # left over from earlier runs
         queued={(item[3],item[4]) for item in work}
@@ -199,11 +202,19 @@ def run():
         waiting={(s,d) for s in ordered if s not in cooling for d in plan
                  if expected.get(d) and cached.get(keys[(s,d)]) and (s,d) not in queued
                  and not _has((cached.get(keys[(s,d)]) or {}).get('data'),expected[d])}
-        for item in work:
+        # A month that timed out goes once more into this run's queue, after the real gaps (the request
+        # limit still applies): 2026-12-30 one ReadTimeout left its symbol failed and pending.
+        queue=list(work);again={};retried=set()
+        for item in queue:
             rank,turn,position,symbol,first=item
             # Leave room for the quote rebuilds below within the step's 65 s.
             if attempted>=MAX_REQUESTS or late():break
             if symbol in failed:continue
+            if item in again:
+                # The source cache marks the key as failing for 5 minutes; only this one retry,
+                # made now that the request limit allows it, goes past that.
+                put(keys[(symbol,first)]+':failure',{'until':0})
+                retried.add(item);counts['timeout_retries']+=1
             code,market=symbol.rsplit('.',1)
             want=expected.get(first)
             # A lagging month must be fetched again even inside its TTL:
@@ -220,12 +231,20 @@ def run():
             try:
                 rows=month(code,market,first,today,min_fetched_at=floor,report=report)
             except Exception as exc:
+                if type(exc).__name__ in TRANSIENT and item not in again:
+                    again[item]=type(exc).__name__
+                    # After the real gaps, before the deferred routine re-checks.
+                    here=queue.index(item)
+                    at=next((j for j in range(here+1,len(queue)) if deferred(queue[j])),len(queue))
+                    queue.insert(at,item)
+                    put('history:cursor',{'cursor':(cursor+position+1)%len(symbols)})
+                    continue
                 counts['failed']+=1;failed.add(symbol)
                 # Exception class only: messages may carry source text.
                 failed_reasons[type(exc).__name__]=failed_reasons.get(type(exc).__name__,0)+1
                 states['history:state:'+symbol]={**state(symbol),'next_attempt':now+300}
                 put('history:state:'+symbol,states['history:state:'+symbol])
-                put('history:cursor',{'cursor':(cursor+position+1)%len(symbols)})
+                if item not in again:put('history:cursor',{'cursor':(cursor+position+1)%len(symbols)})
                 continue
             if report.get('source')=='network':
                 counts['network']+=1
@@ -240,7 +259,14 @@ def run():
                 if want and not _has(report.get('previous'),want):
                     counts['repaired']+=1;repaired_by_rank[rank]=repaired_by_rank.get(rank,0)+1
                 done.add(item)
-            put('history:cursor',{'cursor':(cursor+position+1)%len(symbols)})
+            if item not in again:put('history:cursor',{'cursor':(cursor+position+1)%len(symbols)})
+        for item in again:
+            if item in retried or item[3] in failed:continue
+            # The retry never got its turn (request or time limit): failed, as without a retry.
+            symbol=item[3];counts['failed']+=1;failed.add(symbol)
+            failed_reasons[again[item]]=failed_reasons.get(again[item],0)+1
+            states['history:state:'+symbol]={**state(symbol),'next_attempt':now+300}
+            put('history:state:'+symbol,states['history:state:'+symbol])
         rebuilt=0;outcomes={};rebuild_unattempted=0
         for symbol in sorted(rebuild,key=lambda s:(s not in watched,s)):
             if late(REBUILD_EXTRA):   # the persisted flag lets the next run resume
