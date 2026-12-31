@@ -482,7 +482,18 @@ def pending_notices(limit=20):
                               .order_by(LiveOutbox.created_at).limit(limit)))
 
 
-def mark_notice(event_id, sent, max_attempts=5):
+def undelivered_notices(owner, older_than=300, now=None):
+    """How many LINE notices never reached the owner: given up, or still waiting after a while.
+    LINE replies are free and separate from pushes, so 「查單」 can say it when pushes fail."""
+    now = time.time() if now is None else now
+    with Session() as s:
+        rows = s.execute(select(LiveOutbox.state, LiveOutbox.created_at).where(
+            LiveOutbox.owner == owner, LiveOutbox.state.in_(("pending", "failed")),
+            LiveOutbox.created_at > now - 7 * 86400)).all()
+    return sum(1 for state, created in rows if state == "failed" or created < now - older_than)
+
+
+def mark_notice(event_id, sent, max_attempts=20):
     with Session.begin() as s:
         row = s.get(LiveOutbox, event_id)
         if row is None or row.state != "pending":

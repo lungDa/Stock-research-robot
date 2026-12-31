@@ -126,15 +126,64 @@ def order_command(user, command, arg):
             targets = [t for t in (intent['sell_price'], intent.get('sell_gain_pct') and f"漲{intent['sell_gain_pct']}%") if t]
             lines.append(f"{row.id[:8]} {intent['symbol']} 買{intent['buy_price']} 賣{'或'.join(targets)} "
                          f"{intent['shares']}股：{words.get(row.reason if row.reason in words else row.state, row.state)}（買進{row.bought} 已賣{row.sold}）")
-        return '\n'.join(lines) + '\n取消請傳「取消 編號」。'
+        try:
+            lost = live_ledger.undelivered_notices(user)
+        except Exception:
+            lost = 0
+        note = f'\n注意：最近 7 天有 {lost} 則下單通知沒有送達，請以這裡和元大 App 為準。' if lost else ''
+        return '\n'.join(lines) + '\n取消請傳「取消 編號」。' + note
     matches = live_ledger.find_owner_intents(user, arg)
     if len(matches) != 1:
         return '找不到這個編號，請傳「查單」看編號。' if not matches else '編號重複，請多打幾碼。'
     state = live_ledger.request_cancel(matches[0].id, user)
-    return {'cancelled': '已取消，不會再送單。', 'cancel_requested': '已收到取消，系統會撤掉今天未成交的委託，之後不再掛單，完成後用 LINE 通知。',
+    if state == 'cancel_requested':
+        return cancel_reply(user, matches[0].id)
+    return {'cancelled': '已取消，不會再送單。', 
             'done': '這筆已經結束，不需要取消。', 'frozen': '這筆已暫停，系統不會再處理；如有未成交委託請到元大 App 取消。',
             'expired': '這筆已過期，沒有送單。', 'tampered': '這筆紀錄異常，系統不會再處理；如有未成交委託請到元大 App 取消。'}.get(
                 state, '取消失敗，請稍後再試。')
+
+
+def _resting_today(owner, intent_id=None):
+    """Today's orders that may still trade at Yuanta, as the ledger last saw them: [(intent row, order)]."""
+    from app.services.freshness import local_now as now
+    from app.trading import live_ledger as ledger
+    from app.trading.live_reconciliation import TERMINAL_STATUS
+    mine = {row.id: row for row in ledger.owner_intents(owner)}
+    return [(mine[o.intent_id], o) for o in ledger.orders_on(now().date().isoformat())
+            if o.intent_id in mine and (intent_id is None or o.intent_id == intent_id)
+            and o.state in ledger.OPEN_ORDER_STATES and o.report_status not in TERMINAL_STATUS and o.filled < o.shares]
+
+
+def cancel_reply(owner, intent_id):
+    """What a cancel of a started order really does now: depends on whether an order is resting at
+    Yuanta, on the time (cancels end 13:25) and on whether the order program is running."""
+    import time
+    from app.services import spark_live
+    from app.services.freshness import local_now as now
+    from app.trading.live_executor import CANCEL_END
+    unsure = '已收到取消，之後不再掛單。但現在無法確認今天的委託狀態，請到元大 App 確認並自行刪單。'
+    try:
+        resting = _resting_today(owner, intent_id)
+        if not resting:
+            return '已收到取消，之後不再掛單。紀錄裡今天沒有還在元大等待成交的委託；處理完成後用 LINE 通知。'
+        count = len(resting)
+        if now().time() >= CANCEL_END:
+            return (f'已收到取消，之後不再掛單。但已過撤單截止時間 {CANCEL_END:%H:%M}，今天 {count} 筆委託系統撤不掉，'
+                    '可能還會成交，請到元大 App 確認。收盤對帳後用 LINE 通知結果。')
+        alive = spark_live.watcher_alive(time.time())
+    except Exception:
+        return unsure
+    if alive:
+        return (f'已收到取消，系統會向元大撤掉今天還沒成交的 {count} 筆委託，之後不再掛單。'
+                '這還不等於已撤單，完成後用 LINE 通知；急的話請直接到元大 App 刪單。')
+    try:
+        from app.api.trade import wake_executor
+        wake_executor()   # trade-wake.yml: starts the order program again, within its daily restart cap.
+    except Exception:
+        pass
+    return (f'已收到取消，之後不再掛單。但下單程式現在沒有在執行，今天 {count} 筆委託還在元大，可能會成交。'
+            '請現在就到元大 App 刪單；系統會嘗試重新啟動下單程式來撤單，但不保證來得及。')
 
 
 KILL_KEY = 'trade:kill'          # Read by the executor before every send; unreadable counts as on.
@@ -173,7 +222,7 @@ def kill_command(user, command, sent_at=None, *, require_stamp=False):
         mode = '正式下單' if live_orders_on() else '測試階段（只儲存條件）'
         when = event.get('at') if isinstance(event, dict) and isinstance(event.get('at'), str) else ''
         state = '已停止：不送新的買單與賣單，撤單照常' if on else '運作中'
-        return f"下單開關：{state}{f'（{when} 設定）' if when else ''}\n模式：{mode}\n進場風控：{entry_risk_text(user)}"
+        return f"下單開關：{state}{f'（{when} 設定）' if when else ''}\n模式：{mode}\n{_resting_text(user)}\n進場風控：{entry_risk_text(user)}"
     if command not in ('停止下單', '恢復下單'):
         return '目前沒有開放下單。'
     stop = command == '停止下單'
@@ -215,7 +264,7 @@ def kill_command(user, command, sent_at=None, *, require_stamp=False):
     if stop:
         text = (f'已停止下單（{told} 的指令）：之後的送單檢查會擋下新的買單與賣單。'
                 '當下已在送出途中的委託仍可能送出，已經在元大的委託也不會自動刪除，請到元大 App 確認，'
-                '或傳「取消 編號」。恢復請傳「恢復下單」。')
+                '或傳「取消 編號」。恢復請傳「恢復下單」。\n' + _resting_text(user))
     else:
         text = f'已恢復下單（{told} 的指令），立即生效：交易時段內符合原本條件的委託可能馬上送出。'
     if newer is not None:
@@ -223,6 +272,21 @@ def kill_command(user, command, sent_at=None, *, require_stamp=False):
         text += (f'\n但之後又有更新的指令（{_stamp_text(newer["line_ts"])}），目前開關以那一筆為準：{now_state}。'
                  '請傳「交易狀態」確認。')
     return text
+
+
+def _resting_text(owner):
+    """The existing orders a stop does not touch, one line each with the cancel code."""
+    try:
+        resting = _resting_today(owner)
+    except Exception:
+        return '現有委託：讀不到，請到元大 App 確認。'
+    if not resting:
+        return '現有委託：紀錄裡今天沒有還在元大等待成交的委託。'
+    lines = [f"・{o.symbol} {'買' if o.side == 'buy' else '賣'} {o.shares - o.filled} 股 @ {o.price}："
+             + ('已暫停，請到元大 App 刪單' if row.state == 'frozen' else '取消中' if row.state == 'cancel_requested'
+                else f'取消 {row.id[:8]}') for row, o in resting[:5]]
+    more = f'\n另有 {len(resting) - 5} 筆，請傳「查單」。' if len(resting) > 5 else ''
+    return f'現有委託：今天還有 {len(resting)} 筆在元大，可能成交，停止下單不會撤掉：\n' + '\n'.join(lines) + more
 
 
 def _stamp_text(stamp):

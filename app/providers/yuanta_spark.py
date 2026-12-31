@@ -254,6 +254,34 @@ def pfx_from_env(env=None, failures=None):
             failures.append("pfx")
 
 
+def pfx_expiry(path, password):
+    """The certificate's last valid day (Taipei) as YYYY-MM-DD, or "" when it cannot be read.
+    Nothing else of the certificate is returned; the caller must not print it (public logs)."""
+    try:
+        from cryptography.hazmat.primitives.serialization import pkcs12
+        with open(path, "rb") as handle:
+            _, cert, _ = pkcs12.load_key_and_certificates(handle.read(), (password or "").encode() or None)
+        return cert.not_valid_after_utc.astimezone(TAIPEI).date().isoformat()
+    except Exception:
+        return ""
+
+
+CERT_KEY = "spark:cert:expiry"
+
+
+def record_cert_expiry(path, env, write):
+    """Store the expiry day for jobs.ledger_check, which warns the owner. Never raises: a reminder
+    must not stop a run. Returns a fixed word for the public result line."""
+    day = pfx_expiry(path, env.get("YUANTA_SPARK_PFX_PASSWORD", "")) if path else ""
+    if not day:
+        return "unreadable"
+    try:
+        write({CERT_KEY: {"not_after": day}})
+        return "recorded"
+    except Exception:
+        return "not_stored"
+
+
 def split_symbol(symbol):
     match = SYMBOL.fullmatch(symbol) if isinstance(symbol, str) else None
     if not match:

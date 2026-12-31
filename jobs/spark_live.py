@@ -131,6 +131,7 @@ def run(env=None, *, session_factory=ys.SparkSession, clock=time.time, sleep=tim
     try:
         with ys.pfx_from_env(env, failures) as pfx:
             settings = ys.SparkSettings.from_env(env, pfx_path=pfx)
+            result['certificate'] = ys.record_cert_expiry(pfx, env, write)
             production = production and str(getattr(settings, 'environment', '')).upper() == 'PROD'
             allow = production and env.get('YUANTA_SPARK_ALLOW_PROD_ORDERS', '').strip() == 'true'
             session = session_factory(settings, log_dir=log_dir, allow_orders=allow)
