@@ -11,7 +11,7 @@ concurrency:
 jobs:
   backfill:
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 12
     env:
       DATABASE_URL: ${{ github.ref == 'refs/heads/main' && secrets.DATABASE_URL || '' }}
       PRODUCTION_DB_REQUIRED: 'true'
@@ -37,7 +37,8 @@ jobs:
           python -c "from app.db import engine; assert engine.dialect.name == 'postgresql'"
           python -m jobs.maintenance_guard
           python -m jobs.refresh_defensive_inputs
-      - name: Advance two verified market symbols
+      - name: Advance verified market symbols (two per batch, batches for up to 4 minutes)
+        timeout-minutes: 7
         run: |
           python -m jobs.maintenance_guard
           python -m jobs.refresh_defensive_universe
