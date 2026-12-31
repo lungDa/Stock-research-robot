@@ -150,6 +150,19 @@ def test_a_restart_that_finds_the_order_in_the_report_tells_its_number():
     assert [t for _, t, k in notices if k.endswith(':accepted') and 'A0001' in t]
 
 
+def test_a_cancel_does_not_wait_for_a_report_that_keeps_failing():
+    arm(**ODD)
+    broker = Broker()
+    run(make(broker), at(DAY1, 9, 0, 5))
+    ledger.request_cancel('i' * 20, base.OWNER)
+    broker.order_trade_report = lambda: (_ for _ in ()).throw(ConnectionError('report'))
+    for minute in (5, 6):                                 # Every new run fails at its first report.
+        drop_lease()
+        with pytest.raises(ConnectionError, match='report'):
+            run(make(broker), at(DAY1, 9, minute))
+    assert [r.action for r in broker.sent] == ['new', 'cancel']
+
+
 def test_dying_right_after_a_refused_cancel_still_tells_the_owner(monkeypatch):
     from app.providers import yuanta_spark as ys
     arm(**ODD)

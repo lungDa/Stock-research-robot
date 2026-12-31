@@ -435,8 +435,8 @@ class Episode:
             if ran and sent and not settled:
                 raise Violation('neither settled nor frozen after the close')
         for o in rows:
-            if o.cancel_state in ('rejected', 'gave_up') and not any(
-                    k.startswith(f'{o.request_id}:cancel_') for k in told):
+            final = {'rejected': ('rejected',), 'gave_up': ('not_sent', 'unknown')}.get(o.cancel_state)
+            if final and not any(f'{o.request_id}:cancel_{word}' in told for word in final):
                 raise Violation('failed cancel without telling the owner')
         for o in self.broker.of(day=day):   # Every order that reached the broker was announced somehow.
             if not any(k.startswith(o['request']) or (o['no'] and o['no'] in t) for k, t in told.items()):
@@ -480,6 +480,8 @@ def sweep(seed, kind, part, parts):
         e = Episode(seed, faults=Faults({n: kind}), days=2, single=True)
         try:
             e.run()
+            if not e.faults.fired:   # Same seed, same steps: point n must exist.
+                raise RuntimeError('the planned fault never fired')
             ends.update(k for k in e.stats if k.startswith('frozen'))
             ends['clean'] += not any(k.startswith('frozen') for k in e.stats)
         except (Violation, Exception) as exc:

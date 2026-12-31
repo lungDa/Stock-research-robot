@@ -358,7 +358,13 @@ class Executor(ReconciliationMixin, SettlementMixin):
             self.flush_notices()
             return
         if self._last_report is None or monotonic - self._last_report >= REPORT_EVERY:
-            self.refresh(today, monotonic, local)
+            try:
+                self.refresh(today, monotonic, local)
+            except Exception:
+                # The session usually ends here, and the next one may fail the same way: what does not
+                # need a report (an order the owner took back, an unclear send) must not wait for one.
+                self.without_report(local, today)
+                raise
             self.tell_orphans(today)
         self._entry_gate = None  # Decided again at this pass's first buy (after reconciliation).
         window = OPEN <= local.time() < LAST_SEND
@@ -381,6 +387,17 @@ class Executor(ReconciliationMixin, SettlementMixin):
         if local.time() >= SETTLE_FROM:
             self.close_day(today, late=local.time() >= SETTLE_BY)
         self.flush_notices()
+
+    def without_report(self, local, today):
+        """After a failed report: say unclear sends and try each cancel not tried before."""
+        try:
+            self.tell_orphans(today)
+            for row in self.live_rows():
+                if row.state == "cancel_requested":
+                    self.act(row, local, today, window=False)
+            self.flush_notices()
+        except Exception:
+            pass  # The report's own failure is the one to raise.
 
     def refresh(self, today, monotonic, local=None):
         self._report = self.broker.order_trade_report()
