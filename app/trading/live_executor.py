@@ -592,9 +592,11 @@ class Executor(ReconciliationMixin, SettlementMixin):
         live_rebuy_check). The broker's replies are read once per stock and day, and judged once."""
         from app.db import budget_used, reserve_budget
         day, symbol = today.isoformat(), intent["symbol"]
-        if any(o.code == MORE_BOUGHT for o in orders):
-            return "bought_more"
         open_buys = live_rebuy_check.unproven(orders, day)
+        if any(o.code == MORE_BOUGHT for o in orders):
+            for o in open_buys:   # A crash came between the legs: all of them use the holding cap.
+                ledger.move_order(o, code=MORE_BOUGHT)
+            return "bought_more"
         if not open_buys:
             return ""
         if (day, intent_id) in self._rebuy:

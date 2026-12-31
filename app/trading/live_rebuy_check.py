@@ -12,6 +12,7 @@ still on an older state that happens to match what the ledger knows.
 from datetime import datetime
 
 from app.trading.live_calculations import _int, reached_broker
+from app.trading.live_exposure import MORE_BOUGHT
 
 HELD = "rebuy_held"      # LiveIntent.reason once more shares showed up: no more buying, for good.
 CHECKED = "rebuy_checked"   # LiveOrder.code: the broker's lots agreed once; never judged again.
@@ -30,8 +31,10 @@ def unproven(orders, today):
     that day already passed (CHECKED). Days before it passed when that later buy was placed."""
     buys = [o for o in orders if o.side == "buy" and o.trade_date < today and reached_broker(o)]
     last = max((o.trade_date for o in buys), default="")
-    return [o for o in buys if o.trade_date == last and o.state == "closed" and o.filled < o.shares
-            and o.code != CHECKED]
+    legs = [o for o in buys if o.trade_date == last]
+    if any(o.code == CHECKED for o in legs):
+        return []             # One answer for the whole day, also when a crash cut the marking short.
+    return [o for o in legs if o.state == "closed" and o.filled < o.shares and o.code != MORE_BOUGHT]
 
 
 def failure_key(today):

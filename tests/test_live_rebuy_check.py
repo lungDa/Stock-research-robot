@@ -11,7 +11,7 @@ from app.trading import live_rebuy_check as check
 from tests import order_drill as drill
 from tests import test_live_executor as base
 from tests.test_live_executor import DAY1, DAY2, DAY3, OWNER, Broker, arm, at, close, make, new_day, run
-from tests.test_live_executor_scenarios import drop_lease
+from tests.test_live_executor_scenarios import Crash, drop_lease
 
 release_leases, signing_key = base.release_leases, base.signing_key
 
@@ -130,6 +130,38 @@ def test_the_check_comes_before_a_sell_that_fills_at_once():
     broker.place_stock_order = fills_at_once
     run(make(broker), at(DAY2, 9, 0, 5))
     assert buys(broker) == [100] and [r.side for r in broker.sent] == ['buy', 'sell']
+
+
+@pytest.mark.parametrize('late, orders', [(50, 2), (0, 4)])
+def test_a_crash_between_the_two_legs_leaves_no_leg_unmarked(monkeypatch, late, orders):
+    arm(legs=[{'board': 'regular', 'shares': 1000}, {'board': 'odd', 'shares': 50}], shares=1050,
+        notional='987000.00')
+    broker = Broker()
+    run(executor := make(broker), at(DAY1, 9, 0, 5))
+    report = copy.deepcopy(broker.order_trade_report())
+    if late:
+        broker.fill(broker.sent[1], late, 940.0)
+    broker.order_trade_report = lambda: report
+    close(executor, DAY1)
+    del broker.order_trade_report
+    new_day(broker, DAY2)
+    real, marks = ledger.move_order, []
+
+    def dies_after_one(order, notice=None, **values):
+        if 'code' in values and set(values) == {'code'}:
+            marks.append(1)
+            if len(marks) == 2:
+                raise Crash()
+        return real(order, notice=notice, **values)
+    monkeypatch.setattr(ledger, 'move_order', dies_after_one)
+    with pytest.raises(Crash):
+        run(make(broker), at(DAY2, 9, 0, 5))
+    drop_lease()
+    run(make(broker), at(DAY2, 9, 1))
+    assert len(broker.sent) == orders
+    marked = [o.code for o in ledger.orders_for('i' * 20) if o.trade_date == DAY1.isoformat()]
+    if late:
+        assert marked == [ex.MORE_BOUGHT] * 2 and ex.total(*ledger.snapshot()[1:]) == 987000
 
 
 def test_the_last_check_refuses_more_than_confirmed(monkeypatch):
