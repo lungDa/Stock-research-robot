@@ -186,7 +186,8 @@ def test_line_and_streamlit_share_market_identity_with_existing_api(monkeypatch,
     monkeypatch.setattr(line, "send", fake_send)
 
     with TestClient(app) as client:
-        assert client.get("/health").json() == {"status": "ok"}
+        body = client.get("/health").json()
+        assert body["status"] == "ok" and set(body) <= {"status", "rss_mb"}
         public_quote = client.get("/public/quote/6488.TW")
         assert public_quote.status_code == 200 and public_quote.json()["symbol"] == SYMBOL
         for user in (A, B):

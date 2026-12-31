@@ -1,0 +1,38 @@
+name: 30-day stability record
+# Read-only: GitHub's own run history and logs (no database, no secrets beyond GITHUB_TOKEN).
+# Each day's report is kept as an artifact for 90 days, so the record outlives the run logs.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '35 16 * * *'   # 00:35 Taipei
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: stability-report
+  cancel-in-progress: false
+jobs:
+  report:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0   # Schedule history: a cron counts only from the commit that added it.
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+      - run: python -m pip install -q "requests>=2.32,<3"
+      - name: Build the 30-day record
+        timeout-minutes: 12
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python scripts/stability_report.py --days 30 --out stability.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: stability-${{ github.run_id }}
+          path: stability.json
+          retention-days: 90
