@@ -119,8 +119,9 @@ class DrillBroker:
     def resting(self, o):
         return o['shares'] - self.filled(o) if o['status'] == OPEN and o['day'] == self.now.date() else 0
 
-    def held(self, intent):
-        """(shares, cost) one intent holds: average cost, day by day, the day's sells first."""
+    def held(self, intent, hidden=lambda buy: False):
+        """(shares, cost) one intent holds: average cost, day by day, the day's sells first; without
+        the buys that are hidden."""
         shares, cost = 0, Decimal(0)
         for day in sorted({o['day'] for o in self.of(intent=intent)}):
             sold = sum(self.filled(o) for o in self.of(intent=intent, side='sell', day=day))
@@ -128,6 +129,8 @@ class DrillBroker:
                 cost -= cost * min(sold, shares) / shares if shares else 0
                 shares -= sold
             for o in self.of(intent=intent, side='buy', day=day):
+                if hidden(o):
+                    continue
                 shares += self.filled(o)
                 cost += sum((q * p for q, p, _ in o['fills']), Decimal(0))
         gone = min(self.app_sold[intent], shares)
@@ -280,11 +283,11 @@ class DrillBroker:
         if len(buys) > MAX_COUNT or sum(b['shares'] * b['price'] for b in buys) > MAX_DAY \
                 or r.shares * r.price > MAX_ORDER:
             raise Violation('over a daily or single-order limit')
-        risk = sum((self.resting(b) * b['price'] for b in self.of(side='buy')), Decimal(0)) + sum(
-            (self.held(i)[1] for i in {b['intent'] for b in self.orders}), Decimal(0))
         # A fill no report ever showed is outside the cap until the next session finds it (known limit).
-        risk -= sum((q * p for b in self.of(side='buy', late=True) if (b['intent'], b['day'].isoformat()) not in found
-                     for q, p, _ in b['fills']), Decimal(0))
+        def hidden(b):
+            return b['late'] and (b['intent'], b['day'].isoformat()) not in found
+        risk = sum((self.resting(b) * b['price'] for b in self.of(side='buy')), Decimal(0)) + sum(
+            (self.held(i, hidden)[1] for i in {b['intent'] for b in self.orders}), Decimal(0))
         if risk > MAX_HOLD:
             raise Violation(f'over the total holding cap: {risk}')
 
