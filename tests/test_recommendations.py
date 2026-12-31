@@ -518,6 +518,11 @@ def test_early_wait_never_touches_the_database(monkeypatch):
             if waiting['on']:touched.append('begin')
             return real_session.begin(*a,**k)
     monkeypatch.setattr(db,'Session',Spy())
+    real_read=db.ReadSession
+    def read_spy(*a,**k):
+        if waiting['on']:touched.append('read')
+        return real_read(*a,**k)
+    monkeypatch.setattr(db,'ReadSession',read_spy)
     real_renew=j.renew_lease
     def renew(*a):
         if waiting['on']:touched.append('renew')

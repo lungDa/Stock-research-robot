@@ -27,6 +27,13 @@ else:
         connect_args={'connect_timeout': 5},
     )
 Session=sessionmaker(engine,expire_on_commit=False)
+# Plain reads need no transaction: without one a read is pre-ping + SELECT (2 round trips)
+# instead of pre-ping + BEGIN + SELECT + ROLLBACK (4). Same pool; the isolation level is a
+# client-side flag set on checkout and reset on return. Never use it to write, and never for a
+# read bounded by timeout_seconds (SET LOCAL needs a transaction).
+def read_sessionmaker(bind):
+    return sessionmaker(bind.execution_options(isolation_level='AUTOCOMMIT'),expire_on_commit=False)
+ReadSession=read_sessionmaker(engine)
 class Base(DeclarativeBase): pass
 class Watch(Base):
     __tablename__='watchlist'
@@ -229,7 +236,7 @@ def get(key,default=None):
         state['stats']['hits']+=1
         return json.loads(state['payloads'][key])
     started=time.monotonic()
-    with Session() as s:
+    with ReadSession() as s:
         row=s.get(Document,key)
         payload=row.payload if row else None
     _timed_read(started)
@@ -264,7 +271,7 @@ def get_many(keys, timeout_seconds=None):
     if not wanted:
         return out
     started = time.monotonic()
-    with Session() as s:
+    with (Session() if deadline is not None else ReadSession()) as s:
         _limit_statements(s, deadline)
         payloads = {r.key: r.payload for r in s.scalars(select(Document).where(Document.key.in_(wanted)))}
     _timed_read(started)
@@ -278,7 +285,7 @@ def get_many(keys, timeout_seconds=None):
 
 def documents_with_prefix(prefix, limit=100):
     from sqlalchemy import select
-    with Session() as s:
+    with ReadSession() as s:
         return {r.key:json.loads(r.payload) for r in s.scalars(
             select(Document).where(Document.key.startswith(prefix, autoescape=True)).order_by(Document.key).limit(limit))}
 
@@ -286,7 +293,7 @@ def documents_with_prefix(prefix, limit=100):
 def document_keys_with_prefix(prefix, limit=100):
     """Keys only, in the same order and limit as documents_with_prefix()."""
     from sqlalchemy import select
-    with Session() as s:
+    with ReadSession() as s:
         return list(s.scalars(
             select(Document.key).where(Document.key.startswith(prefix, autoescape=True)).order_by(Document.key).limit(limit)))
 
@@ -401,7 +408,7 @@ def update_locked(lock_key, decide, timeout_seconds=None):
 def budget_used(key):
     """Read-only: how much of a reserve_budget() key is used (0 when absent)."""
     from sqlalchemy import select
-    with Session() as s:
+    with ReadSession() as s:
         used=s.execute(select(ProviderBudget.used).where(ProviderBudget.key==key)).scalar()
     return int(used or 0)
 
