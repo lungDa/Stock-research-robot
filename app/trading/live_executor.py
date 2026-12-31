@@ -29,12 +29,14 @@ from __future__ import annotations
 import json
 import logging
 import os
+import time
 from dataclasses import dataclass, field
 from datetime import date, datetime, time as clock_time, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 
 from app.providers import yuanta_spark_orders as so
 from app.trading import live_ledger as ledger
+from app.trading.live_exposure import MAX_HOLDING_COST, exposure, released, total
 from app.trading.order_intents import BUY_RULE_SESSION_DAY, BUY_RULE_UNTIL_FILLED, gain_target
 from app.trading.sizing import on_tick_grid
 from app.services.freshness import TAIPEI
@@ -53,6 +55,10 @@ LEASE_SECONDS = 120
 CONFIRMED = frozenset({"regular_qty_unit_lots"})  # Yuanta sample: APCode 0 OrderQty in lots.
 DAY_LIMIT_CODES = ("over_orders_per_day", "over_notional_per_day")  # Tomorrow is a new day.
 FINAL = frozenset(ledger.FINAL_STATES)
+CANCEL_TRIES = 3               # Per order and run. Cancelling again is harmless; a missed cancel is not.
+NOTICE_RETRY = (0, 15, 30, 60, 120, 300)  # Seconds before the next try of a LINE notice that failed.
+INVENTORY_EVERY = 300          # Seconds between inventory reads for the holding cap.
+NOTICE_PAUSE = 15              # Seconds without any push after a failed one.
 CANCEL_LIMITS = so.POSITION_ONLY   # Cancels add no shares or money; validate() still wants limits.
 LIMIT_SKIP_CODES = DAY_LIMIT_CODES + ("over_shares_per_order", "over_notional_per_order")
 
@@ -101,7 +107,8 @@ from app.trading.live_calculations import (  # noqa: F401  (re-exported: old imp
 
 
 class Executor(ReconciliationMixin, SettlementMixin):
-    def __init__(self, broker, *, env=None, is_session=None, notify_send=None, lease=None, clock=None):
+    def __init__(self, broker, *, env=None, is_session=None, notify_send=None, lease=None, clock=None,
+                 max_holding=MAX_HOLDING_COST):
         env = os.environ if env is None else env
         self.broker = broker
         self.key = env.get("TRADE_SIGNING_KEY", "")
@@ -122,6 +129,10 @@ class Executor(ReconciliationMixin, SettlementMixin):
         self.notify_send = notify_send          # (owner, text, key) -> None, raises on failure
         self.lease = lease                      # (acquire, renew) or None for the database lease
         self.clock = clock                      # () -> aware datetime, for the last pre-send check (tests)
+        self.max_holding = max_holding          # The owner's cap on the system's total holding cost.
+        self._released = Decimal(0)             # Ended intents' cost no longer in the account (this pass's buy).
+        self._buys = []                         # This pass's buys, run after every cancel and sell.
+        self._inventory = None                  # (report time, stock rows) for the holding cap.
         self.counters = Counters()
         self._last_report = None
         self._report = None
@@ -130,6 +141,10 @@ class Executor(ReconciliationMixin, SettlementMixin):
         self._settle_ok = {}                    # request_id -> final for settlement
         self._bands = {}
         self._owner_token = None
+        self._cancel_tries = {}                 # request_id -> (tries, report read before the last try)
+        self._notice_tries = {}                 # event_id -> (failures, earliest next try, epoch seconds)
+        self._notices_after = 0.0               # No LINE push before this time (after a failed one).
+        self._now = None                        # This pass's time (epoch seconds), for the notice retries.
         from app.trading.live_entry_gate import enforce_setting
         self.entry_enforced, self.entry_setting_valid = enforce_setting(env)
         self._entry_gate = None                 # This pass's verdict, decided at the first buy.
@@ -311,6 +326,7 @@ class Executor(ReconciliationMixin, SettlementMixin):
     def step(self, now, monotonic):
         """One pass. Call every few seconds while the session is logged in."""
         local = now.astimezone(TAIPEI)
+        self._now = local.timestamp()
         today = local.date()
         if self.is_session(today) is not True:
             return
@@ -338,9 +354,20 @@ class Executor(ReconciliationMixin, SettlementMixin):
             self.refresh(today, monotonic, local)
         self._entry_gate = None  # Decided again at this pass's first buy (after reconciliation).
         window = OPEN <= local.time() < LAST_SEND
-        for row in self.live_rows():  # Re-read after reconciliation: freezes take effect now.
+        # Re-read after reconciliation: freezes take effect now. Cancels first: a query that fails
+        # for another order ends the session, and must not keep an order the owner took back alive.
+        self._buys = []  # Filled by act(): every sell goes first, then the buys, for the same reason.
+        for row in sorted(self.live_rows(), key=lambda r: r.state != "cancel_requested"):
             try:
                 self.act(row, local, today, window)
+            except so.OrderRejected as exc:
+                self.freeze(row, "rejected_" + exc.code, f"檢查未通過（{exc.code}）")
+        for intent_id, intent, rule in self._buys:
+            row = self.intent(intent_id)  # Sells of other orders ran since: read it again.
+            if row is None or row.state not in ("armed", "active", "holding") or not self.trusted(row):
+                continue
+            try:
+                self.buy(row, intent, local, rule)
             except so.OrderRejected as exc:
                 self.freeze(row, "rejected_" + exc.code, f"檢查未通過（{exc.code}）")
         if local.time() >= SETTLE_FROM:
@@ -377,7 +404,7 @@ class Executor(ReconciliationMixin, SettlementMixin):
             return
         if session == today and row.state == "armed":
             if window:
-                self.buy(row, intent, local, rule)
+                self._buys.append((row.id, intent, rule))
             return
         if row.state in ("active", "holding") and session <= today:
             if session < today:
@@ -410,7 +437,7 @@ class Executor(ReconciliationMixin, SettlementMixin):
                     return
             # Unfilled buy shares are placed again every session until bought in full or cancelled
             # (orders confirmed under the session-only rule: on their session only, see buy_left).
-            self.buy(row, intent, local, rule)
+            self._buys.append((row.id, intent, rule))
 
     def buy(self, row, intent, local, rule):
         today = local.date()
@@ -485,11 +512,63 @@ class Executor(ReconciliationMixin, SettlementMixin):
                         f"{intent['symbol']} {word}，這筆今天不掛買單，"
                         + ("下個交易日再掛。" if rule == BUY_RULE_UNTIL_FILLED else "這筆只在今天買進，收盤後結束。"))
             return
+        over = self.over_holding_cap(sum((r.price * r.shares for r in requests), Decimal("0")), today)
+        if over is not None:
+            # Same as a used-up quota: nothing frozen, tried again on every pass and session.
+            if row.state == "armed":
+                ledger.move_intent(row, state="active")
+            self.notice(row, f"{row.id}:holdcap:{today.isoformat()}",
+                        f"{intent['symbol']} 買單先不掛：系統持倉加未成交買單已有 {money(over.quantize(Decimal('1')))} 元，"
+                        f"加上這筆會超過總持倉成本上限 {money(self.max_holding)} 元。賣單和撤單照常，"
+                        + ("賣出後有空間會自動再掛。" if rule == BUY_RULE_UNTIL_FILLED else "這筆只在今天買進，收盤後結束。"))
+            return
         if row.state == "armed" and not ledger.move_intent(row, state="active"):
             return  # Someone else moved it; the next pass rereads.
         for request in requests:
             if not self.send(row, request, instrument, self.buy_limits, today, allowed=("active", "holding")):
                 break
+
+    def over_holding_cap(self, adding, today):
+        """The cost already at risk when adding this buy would pass the cap, else None. The broker's
+        inventory is read only when shares of ended intents, sold in the App since, could decide it."""
+        intents, orders = self.verified()
+        self._released = Decimal(0)
+        day = today.isoformat()
+        now = total(intents, orders, day)
+        if now + adding <= self.max_holding:
+            return None
+        _, ended, live_shares = exposure(intents, orders, day)
+        if ended:
+            rows = self.inventory_rows()
+
+            def available(symbol):
+                """The larger of sellable now and the whole stock, so shares in a resting App sell are
+                not taken as gone. Unknown while a live intent holds the same stock: which of the
+                shares the owner sold cannot be told apart."""
+                if rows is None or live_shares.get(symbol):
+                    return None
+                if any(not isinstance(i, dict) or not str(i.get("StkCode") or "").strip() for i in rows):
+                    return None  # A row that cannot be read could be this stock.
+                mine = [i for i in rows if str(i["StkCode"]).strip() == symbol]
+                if any(_int(i.get("TradeKind")) is None for i in mine):
+                    return None
+                mine = [i for i in mine if _int(i.get("TradeKind")) == 0]
+                sellable, stock = ([_int(i.get(name)) for i in mine] for name in ("TradingQty", "StockQty"))
+                if any(c is None or c < 0 for c in sellable + stock):
+                    return None
+                return max(sum(sellable), sum(stock))
+            self._released = released(ended, available)
+        now -= self._released
+        return now if now + adding > self.max_holding else None
+
+    def inventory_rows(self):
+        """The account's stock rows for the holding cap, read at most every INVENTORY_EVERY seconds
+        (each query can fail and end the session); None when unreadable."""
+        if self._inventory is None or self._last_report - self._inventory[0] >= INVENTORY_EVERY:
+            store = self.broker.store_summary()
+            rows = store.get("StkStoreList") if isinstance(store, dict) else None
+            self._inventory = (self._last_report, rows if isinstance(rows, list) else None)
+        return self._inventory[1]
 
     def sell(self, row, intent, local):
         today = local.date()
@@ -680,8 +759,8 @@ class Executor(ReconciliationMixin, SettlementMixin):
                 return False  # The exact reservation must be there.
             if self.usage_before(order, today, orders) != sent_usage:
                 return False  # Today's usage of this side changed since it was checked.
-            if request.side == "buy":
-                return True
+            if request.side == "buy":  # The reservation itself is already counted in the total.
+                return total(intents, orders, today.isoformat()) - self._released <= self.max_holding
             # Sell: re-derive what may be sold, and the lowest price, from the same snapshot.
             own = [o for o in orders if o.intent_id == row.id]
             bought, cost, sold = position(own)
@@ -753,8 +832,10 @@ class Executor(ReconciliationMixin, SettlementMixin):
 
     # -- cancel ------------------------------------------------------------
     def cancel(self, row, local):
-        """Cancel today's open orders once each; the intent ends at the close (or when none was sent).
+        """Cancel today's open orders; the intent ends at the close (or when none was sent).
 
+        A cancel that did not go out, has no clear answer, or was cut off by a crash is tried again
+        (CANCEL_TRIES per run) once a newer report still shows the order open. A refusal is final.
         Cancels go out until CANCEL_END (the provider's own limit), later than new orders. Anything
         not taken back by then, or a cancel refused or unclear, is told to the owner at once."""
         today = local.date()
@@ -788,9 +869,15 @@ class Executor(ReconciliationMixin, SettlementMixin):
             return
         kind = json.loads(row.payload).get("kind", "STOCK")
         for order in orders:
-            if (order.cancel_state or order.state != "accepted" or not order.order_no
+            if (order.cancel_state in ("sent", "rejected") or order.state != "accepted" or not order.order_no
                     or order.report_status in TERMINAL_STATUS or order.filled >= order.shares):
-                continue  # One attempt per order; unknown orders wait for their order number.
+                continue  # Unknown orders wait for their order number.
+            tries, read = self._cancel_tries.get(order.request_id, (0, None))
+            if tries >= CANCEL_TRIES or (tries and read == self._last_report):
+                continue  # Given up, or no newer report yet since the last try.
+            if order.cancel_state and not self._seen.get(order.request_id):
+                continue  # Tried before: only again when this run's report shows the order, still open.
+            self._cancel_tries[order.request_id] = (tries + 1, self._last_report)
             if not ledger.move_order(order, cancel_state="requested"):
                 continue
             request = so.OrderRequest(action="cancel", symbol=order.symbol, side=order.side, board=order.board,
@@ -814,11 +901,19 @@ class Executor(ReconciliationMixin, SettlementMixin):
                                                         trading_day=True, original=original, confirmed=CONFIRMED,
                                                         guard=same_order)
                 state = {"accepted": "sent", "rejected": "rejected"}.get(outcome.state, "unknown")
+            except so.OrderNotSent:  # Failed before the SDK call: certainly not cancelled yet.
+                state = "not_sent"
             except Exception:
                 state = "unknown"
-            ledger.move_order(order, cancel_state=state)
-            if state != "sent":  # One attempt only: the owner has to look now.
-                word = "被元大拒絕" if state == "rejected" else "結果不明"
+            given_up = state in ("not_sent", "unknown") and tries + 1 >= CANCEL_TRIES
+            ledger.move_order(order, cancel_state="gave_up" if given_up else state)
+            if state in ("not_sent", "unknown") and tries == 0:  # Said at the first failure, not after the last.
+                word = "沒有送出" if state == "not_sent" else "結果不明"
+                self.notice(row, f"{order.request_id}:cancel_retry",
+                            f"{order.symbol} 委託 {order.order_no} 的撤單{word}，現在仍可能成交。系統會再試，"
+                            "急的話請直接到元大 App 刪單。")
+            if state == "rejected" or given_up:  # The owner has to look now.
+                word = {"rejected": "被元大拒絕", "not_sent": "一直沒有送出"}.get(state, "結果不明")
                 self.notice(row, f"{order.request_id}:cancel_{state}",
                             f"{order.symbol} 委託 {order.order_no} 的撤單{word}，可能還會成交，請到元大 App 確認並自行刪單。")
 
@@ -837,13 +932,29 @@ class Executor(ReconciliationMixin, SettlementMixin):
     def flush_notices(self, limit=5):
         if self.notify_send is None:
             return
-        for notice in ledger.pending_notices(limit):
+        now = self._now if self._now is not None else datetime.now(TAIPEI).timestamp()
+        if now < self._notices_after:
+            return
+        began = time.monotonic()
+        due = [n for n in ledger.pending_notices(500) if self._notice_tries.get(n.event_id, (0, 0))[1] <= now]
+        due.sort(key=lambda n: self._notice_tries.get(n.event_id, (0, 0))[0])  # One bad notice never holds up others.
+        for notice in due[:limit]:
             try:
                 self.notify_send(notice.owner, notice.text, notice.event_id)
-                ledger.mark_notice(notice.event_id, True)
-                self.counters.notices_sent += 1
             except Exception:
+                # A short LINE outage must not use up every try within seconds.
+                failures = self._notice_tries.get(notice.event_id, (0, 0))[0] + 1
+                wait = NOTICE_RETRY[min(failures, len(NOTICE_RETRY) - 1)]
+                now += time.monotonic() - began
+                self._notice_tries[notice.event_id] = (failures, now + wait)
+                # LINE is slow or down: at most one timeout per NOTICE_PAUSE, so cancels, orders
+                # and reports are not kept waiting behind a queue of notices.
+                self._notices_after = now + NOTICE_PAUSE
                 ledger.mark_notice(notice.event_id, False)
+                return
+            ledger.mark_notice(notice.event_id, True)
+            self._notice_tries.pop(notice.event_id, None)
+            self.counters.notices_sent += 1
 
 
 def needs_settle(today, read_rows=None):

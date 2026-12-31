@@ -21,7 +21,7 @@ def test_problem_alerts_owner_once_a_day():
     sent = []
     result = lc.run(KEY, snapshot=lambda: ('row_changed', {}, []), send=lambda *a: sent.append(a),
                     today=date(2026, 12, 22))
-    assert result == {'state': 'problem', 'problem': 'row_changed', 'alerted': True}
+    assert result == {'state': 'problem', 'problem': 'row_changed', 'alerted': True, 'certificate': 'unknown'}
     assert sent == [(KEY['TRADE_OWNER_LINE_ID'], lc.ALERT, 'ledger_check:2026-12-22')]
 
 
