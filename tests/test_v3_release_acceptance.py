@@ -68,7 +68,8 @@ def _candidate(root, db, label, *, manager=False, research=False):
                 if process.poll() is not None:
                     break
                 try:
-                    if _request(base, "/health") == (200, {"status": "ok"}):
+                    code, body = _request(base, "/health")
+                    if code == 200 and body.get("status") == "ok":
                         break
                 except (URLError, TimeoutError, ConnectionError):
                     pass
@@ -107,10 +108,11 @@ def _request(base, path, *, token=None, payload=None):
 
 
 def _verify_health(base):
-    assert _request(base, "/health") == (200, {"status": "ok"})
+    code, body = _request(base, "/health")
+    assert code == 200 and body["status"] == "ok" and set(body) <= {"status", "rss_mb"}
     status, ready = _request(base, "/ready")
     assert status == 200 and {k: ready[k] for k in ("status", "database")} == {"status": "ok", "database": "ok"}
-    assert set(ready) <= {"status", "database", "database_ms"}
+    assert set(ready) <= {"status", "database", "database_ms", "rss_mb"}
     assert _request(base, "/version") == (200, {"version": VERSION})
 
 
