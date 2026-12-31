@@ -220,6 +220,8 @@ def test_survivorship_report_compares_with_and_without_delisted_stocks(tmp_path)
     # Delisted while held; the code then trades again at another level, as another company.
     (tmp_path / '2222.json').write_text(json.dumps(rising[:75] + [[day, 900, 900] for day in days[80:]]))
     (tmp_path / '3333.json').write_text(json.dumps([[day, 50, 50] for day in days[80:]]))
+    with pytest.raises(ValueError):
+        report(tmp_path, {})
     out = report(tmp_path, {'2222': days[78], '3333': days[10]})
     assert out['listed'] == 1 and out['delisted'] == 1
     row = out['holding'][30]
