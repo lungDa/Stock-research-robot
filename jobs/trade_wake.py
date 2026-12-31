@@ -74,6 +74,18 @@ def keyless_has_work(day):
     return needs_run(day, read_rows=ledger.live_intents())
 
 
+def alert_work(env):
+    """The owner has a LINE price alert (上限／下限) set: the watcher evaluates it during the session."""
+    import re
+    owner = env.get('TRADE_OWNER_LINE_ID', '').strip()
+    if not re.fullmatch(r'U[0-9a-fA-F]{32}', owner):
+        return False
+    from app.services.accounts import can_use_personal
+    from app.services.price_alerts import list_rules
+    return bool(can_use_personal(owner)) and any(
+        isinstance(rule, dict) and ('upper' in rule or 'lower' in rule) for rule in list_rules(owner).values())
+
+
 from jobs.github_dispatch import send_retrying  # noqa: E402  (shared; old name kept here)
 
 
@@ -86,7 +98,11 @@ def run(env=None, *, clock=time.time, sleep=time.sleep, is_session=None, has_wor
         read = read or get
         is_session = is_session or (lambda day: calendar_session(day, read))
     if has_work is None:
-        has_work = keyless_has_work
+        try:
+            alerts = alert_work(env)   # Same answer for every day: read once.
+        except Exception:
+            alerts = False             # Order work is still checked; alerts wait for the next wake.
+        has_work = lambda day: keyless_has_work(day) or alerts  # noqa: E731
     if has_settle is None:
         from app.trading import live_ledger
         from app.trading.live_executor import needs_settle

@@ -83,9 +83,24 @@ def safety(env, read):
                            for name in so.BUY_LIMIT_VARS + so.SELL_LIMIT_VARS}}
 
 
+ALERT_STOP = (13, 30)   # Price alerts follow the regular session only.
+
+
+def alert_watch(env, read, write, monotonic, send=None):
+    """The owner's price-alert watcher for this run, or None (no owner configured)."""
+    owner = env.get('TRADE_OWNER_LINE_ID', '').strip()
+    if not re.fullmatch(r'U[0-9a-fA-F]{32}', owner):
+        return None
+    from app.services.accounts import can_use_personal
+    from app.services.price_alert_watch import AlertWatch
+    from app.services.price_alerts import list_rules
+    return AlertWatch(owner, rules=list_rules, eligible=can_use_personal, send=send or line_send,
+                      read=read, write=write, monotonic=monotonic)
+
+
 def run(env=None, *, session_factory=ys.SparkSession, clock=time.time, sleep=time.sleep,
         read=None, write=None, trading_day=None, reserve=None, executor_factory=None, needs_orders=None, needs_settle=None,
-        monotonic=time.monotonic):
+        monotonic=time.monotonic, alerts=None):
     from app import db
     from app.services.trading_calendar import session as is_session
     env = os.environ if env is None else env
@@ -117,7 +132,10 @@ def run(env=None, *, session_factory=ys.SparkSession, clock=time.time, sleep=tim
     result['orders_due'] = orders_due
     if not production:
         result['orders_env'] = 'not_prod'
-    if not orders_due and not sl.active_wants(clock(), read(sl.WANT_KEY, {})):
+    if alerts is None and production:
+        alerts = alert_watch(env, read, write, monotonic)
+    alert_symbols = alerts.symbols(now) if alerts is not None and minute < ALERT_STOP else []
+    if not orders_due and not alert_symbols and not sl.active_wants(clock(), read(sl.WANT_KEY, {})):
         return {**result, 'state': 'idle'}  # Nobody asked recently (e.g. a stale queued run).
     # Every start is one SPARK login, and the account has a daily login cap: count before logging in.
     if not reserve(f'spark:live:login:{now.date().isoformat()}', sl.LOGINS_PER_DAY):
@@ -184,6 +202,9 @@ def run(env=None, *, session_factory=ys.SparkSession, clock=time.time, sleep=tim
                         quotes, _ = session.watchlist(wants)
                         fetched = clock()
                         docs = {sl.QUOTE_PREFIX + sym: sl.compact(snap, fetched) for sym, snap in quotes.items()}
+                    if alerts is not None and (local.hour, local.minute) < ALERT_STOP:
+                        # Its own guarded query: an alert failure never stops this loop.
+                        alerts.poll(lambda symbols: session.watchlist(symbols)[0], lambda: _local(clock))
                     docs[sl.HEARTBEAT_KEY] = {'state': 'running', 'at': clock(), 'symbols': len(wants),
                                                'orders': allow}
                     try:
@@ -211,6 +232,8 @@ def run(env=None, *, session_factory=ys.SparkSession, clock=time.time, sleep=tim
         result['state'] = 'failed'
         result['error'] = type(exc).__name__ if type(exc).__name__ in SAFE_ERRORS else 'exception'
     finally:
+        if alerts is not None:
+            result.update(alerts.counts)   # Counts only (public log).
         try:
             write({sl.HEARTBEAT_KEY: {'state': 'stopped', 'at': clock()}, **certificate})
         except Exception:

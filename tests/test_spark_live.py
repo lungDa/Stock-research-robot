@@ -123,7 +123,7 @@ class FakeSession:
 
 
 def run_job(start, *, steps=3, wants=None, heartbeat=None, trading_day=True, write=None, reserve=None,
-            needs_orders=lambda day: False, env_extra=None, **extra):
+            needs_orders=lambda day: False, env_extra=None, session_cls=None, **extra):
     clock = {'t': start.timestamp()}
     store = {sl.WANT_KEY: wants if wants is not None else {'2330.TW': start.timestamp()},
              sl.HEARTBEAT_KEY: heartbeat or {}}
@@ -131,7 +131,7 @@ def run_job(start, *, steps=3, wants=None, heartbeat=None, trading_day=True, wri
     sessions = []
 
     def factory(settings, log_dir=None, allow_orders=False):
-        sessions.append(FakeSession(settings, log_dir))
+        sessions.append((session_cls or FakeSession)(settings, log_dir))
         sessions[-1].allow_orders = allow_orders
         return sessions[-1]
 
@@ -392,3 +392,54 @@ def test_failed_query_is_named_without_its_message():
             raise ys.SparkError('query_failed', 'S981R1234567 secret')
     result, _, _ = run_job(at(9, 0), wants={}, needs_orders=lambda day: True, executor_factory=Odd)
     assert 'query' not in result and 'S981R' not in str(result)
+
+
+class FakeAlerts:
+    def __init__(self, symbols):
+        self._symbols, self.seen = symbols, []
+        self.counts = {'alert_symbols': len(symbols), 'alerts_sent': 0}
+
+    def symbols(self, local):
+        return list(self._symbols)
+
+    def poll(self, fetch, now_fn):
+        self.seen.append(sorted(fetch(self._symbols)))
+
+
+def test_price_alerts_alone_start_the_watcher_and_are_polled_without_storing_quotes():
+    alerts = FakeAlerts(['2317.TW'])
+    result, writes, sessions = run_job(at(10, 0), wants={}, alerts=alerts)
+    assert result['state'] == 'ok' and result['alert_symbols'] == 1
+    assert sessions[0].calls[0] == ['2317.TW'] and alerts.seen[0] == ['2317.TW']
+    assert all(sl.QUOTE_PREFIX + '2317.TW' not in docs for docs in writes)
+    assert '2317' not in json.dumps(result)
+
+
+def test_price_alerts_use_their_own_query_and_never_stop_the_loop():
+    alerts = FakeAlerts(['2317.TW'])
+    result, writes, sessions = run_job(at(10, 0), alerts=alerts)
+    assert sessions[0].calls[:2] == [['2330.TW'], ['2317.TW']]
+    assert sl.QUOTE_PREFIX + '2330.TW' in writes[1] and sl.QUOTE_PREFIX + '2317.TW' not in writes[1]
+    from app.services.price_alert_watch import AlertWatch
+    broken = AlertWatch('U' + '0' * 32, rules=lambda o: {'2317.TW': {'upper': '1', 'updated_at': 'x'}},
+                        eligible=lambda o: True, send=None, read=None, write=None, monotonic=lambda: 0.0)
+
+    class Failing(FakeSession):
+        def watchlist(self, symbols):
+            if symbols == ['2317.TW']:
+                raise RuntimeError('alert query')
+            return super().watchlist(symbols)
+    result, writes, _ = run_job(at(10, 0), alerts=broken, session_cls=Failing)
+    assert result['state'] == 'ok' and result['alert_poll_errors'] >= 1
+
+
+def test_no_alerts_after_the_session_and_idle_without_any_work():
+    result, _, sessions = run_job(at(13, 31), wants={}, alerts=FakeAlerts(['2317.TW']))
+    assert result['state'] == 'closed' and not sessions          # past the last start
+    result, _, sessions = run_job(at(10, 0), wants={}, alerts=FakeAlerts([]))
+    assert result['state'] == 'idle' and not sessions
+
+
+def test_alert_watch_needs_a_line_owner():
+    assert job.alert_watch({}, None, None, None) is None
+    assert job.alert_watch({'TRADE_OWNER_LINE_ID': 'U' + 'a' * 32}, None, None, None) is not None
