@@ -178,3 +178,52 @@ def test_report_applies_limits_and_shows_the_difference(monkeypatch):
     assert result['limit_rules'] == 'unavailable'
     assert result['backtests']['1']['10']['summary']['count'] == 1
     assert any('未套用漲跌停' in text for text in result['limitations'])
+
+
+def test_delisted_stock_closes_at_the_assumed_price_instead_of_vanishing():
+    prices = _prices([100.] * 8 + [50., 40.])
+    end = prices.index[-1] + pd.Timedelta(5, unit='D')
+    states = ['open'] * 9 + ['down']
+    signals = _buy(prices, 0)
+    kept_out = backtest(prices, signals, end, 1, 10, allow_missing_opens=True, asset_type='STOCK', limit_states=states)
+    assert kept_out['trades'] == [] and kept_out['limit_fills']['open_positions'] == 1
+    args = dict(allow_missing_opens=True, asset_type='STOCK', limit_states=states,
+                delisted_at=end - pd.Timedelta(1, unit='D'), final_price=40.)
+    trial = backtest(prices, signals, end, 1, 10, **args)
+    assert trial['trades'][0]['return'] == pytest.approx(-.6)
+    assert trial['trades'][0]['exit_reason'] == 'delisted' and trial['limit_fills']['delisted_exits'] == 1
+    assert trial['limit_fills']['open_positions'] == 0
+    # An exit signal on the locked last day cannot sell either; the half sold earlier stays sold.
+    stamp = [index + pd.Timedelta(9, unit='h') for index in prices.index]
+    managed = backtest(prices, signals, end, 1, 10, management={stamp[7]: 'reduce', stamp[8]: 'exit'}, **args)
+    assert managed['trades'][0]['return'] == pytest.approx((50 + 40) / 200 - 1)
+    # Nobody knew of the delisting before it happened.
+    early = backtest(prices, signals, prices.index[-1], 1, 10, **args)
+    assert early['trades'] == [] and early['limit_fills']['open_positions'] == 1
+    on_the_day = backtest(prices, signals, args['delisted_at'], 1, 10, **args)
+    assert on_the_day['trades'] == trial['trades']
+    # Halted to the end: the reduction never filled either, so all of it closes at the final price.
+    gaps = prices.where(prices.index < prices.index[7])
+    halted = backtest(gaps, signals, end, 1, 10, management={stamp[6]: 'reduce'},
+                      **{**args, 'limit_states': ['open'] * 7 + ['unknown'] * 3})
+    assert halted['trades'][0]['return'] == pytest.approx(-.6) and halted['trades'][0]['reduction'] is None
+    with pytest.raises(ValueError):
+        backtest(prices, signals, end, 1, 10, **{**args, 'final_price': None})
+
+
+def test_survivorship_report_compares_with_and_without_delisted_stocks(tmp_path):
+    import json
+    from scripts.report_survivorship import report
+    days = [day.strftime('%Y-%m-%d') for day in pd.bdate_range('2025-01-01', periods=90)]
+    rising = [[day, 100 + i * .5, 100 + i * .5] for i, day in enumerate(days)]
+    (tmp_path / '1111.json').write_text(json.dumps(rising))
+    # Delisted while held; the code then trades again at another level, as another company.
+    (tmp_path / '2222.json').write_text(json.dumps(rising[:75] + [[day, 900, 900] for day in days[80:]]))
+    (tmp_path / '3333.json').write_text(json.dumps([[day, 50, 50] for day in days[80:]]))
+    out = report(tmp_path, {'2222': days[78], '3333': days[10]})
+    assert out['listed'] == 1 and out['delisted'] == 1
+    row = out['holding'][30]
+    assert row['delisted_only_last_price'] == {**row['delisted_only_last_price'], 'trades': 1}
+    assert abs(row['delisted_only_last_price']['mean_net_return']) < .15
+    assert row['delisted_only_worthless']['mean_net_return'] < -.99
+    assert row['with_delisted_last_price']['trades'] == row['survivors_only']['trades'] + 1

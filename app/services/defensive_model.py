@@ -155,7 +155,7 @@ class BacktestRiskPolicy:
 
 def backtest(adjusted_opens, signals, as_of, years, holding_sessions, *,
              allow_missing_opens=False, management=None, asset_type=None, policy=None,
-             limit_states=None):
+             limit_states=None, delisted_at=None, final_price=None):
     """Enter at the next session open and avoid overlapping trades in one symbol.
 
     Signals are indexed by the time they became available and contain their
@@ -168,6 +168,11 @@ def backtest(adjusted_opens, signals, as_of, years, holding_sessions, *,
     limit_states (limit_fills.opening_states, one per session) adds fill rules: a buy fills only
     at an open known not to be limit-up, otherwise the signal is void; a sell waits, still
     holding, for the first open known not to be limit-down. Without it every open fills.
+
+    A delisted stock's open positions would otherwise vanish from the results. With delisted_at
+    (effective time, needs limit_states and asset_type) a position still held by then is closed
+    there at final_price: an assumed value such as the last traded price, or almost 0 for the
+    worst case, never a real fill.
     """
     if years not in LOOKBACK_YEARS or holding_sessions not in HOLDING_SESSIONS:
         raise ValueError('unsupported backtest window')
@@ -183,6 +188,15 @@ def backtest(adjusted_opens, signals, as_of, years, holding_sessions, *,
         limit_states = list(limit_states)
         if len(limit_states) != len(adjusted_opens) or not set(limit_states) <= STATES:
             raise ValueError('one limit state per session is required')
+
+    if (delisted_at is None) != (final_price is None):
+        raise ValueError('a delisting needs both its date and an assumed final price')
+    if delisted_at is not None and (limit_states is None or asset_type is None
+                                    or not isfinite(final_price) or final_price <= 0):
+        raise ValueError('a delisting needs limit states, an asset type and a positive price')
+    settled = delisted_at is not None and delisted_at <= as_of   # Not known before it happens.
+    if settled:
+        prices = prices.loc[prices.index < delisted_at]
 
     def sellable(position):
         """First session from `position` on whose open a sell can fill, or None by as_of."""
@@ -203,7 +217,7 @@ def backtest(adjusted_opens, signals, as_of, years, holding_sessions, *,
     equity = peak = 1.0
     streak = triggers = blocked = paused = unpriced = 0
     blocked_until = -1
-    limit_up_entries = unknown_entries = delayed_exits = delay_sessions = open_positions = 0
+    limit_up_entries = unknown_entries = delayed_exits = delay_sessions = open_positions = delisted_exits = 0
     for available_at, signal in sorted(signals.items()):
         if not start <= available_at <= as_of or signal['action'] != 'buy':
             continue
@@ -233,29 +247,37 @@ def backtest(adjusted_opens, signals, as_of, years, holding_sessions, *,
                 reduced = reductions[reduction]
         if limit_states is not None and exit_ < len(prices):
             planned, exit_ = exit_, sellable(exit_)
-            if exit_ is None:   # Still unsold at as_of: no result, and no later entry either.
+            if exit_ is None and settled:
+                exit_ = planned = len(prices)
+            elif exit_ is None:   # Still unsold at as_of: no result, and no later entry either.
                 last_exit = len(prices)
                 open_positions += 1
                 continue
             delayed_exits += exit_ > planned
             delay_sessions += exit_ - planned
-            if reduced is not None:
+            if reduced is not None and exit_ < len(prices):
                 reduced = sellable(reduced)   # Not None: the exit itself is sellable.
                 if reduced >= exit_:
                     reduced = None   # Both sells wait for the same open: one full exit.
-        if exit_ >= len(prices) or pd.isna(prices.iloc[exit_]):
+        closed_out = settled and exit_ >= len(prices)
+        if closed_out:   # len(prices) stands for the delisting itself, after the last session.
+            exit_, exit_reason = len(prices), 'delisted'
+            reduced = None if reduced is None else sellable(reduced)
+            delisted_exits += 1
+        elif exit_ >= len(prices) or pd.isna(prices.iloc[exit_]):
             # The position would still be held until its planned exit, so no other entry may
             # start before it; skipping the trade must not free earlier sessions (look-ahead).
             last_exit = exit_
             unpriced += 1
             open_positions += 1
             continue
-        exit_price = prices.iloc[exit_]
+        exit_price = final_price if closed_out else prices.iloc[exit_]
         legs = ((float(exit_price), 1.0),) if reduced is None else (
             (float(prices.iloc[reduced]), .5), (float(exit_price), .5))
         exit_price = sum(price * fraction for price, fraction in legs)
         trade = {
-            'entry': prices.index[entry].isoformat(), 'exit': prices.index[exit_].isoformat(),
+            'entry': prices.index[entry].isoformat(),
+            'exit': (delisted_at if closed_out else prices.index[exit_]).isoformat(),
             'return': float(exit_price / prices.iloc[entry] - 1),
             'holding_sessions': int(exit_ - entry), 'level': signal['level'],
             'benchmark': signal['benchmark'],
@@ -263,7 +285,7 @@ def backtest(adjusted_opens, signals, as_of, years, holding_sessions, *,
         for key in ('regime', 'regime_descriptive'):
             if key in signal:
                 trade[key] = signal[key]
-        if management is not None:
+        if management is not None or closed_out:
             trade['exit_reason'] = exit_reason
             trade['reduction'] = prices.index[reduced].isoformat() if reduced is not None else None
         if asset_type is not None:
@@ -313,7 +335,8 @@ def backtest(adjusted_opens, signals, as_of, years, holding_sessions, *,
         result['limit_fills'] = {
             'limit_up_entries': limit_up_entries, 'unknown_entries': unknown_entries,
             'delayed_exits': int(delayed_exits), 'delay_sessions': int(delay_sessions),
-            'open_positions': open_positions}
+            'open_positions': open_positions,
+            **({'delisted_exits': delisted_exits} if delisted_at is not None else {})}
         result['limitations'].append(
             '開盤為漲停視為買不到（訊號作廢），開盤為跌停視為賣不掉（順延到可賣出的開盤）；'
             '開盤缺價或無法核對漲跌停的日子也不成交。截止日仍未賣出的部位不列入績效。'
