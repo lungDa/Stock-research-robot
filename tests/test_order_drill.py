@@ -163,6 +163,23 @@ def test_a_cancel_does_not_wait_for_a_report_that_keeps_failing():
     assert [r.action for r in broker.sent] == ['new', 'cancel']
 
 
+def test_a_cancel_cut_off_by_a_crash_is_told_when_reports_keep_failing():
+    arm(**ODD)
+    broker, notices = Broker(), []
+    executor = make(broker)
+    run(executor, at(DAY1, 9, 0, 5))
+    ledger.request_cancel('i' * 20, base.OWNER)
+    broker.before_send = lambda request: (_ for _ in ()).throw(Crash())
+    with pytest.raises(Crash):
+        run(executor, at(DAY1, 9, 5))
+    broker.before_send = None
+    broker.order_trade_report = lambda: (_ for _ in ()).throw(ConnectionError('report'))
+    drop_lease()
+    with pytest.raises(ConnectionError):
+        run(make(broker, notices=notices), at(DAY1, 9, 6))
+    assert [k for _, _, k in notices if k.endswith(':cancel_retry')]
+
+
 def test_dying_right_after_a_refused_cancel_still_tells_the_owner(monkeypatch):
     from app.providers import yuanta_spark as ys
     arm(**ODD)

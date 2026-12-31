@@ -919,7 +919,12 @@ class Executor(ReconciliationMixin, SettlementMixin):
             if tries >= CANCEL_TRIES or (tries and read == self._last_report):
                 continue  # Given up, or no newer report yet since the last try.
             if order.cancel_state and not self._seen.get(order.request_id):
-                continue  # Tried before: only again when this run's report shows the order, still open.
+                # Tried before (or cut off by a crash): only again when this run's report shows the
+                # order, still open. Until such a report comes, the owner has to know.
+                self.notice(row, f"{order.request_id}:cancel_retry",
+                            f"{order.symbol} 委託 {order.order_no} 的撤單還沒有確認，現在仍可能成交。系統會再查，"
+                            "急的話請直接到元大 App 刪單。")
+                continue
             self._cancel_tries[order.request_id] = (tries + 1, self._last_report)
             if not ledger.move_order(order, cancel_state="requested"):
                 continue

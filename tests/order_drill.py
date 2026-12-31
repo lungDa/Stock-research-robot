@@ -278,11 +278,13 @@ def reset_ledger():
 class Episode:
     """A few sessions of one account. `calm`: no faults and no surprises, so nothing may freeze."""
 
-    def __init__(self, seed, *, plan=None, calm=False, faults=None, days=3, single=False):
+    def __init__(self, seed, *, plan=None, calm=False, faults=None, days=3, single=False,
+                 cancel=False):
         self.rng = random.Random(seed)
         r = self.rng
         # single: a calm market with one planned fault, which may freeze but must break no rule.
         self.calm, self.single, self.days = calm or single, single, DAYS[:days]
+        self.cancel = cancel          # The owner takes the first order back on the first morning.
         if plan is None and not self.calm:
             plan = {r.randint(1, 3500): r.choice(('die', 'die', 'error', 'down')) for _ in range(r.randint(1, 8))}
         self.faults = faults or Faults(plan)
@@ -326,6 +328,8 @@ class Episode:
                 left = b.resting(o)
                 if left and r.random() < .25:
                     b.fill(o, left if o['board'] == 'regular' or r.random() < .5 else r.randint(1, left))  # Whole lots.
+        if self.cancel and f'{local:%H:%M}' == '09:10' and local.date() == self.days[0]:
+            ledger.request_cancel(f'{1:020x}', OWNER)
         if self.calm:
             return
         b.lag = timedelta(minutes=r.choice((0, 0, 0, 1, 3)))
@@ -474,10 +478,10 @@ def main(argv=None):
 def sweep(seed, kind, part, parts):
     _own_database()
     seed, part, parts = int(seed), int(part), int(parts)
-    total = Episode(seed, calm=True, days=2).run().faults.n
+    total = Episode(seed, calm=True, days=2, cancel=True).run().faults.n
     ends, bad = Counter(), {}
     for n in range(1 + part, total + 1, parts):
-        e = Episode(seed, faults=Faults({n: kind}), days=2, single=True)
+        e = Episode(seed, faults=Faults({n: kind}), days=2, single=True, cancel=True)
         try:
             e.run()
             if not e.faults.fired:   # Same seed, same steps: point n must exist.
