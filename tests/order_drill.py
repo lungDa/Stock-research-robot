@@ -241,8 +241,8 @@ class DrillBroker:
                     raise Violation('sent without a stored reservation')
                 intent = s.get(ledger.LiveIntent, row.intent_id)
                 asked, state, key = json.loads(intent.payload), intent.state, intent.id
-                found = set(s.scalars(select(ledger.LiveOrder.request_id).where(
-                    ledger.LiveOrder.code == 'more_bought')))
+                found = {tuple(x) for x in s.execute(select(ledger.LiveOrder.intent_id, ledger.LiveOrder.trade_date)
+                         .where(ledger.LiveOrder.code == 'more_bought'))}   # One mark covers that day's buys.
             stopped = bool(db.get('trade:kill', False))
         finally:
             self.faults.armed = armed
@@ -283,7 +283,7 @@ class DrillBroker:
         risk = sum((self.resting(b) * b['price'] for b in self.of(side='buy')), Decimal(0)) + sum(
             (self.held(i)[1] for i in {b['intent'] for b in self.orders}), Decimal(0))
         # A fill no report ever showed is outside the cap until the next session finds it (known limit).
-        risk -= sum((q * p for b in self.of(side='buy', late=True) if b['request'] not in found
+        risk -= sum((q * p for b in self.of(side='buy', late=True) if (b['intent'], b['day'].isoformat()) not in found
                      for q, p, _ in b['fills']), Decimal(0))
         if risk > MAX_HOLD:
             raise Violation(f'over the total holding cap: {risk}')
