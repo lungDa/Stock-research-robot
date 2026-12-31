@@ -127,6 +127,7 @@ def run(env=None, *, session_factory=ys.SparkSession, clock=time.time, sleep=tim
     started = clock()
     log_dir = tempfile.mkdtemp(prefix='spark-log-')
     failures = []
+    certificate = {}
     session = None
     try:
         with ys.pfx_from_env(env, failures) as pfx:
@@ -136,6 +137,8 @@ def run(env=None, *, session_factory=ys.SparkSession, clock=time.time, sleep=tim
             session = session_factory(settings, log_dir=log_dir, allow_orders=allow)
             result['orders_allowed'] = allow
             result['safety'] = safety(env, read)
+            if production:  # PROD's certificate only; stored with the heartbeats, also when the login fails.
+                result['certificate'], certificate = ys.cert_expiry_docs(pfx, env)
             with session:
                 result['state'] = 'running'
                 if executor_factory is None:
@@ -147,7 +150,8 @@ def run(env=None, *, session_factory=ys.SparkSession, clock=time.time, sleep=tim
                 executor = executor_factory(session) if orders_due and production else None
                 executor_errors = 0
                 next_order_check = monotonic() + ORDER_CHECK_SECONDS
-                write({sl.HEARTBEAT_KEY: {'state': 'running', 'at': clock(), 'symbols': 0}})
+                write({sl.HEARTBEAT_KEY: {'state': 'running', 'at': clock(), 'symbols': 0, 'orders': allow},
+                       **certificate})
                 misses = 0
                 while True:
                     tick = clock()
@@ -180,7 +184,8 @@ def run(env=None, *, session_factory=ys.SparkSession, clock=time.time, sleep=tim
                         quotes, _ = session.watchlist(wants)
                         fetched = clock()
                         docs = {sl.QUOTE_PREFIX + sym: sl.compact(snap, fetched) for sym, snap in quotes.items()}
-                    docs[sl.HEARTBEAT_KEY] = {'state': 'running', 'at': clock(), 'symbols': len(wants)}
+                    docs[sl.HEARTBEAT_KEY] = {'state': 'running', 'at': clock(), 'symbols': len(wants),
+                                               'orders': allow}
                     try:
                         write(docs)
                         misses = 0
@@ -207,7 +212,7 @@ def run(env=None, *, session_factory=ys.SparkSession, clock=time.time, sleep=tim
         result['error'] = type(exc).__name__ if type(exc).__name__ in SAFE_ERRORS else 'exception'
     finally:
         try:
-            write({sl.HEARTBEAT_KEY: {'state': 'stopped', 'at': clock()}})
+            write({sl.HEARTBEAT_KEY: {'state': 'stopped', 'at': clock()}, **certificate})
         except Exception:
             failures.append('heartbeat')
         failures += list(getattr(session, 'cleanup_failures', []) or [])
