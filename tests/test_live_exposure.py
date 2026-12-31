@@ -277,3 +277,14 @@ def test_a_failed_inventory_read_for_a_buy_does_not_come_before_another_orders_s
     with pytest.raises(ConnectionError):
         run(make(broker, cap=Decimal('20000')), at(DAY2, 9, 0, 5))
     assert [r.side for r in broker.sent][-1] == 'sell'
+
+
+@pytest.mark.parametrize('bad', [{'TradeKind': None}, {'StkCode': None}, {'TradingQty': None}, {'StockQty': 'x'}])
+def test_an_unreadable_inventory_row_releases_nothing(bad):
+    broker = Broker()
+    cap = Decimal('10000')
+    held_then_next_day(broker, cap)
+    assert ledger.move_intent(ledger.get_intent('a' * 20), state='cancelled', reason='owner_cancel')
+    broker.store['StkStoreList'][0].update({'TradingQty': 0, 'StockQty': 0, **bad})
+    run(make(broker, cap=cap), at(DAY2, 9, 0, 5))
+    assert len(buys(broker)) == 1

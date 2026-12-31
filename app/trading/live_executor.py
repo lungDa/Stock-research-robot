@@ -547,7 +547,12 @@ class Executor(ReconciliationMixin, SettlementMixin):
                 shares the owner sold cannot be told apart."""
                 if rows is None or live_shares.get(symbol):
                     return None
-                mine = [i for i in rows if str(i.get("StkCode", "")).strip() == symbol and _int(i.get("TradeKind")) == 0]
+                if any(not isinstance(i, dict) or not str(i.get("StkCode") or "").strip() for i in rows):
+                    return None  # A row that cannot be read could be this stock.
+                mine = [i for i in rows if str(i["StkCode"]).strip() == symbol]
+                if any(_int(i.get("TradeKind")) is None for i in mine):
+                    return None
+                mine = [i for i in mine if _int(i.get("TradeKind")) == 0]
                 sellable, stock = ([_int(i.get(name)) for i in mine] for name in ("TradingQty", "StockQty"))
                 if any(c is None or c < 0 for c in sellable + stock):
                     return None
