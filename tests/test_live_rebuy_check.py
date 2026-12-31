@@ -79,31 +79,27 @@ def test_what_the_brokers_lots_say(detail, stock, code):
          'TradeDate': d if isinstance(d, str) else f'{d:%Y/%m/%d}'} for d, q in detail]
     lots = {} if detail == 'no list' else {'UnGainLossDetailList': rows}
     summary = {'StkStoreList': [] if stock is None else [{'StkCode': '2330', 'TradeKind': 0, 'StockQty': stock}]}
-    assert check.problem(lots, summary, '2330', DAY1.isoformat(), [], DAY2.isoformat()) == code
+    assert check.problem(lots, summary, '2330', DAY1.isoformat(), []) == code
 
 
 def order(day, side, filled):
     return ledger.LiveOrder(state='closed', side=side, symbol='2330', trade_date=day.isoformat(), filled=filled)
 
 
-@pytest.mark.parametrize('held, sold, code', [(40, 0, ''), (0, 0, 'not_updated'), (0, 40, ''), (30, 40, 'sold_since'),
-                                              (0, 41, 'sold_since'),
+@pytest.mark.parametrize('held, sold, code', [(40, 0, ''), (0, 0, 'not_updated'), (0, 40, 'sold_since'), (40, 1, 'sold_since'),
                                               (50, 40, 'bought_more')])
-def test_sells_since_that_day_are_taken_into_account(held, sold, code):
+def test_nothing_is_proved_once_a_sell_went_out(held, sold, code):
     lots = {'UnGainLossDetailList': [{'StkCode': '2330', 'TradeKind': 0, 'StockQty': held,
                                       'TradeDate': f'{DAY1:%Y/%m/%d}'}]}
     summary = {'StkStoreList': [{'StkCode': '2330', 'TradeKind': 0, 'StockQty': held}]}
-    orders = [order(DAY1, 'buy', 40), order(DAY2, 'sell', sold)]
-    assert check.problem(lots, summary, '2330', DAY1.isoformat(), orders, DAY2.isoformat()) == code
-    if sold:                                  # A day later nothing about it can be proved any more.
-        assert check.problem(lots, summary, '2330', DAY1.isoformat(), orders, DAY3.isoformat()) == (
-            'bought_more' if held > 40 else 'sold_since')
+    orders = [order(DAY1, 'buy', 40)] + ([order(DAY2, 'sell', sold)] if sold else [])
+    assert check.problem(lots, summary, '2330', DAY1.isoformat(), orders) == code
 
 
-def test_failing_queries_end_two_runs_then_only_hold_the_buy():
+def test_a_failing_query_ends_one_run_then_only_holds_the_buy():
     broker, notices = first_day(), []
     broker.unrealized_detail = lambda symbol: (_ for _ in ()).throw(ConnectionError())
-    for minute in (1, 2):
+    for minute in (1,):
         drop_lease()
         with pytest.raises(ConnectionError):
             run(make(broker), at(DAY2, 9, minute))
@@ -117,6 +113,23 @@ def test_failing_queries_end_two_runs_then_only_hold_the_buy():
     new_day(broker, DAY3)
     run(make(broker), at(DAY3, 9, 0, 5))   # Readable again: it goes on by itself.
     assert buys(broker) == [100, 100]
+
+
+def test_the_check_comes_before_a_sell_that_fills_at_once():
+    broker = first_day(seen=40, late=40)
+    broker.store['StkStoreList'][0].update(TradingQty=80, OddTradingQty=80, StockQty=80)
+    real = broker.place_stock_order
+
+    def fills_at_once(request, **kw):
+        answer = real(request, **kw)
+        if request.side == 'sell':
+            broker.fill(request, request.shares, 990.0)
+            broker.lots = [{**broker.lots[0], 'StockQty': 40}]
+            broker.store['StkStoreList'][0].update(StockQty=40)
+        return answer
+    broker.place_stock_order = fills_at_once
+    run(make(broker), at(DAY2, 9, 0, 5))
+    assert buys(broker) == [100] and [r.side for r in broker.sent] == ['buy', 'sell']
 
 
 def test_the_last_check_refuses_more_than_confirmed(monkeypatch):

@@ -176,7 +176,7 @@ class DrillBroker:
         return {'StkStoreList': rows}
 
     def unrealized_detail(self, symbol):
-        """Lots still held, oldest sold first; sells made today are not taken off yet."""
+        """Lots still held, oldest sold first, today's sells included."""
         self.faults.hit('broker:lots')
         symbol, lots = symbol.split('.')[0], []
         for o in sorted(self.of(symbol=symbol, side='buy'), key=lambda o: o['day']):
@@ -224,6 +224,8 @@ class DrillBroker:
             self.faults.hit('broker:order:after')
         except Outage:
             fate = 'lost'            # The real provider answers "unknown" when the call itself fails.
+        if self.late and request.action == 'new' and self.rng.random() < .3:
+            self.fill(self.orders[-1], self.orders[-1]['shares'])   # Filled before any report shows it.
         if fate == 'lost':
             return ys.OrderOutcome('unknown', 'reply_failed')
         return ys.OrderOutcome('accepted', '', request.order_no if request.action == 'cancel' else self.orders[-1]['no'])

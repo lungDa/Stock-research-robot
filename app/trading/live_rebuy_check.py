@@ -15,7 +15,7 @@ from app.trading.live_calculations import _int, reached_broker
 
 HELD = "rebuy_held"      # LiveIntent.reason once more shares showed up: no more buying, for good.
 CHECKED = "rebuy_checked"   # LiveOrder.code: the broker's lots agreed once; never judged again.
-FAILURES_PER_DAY = 2     # A failed query ends the broker session; do not use up the day's restarts.
+FAILURES_PER_DAY = 1     # It runs before the day's sells and a failed query ends the session: once only.
 TEXT = {
     "bought_more": "元大顯示先前掛單那天買進的股數比系統紀錄多，可能那筆其實已經買到，或你自己在 App 買過",
     "not_updated": "元大的持股明細比系統已知的買進少，可能還沒更新，或你在 App 賣過",
@@ -58,7 +58,7 @@ def _shares(rows, symbol):
     return out
 
 
-def problem(detail, summary, symbol, day, orders, today):
+def problem(detail, summary, symbol, day, orders):
     """'' when the broker's lots agree that nothing more was bought on `day`, else a TEXT code.
 
     orders: every ledger order (all intents: lots do not say which order they came from)."""
@@ -77,14 +77,10 @@ def problem(detail, summary, symbol, day, orders, today):
         held += shares if when == day else 0
     mine = [o for o in orders if o.symbol == symbol]
     bought = sum(o.filled for o in mine if o.side == "buy" and o.trade_date == day)
-    sold = sum(o.filled for o in mine if o.side == "sell" and o.trade_date == today)
     if held > bought:
         return "bought_more"
-    if any(o.side == "sell" and day < o.trade_date < today and reached_broker(o) for o in mine):
-        return "sold_since"   # Not judged before a session with sells: a late sell report could hide a late buy.
+    if any(o.side == "sell" and o.trade_date > day and reached_broker(o) for o in mine):
+        return "sold_since"   # That sell, even one not reported yet, may have taken hidden shares of that day.
     if sum(shares for _, shares in lots) < sum(shares for _, shares in stock):
         return "incomplete"
-    # Every share of that day we know of is either still held or was sold by us since. More sells
-    # than that took other lots, maybe hidden ones of that day: no longer comparable.
-    left_by_sells = bought - held
-    return "sold_since" if sold > left_by_sells else "not_updated" if sold < left_by_sells else ""
+    return "not_updated" if held < bought else ""
