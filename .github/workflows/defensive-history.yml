@@ -28,6 +28,10 @@ jobs:
           cache: pip
           cache-dependency-path: requirements-worker.txt
       - run: pip install --disable-pip-version-check -r requirements-worker.txt
+      - name: Measure database latency (read-only, milliseconds only)
+        timeout-minutes: 1
+        continue-on-error: true
+        run: python -m jobs.db_latency
       - name: Advance benchmark coverage
         run: |
           python -c "from app.db import engine; assert engine.dialect.name == 'postgresql'"
