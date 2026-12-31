@@ -121,7 +121,7 @@ def test_top10_does_not_change_the_rows_four_mode_gets(worker, monkeypatch):
         'TW': {'2330': {'date': str(target)}, '_meta': {'complete': True}},
         'TWO': {'6488': {'date': '1999-01-01'}, '_meta': {'complete': True}}})  # Top 10 empties TWO.
 
-    def refresh(user, day, snapshots=None, deadline=None):
+    def refresh(user, day, snapshots=None, deadline=None, **_):
         seen['TWO'] = snapshots['TWO']
         return {'rankings': {'sample': ['one']}}
     monkeypatch.setattr(reporting, 'refresh_cached', refresh)

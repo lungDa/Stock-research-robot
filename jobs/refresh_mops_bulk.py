@@ -54,7 +54,8 @@ FCF_YEARS = 5
 YIELD_YEARS = 5
 PAIR = ('operating_cash_flow', 'capital_expenditure')
 # The field this job owns under each provenance; only those are ever revised or retracted.
-OWN = {'cash_dividend_per_share': PROVENANCE['t05st09sub'], 'cash_yield_pct': PROVENANCE['yield'],
+OWN = {'eps': PROVENANCE['t163sb04'],
+       'cash_dividend_per_share': PROVENANCE['t05st09sub'], 'cash_yield_pct': PROVENANCE['yield'],
        'operating_cash_flow': PROVENANCE['tifrs'], 'capital_expenditure': PROVENANCE['tifrs']}
 YIELD_BASIS = 'resolved_fiscal_year_dividend / unadjusted_year_end_close'
 # Stage 2 of the XBRL cash dividends paid (stage 1: shadow_dividends). Only a year listed here,
@@ -275,6 +276,35 @@ def market_map(snapshots, allowed):
     return out
 
 
+# Two official MOPS summaries print full-year EPS (t163sb04 income, t51sb02 ratios). Where they
+# disagree for a company neither is trusted: its t163sb04 EPS is not written (and ours is
+# withdrawn) until the pages agree or another source settles it. 2025: 14 of 1,971 differ.
+EPS_TOLERANCE = 0.011
+
+
+class _AllExcept(frozenset):
+    """Keep set for a retraction: every code except the listed ones."""
+
+    def __contains__(self, code):
+        return not frozenset.__contains__(self, code)
+
+
+def eps_disputes(snapshots):
+    """{(market, year): {code: (income_eps, ratio_eps)}} where both pages print a value."""
+    out = {}
+    for (report, market, year), snap in snapshots.items():
+        if report != 't163sb04':
+            continue
+        ratios = (snapshots.get(('t51sb02', market, year)) or {}).get('data') or {}
+        found = {}
+        for code, row in (snap.get('data') or {}).items():
+            mine, other = row.get('eps'), (ratios.get(code) or {}).get('eps')
+            if mine is not None and other is not None and abs(mine - other) > EPS_TOLERANCE:
+                found[code] = (mine, other)
+        out[(market, year)] = found
+    return out
+
+
 def collect(snapshots, allowed=None):
     """Replay stored snapshots into per-symbol updates and per-field retractions.
 
@@ -285,16 +315,25 @@ def collect(snapshots, allowed=None):
     updates = {}
     retract = {}
     markets = market_map(snapshots, allowed if allowed is not None else _AllCodes())
+    disputes = eps_disputes(snapshots)
     for (report, market, year), snap in snapshots.items():
         as_of = snap.get('as_of', '')
         data = snap.get('data', {})
         if report == 'close':
             continue
         seen = set()
+        disputed = disputes.get((market, year), {}) if report == 't163sb04' else {}
+        if report == 't163sb04' and ('t51sb02', market, year) in snapshots:
+            # Only a company whose two pages disagree loses our EPS; absence never does.
+            retract[(SUFFIX[market], year, 'eps')] = _AllExcept(disputed)
         for code, fields in observations(report, market, year, data, as_of).items():
             suffix = SUFFIX[market] if market in SUFFIX else markets.get(code)
             if not suffix:
                 continue
+            if code in disputed:
+                fields = {f: v for f, v in fields.items() if f != 'eps'}
+                if not fields:
+                    continue
             updates.setdefault(code + '.' + suffix, {}).setdefault(year, {}).update(fields)
             seen.add((suffix, code))
         if report == 't05st09sub':
@@ -779,6 +818,9 @@ def run(seconds=1200, max_requests=60, db=None, fetch=None, now=None, today=None
                      if isinstance(stored.get(key), dict) and stored[key].get('schema') == SCHEMA}
         result['snapshots'] = len(snapshots)
         updates, retract = collect(snapshots, allowed)
+        # Company codes are public; values stay out of the log.
+        result['eps_disputed'] = {f'{market}:{year}': sorted(found)
+                                  for (market, year), found in sorted(eps_disputes(snapshots).items()) if found}
         result['outside_universe'] = sum(1 for s in updates if s not in allowed)
         try:
             extra, gone, result['dividend_promotion'] = dividend_promotion(db, allowed)
@@ -835,13 +877,16 @@ def dry_run_summary(store, years, today=None):
                     counts.setdefault(field, {}).setdefault(year, 0)
                     counts[field][year] += 1
     # What the six-factor coverage audit would actually accept from these rows.
-    current_year = (today or datetime.now(timezone.utc).date()).year
+    if today is None:
+        from app.services.freshness import local_now
+        today = local_now().date()
+    audit_day = today
     six = {}
     symbols = sorted(k.split(':', 2)[2] for k in store if k.startswith('financial:official:'))
     for symbol in symbols:
         try:
             result = from_documents(symbol, {'financial:official:' + symbol: store['financial:official:' + symbol]},
-                                    current_year=current_year)
+                                    today=audit_day)
         except ValueError:
             continue
         for field, gaps in result['missing_years'].items():
@@ -871,7 +916,7 @@ def main():
             parser.error(f'unknown report(s): {",".join(sorted(unknown))}')
         result = run(seconds=args.seconds, max_requests=args.max_requests, db=store.as_db(),
                      today=date.today(), allowed=_AllCodes(), reports=reports)
-        result['dry_run'] = dry_run_summary(store, HISTORY_YEARS, today=date.today())
+        result['dry_run'] = dry_run_summary(store, HISTORY_YEARS)
     else:
         result = run(seconds=args.seconds, max_requests=args.max_requests)
     print(json.dumps(result, ensure_ascii=False, default=str), flush=True)

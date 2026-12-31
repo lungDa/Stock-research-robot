@@ -135,7 +135,7 @@ def listing_years():
     return out
 
 
-def pre_listing(six, listed_year, current_year):
+def pre_listing(six, listed_year, current_year, ends=None):
     """Required items for years before the stock was first listed on its
     current exchange, and how many of them are missing. None when the listing
     year is unknown. Coverage itself is unchanged."""
@@ -144,12 +144,14 @@ def pre_listing(six, listed_year, current_year):
     from jobs.v26_six_factor_coverage import HISTORY_YEARS, DIVIDEND_YEARS
     years={'eps':HISTORY_YEARS,'roe_pct':HISTORY_YEARS,'fcf':HISTORY_YEARS,'cash_yield_pct':HISTORY_YEARS,
            'cash_dividend_years':DIVIDEND_YEARS}
+    from jobs.v26_six_factor_coverage import field_ends
+    ends=ends or field_ends(None, current_year)
     expected=missing=0
     for field,span in years.items():
-        early=[y for y in range(current_year-span,current_year) if y<listed_year]
+        early=[y for y in range(ends[field]-span+1,ends[field]+1) if y<listed_year]
         expected+=len(early)
         missing+=len(set(early)&set(six['missing_years'].get(field,[])))
-    if current_year-1<listed_year:   # revenue CAGR for the last fiscal year
+    if ends['revenue_cagr']<listed_year:   # revenue CAGR for the last fiscal year
         expected+=1
         missing+=int(bool(six['missing_years'].get('revenue_cagr')))
     return {'expected':expected,'missing':missing}
@@ -165,8 +167,12 @@ def run():
     # stay free for the cash-sample check and the single final write.
     deadline = started + seconds_budget(os.getenv('COVERAGE_SECONDS'))
     now = time.time()
-    year_now=local_now().year
-    years = list(range(year_now - 1, year_now - 6, -1))
+    today=local_now().date();year_now=today.year
+    from jobs.v26_six_factor_coverage import field_ends
+    # Windows end at the latest fiscal year that is due (until the deadlines in
+    # app.services.fiscal_year the previous year is still being published and is not a gap).
+    ends=field_ends(today)
+    years = list(range(ends['eps'], ends['eps'] - 5, -1))
     markets = [get('universe:small:' + market, {}) for market in ('TW', 'TWO')]
     complete = all(m.get('complete') is True and m.get('rows') for m in markets)
     symbols = sorted({row.get('symbol') for m in markets for row in m.get('rows', [])
@@ -212,7 +218,7 @@ def run():
             quote = docs.get('quote:' + symbol, {})
             if quote.get('kind') == 'ETF':
                 continue
-            six = from_documents(symbol, docs, current_year=year_now)
+            six = from_documents(symbol, docs, today=today)
             six_known += six['complete_items']
             six_expected += six['expected_items']
             observations[symbol]={'six_known':six['complete_items'],'six_expected':six['expected_items'],
@@ -221,7 +227,7 @@ def run():
                 # Which years are missing (non-empty factors only), for the
                 # per-year diagnostic; same gaps as missing_by_factor.
                 'missing_years':{f:sorted(gaps) for f,gaps in six['missing_years'].items() if gaps}}
-            pre=pre_listing(six, listing.get(symbol), year_now)
+            pre=pre_listing(six, listing.get(symbol), year_now, ends)
             if pre is not None:
                 observations[symbol]['pre_listing']=pre
             for field, gaps in six['missing_years'].items():
@@ -272,7 +278,7 @@ def run():
                 cash_verified += 1
             else:
                 cash_missing.append(item['symbol'] + ':' + str(item['year']))
-    rolling=accumulate(rolling_previous,symbols,observations,year_now,now,bool(trusted))
+    rolling=accumulate(rolling_previous,symbols,observations,year_now,now,bool(trusted),window=ends)
     retained_priority=prioritize_missing([
         {'symbol':symbol,'missing_fields':row['six_expected']-row['six_known'],
          'requested_at':row['waiting_since']}

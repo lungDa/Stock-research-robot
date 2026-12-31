@@ -35,12 +35,19 @@ def load_catalogs(read_many, now=None):
 
 ALIASES={'台積電':'2330.TW','中華電':'2412.TW','中華電信':'2412.TW','鴻海':'2317.TW','台達電':'2308.TW','聯發科':'2454.TW','元大台灣50':'0050.TW','元大台灣五十':'0050.TW','元大高股息':'0056.TW','國泰永續高股息':'00878.TW','富邦台50':'006208.TW'}
 
+def _plain(name):
+    """Names compare without case, the exchange's '*' (non-10-dollar par) mark, or 臺/台."""
+    return str(name).strip().upper().replace('*','').replace('臺','台')
+
 def resolve_input(value):
     value=unicodedata.normalize('NFKC',value).strip().replace('臺','台')
-    if value.isascii():
+    # Some Taiwan names are plain letters (TPK-KY, GOGOLOOK, LINEPAY). US tickers have at most five
+    # letters and no "-KY", so only such input is worth a name lookup.
+    letters=value.isascii()
+    if letters and not (value.upper().endswith('-KY') or (value.isalpha() and len(value)>5)):
         return normalize(value)
     if value in ALIASES:return ALIASES[value]
-    matches=set()
+    matches=set();wanted=_plain(value)
     keys = {prefix + market: market for market in MARKETS
             for prefix in ('official:catalog:', 'official:snapshot:', 'fundamentals:index:')}
     for key, record in get_many(keys).items():
@@ -50,10 +57,11 @@ def resolve_input(value):
         if not isinstance(rows, dict):
             continue
         for code, row in rows.items():
-            if code != '_meta' and isinstance(row, dict) and str(row.get('name', '')).replace('臺', '台') == value:
+            if code != '_meta' and isinstance(row, dict) and _plain(row.get('name', '')) == wanted:
                 matches.add(code + '.' + keys[key])
     if len(matches)==1:return next(iter(matches))
     if len(matches)>1:raise ValueError('名稱對應多個標的，請指定代號：'+'、'.join(sorted(matches)))
+    if letters:return normalize(value)
     raise ValueError('尚無法確認這個名稱，請提供股票代號，例如2330或6488.TWO。')
 
 

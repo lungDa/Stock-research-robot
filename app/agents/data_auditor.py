@@ -2,10 +2,15 @@
 import math
 from app.agents.audit_policy import annual_reference, origin, provenance, rank_repairs
 from app.services.v26_coverage_adapter import CODE, PREFIXES, FIELDS, from_documents, _record
-from jobs.v26_six_factor_coverage import valid_record
+from jobs.v26_six_factor_coverage import field_ends, valid_record
 from app.services.data_queue import prioritize_missing
 
 def audit(symbols, documents, *, now, requests=None):
+    # Same fiscal windows as the coverage audit (per-factor publication deadlines, Taipei date).
+    from app.services.freshness import TAIPEI
+    day=now.astimezone(TAIPEI).date() if now.tzinfo else now.date()
+    ends=field_ends(day)
+    low,high=min(ends.values())-9,max(ends.values())  # ten dividend years is the longest window
     if not isinstance(symbols,(list,tuple)) or not 1<=len(symbols)<=20 or any(not isinstance(s,str) or not CODE.fullmatch(s) for s in symbols):
         raise ValueError("invalid symbols")
     if now.tzinfo is None:
@@ -32,7 +37,7 @@ def audit(symbols, documents, *, now, requests=None):
                 stale+=1
             clean={}
             for year,row in doc["rows"].items():
-                if not isinstance(year,str) or not year.isdigit() or len(year)!=4 or not annual_reference(now)-10<=int(year)<annual_reference(now) or not isinstance(row,dict):
+                if not isinstance(year,str) or not year.isdigit() or len(year)!=4 or not low<=int(year)<=high or not isinstance(row,dict):
                     continue
                 clean[year]=dict(row)
                 for field in FIELDS:
@@ -62,7 +67,7 @@ def audit(symbols, documents, *, now, requests=None):
                             unresolved.append((field,year))
                             if o[0] and p[0] and o[0]!=p[0]:
                                 independent.append((field,year))
-        result=from_documents(symbol,docs,current_year=annual_reference(now))
+        result=from_documents(symbol,docs,today=day)
         missing=result["expected_items"]-result["complete_items"]
         issues=len(set(conflicts+invalid))
         score=round(100*result["coverage_ratio"]*max(0,1-issues/result["expected_items"])*max(0,1-(stale+unknown-(len(PREFIXES)-present))/max(1,present)),2)
