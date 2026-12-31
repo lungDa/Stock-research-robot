@@ -261,6 +261,29 @@ drop, 168 exits are delayed (86 overnight) and the change is -7 to +8 TWD.
 Not covered: signals whose next hour had a bar without trades (10,698), which
 the replay already excludes and where a locked stock is most likely to end up.
 
+### Why the breakout loses (2026-12-31, exploration)
+
+`scripts/report_day_trade_losses.py` splits the replayed trades of 146 TWSE
+stocks (2024-02-16 to 2026-04-01) into parts, in bps of the entry value, with
+standard errors clustered by day. This describes seen data. It is not evidence
+for any variant and changes nothing in the registered v2 forward validation.
+
+| 60-minute exit | Signals | Gross | Slippage and ticks (5 bps a side) | Commission | Tax | Net |
+| --- | --- | --- | --- | --- | --- | --- |
+| As replayed | 9,204 | +2.4 (SE 2.0) | -43.5 | -29.0 | -30.0 | -99.9 |
+| Without the volume filter | 15,947 | -4.7 (SE 1.5) | -42.8 | -29.1 | -29.9 | -106.5 |
+
+The replay drops signals whose next hour has a bar without trades. That is only
+known afterwards, and it flatters the result by about 7 bps. Without it the
+signal has no gross advantage at any of the horizons from 15 minutes to 13:25.
+Groups by time of day, volatility, turnover, relative volume, price, gain on the
+day and market direction reach at most +18 bps gross (lowest turnover quarter,
+held to 13:25), below the lowest realistic cost of about 23 bps (halved
+day-trade tax, commission at 28% of the standard rate, no slippage at all).
+No further tuning is planned. This covers these stocks, dates and exits; it does
+not prove that no breakout rule can work. Signals whose entry bar had no trade
+stay excluded in both rows, and an exit bar without a trade uses the last price.
+
 ### Matched after-cost performance (exit phase 05)
 
 The ordinary-stock shadow replay adds `exit_performance`: the next-bar

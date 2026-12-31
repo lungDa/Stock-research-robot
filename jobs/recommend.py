@@ -177,6 +177,12 @@ def deliver(user,key,texts,dry_run,remaining,*,before_send=None,on_accept=None,s
             receipt=_line_request('line_push_failed',push_message,user,entry['text'],entry['retry_key'])
         else:
             receipt=_line_request('line_push_failed',push,user,entry['text'],entry['retry_key'])
+        # When LINE accepted it (seconds): jobs/line_delivery_stats measures the on-time rate.
+        # A 409 is a retry LINE had already accepted earlier, at a time we do not know.
+        if not (isinstance(receipt,dict) and receipt.get('http_status')==409):
+            entry.setdefault('accepted_at',time.time())
+        else:
+            entry.setdefault('accepted_at',None)
         if isinstance(receipt,dict):
             entry['acceptance']=receipt
             if on_accept is not None and receipt.get('delivery_status') == 'api_accepted_only':
