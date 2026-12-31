@@ -252,6 +252,7 @@ def render_swing(api, personal):
     st.caption(f"{benchmark_label}｜訊號日期 {result['as_of']}｜{'持有中' if holding else '未持有'}"
                f"｜風險 {'缺資料' if risk is None else f'Level {risk}'}"
                f"｜已驗證風險 {result['verified_risk_sessions']} 日｜進場訊號 {result['entry_signals']} 次")
+    st.info('回測範圍：只有目前仍在上市櫃的股票。已下市的股票查不到，所以整體績效可能偏高。')
     years = st.selectbox('回測期間', (1, 3, 5), key='defensive_swing_years',
                          format_func=lambda value: f'近 {value} 年')
     managed = ('managed_backtests' in result and st.toggle(
