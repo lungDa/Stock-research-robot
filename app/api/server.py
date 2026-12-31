@@ -155,8 +155,22 @@ app.include_router(paper_router)
 from app.api.limits import quote_lock
 class Symbol(BaseModel): symbol:str=Field(max_length=25)
 class Notice(BaseModel): enabled:bool
+def _rss_mb():
+    """This process's resident memory (Linux VmRSS), MB; None elsewhere. No data, one small file."""
+    try:
+        with open('/proc/self/status', encoding='ascii') as status:
+            for line in status:
+                if line.startswith('VmRSS:'):
+                    return int(line.split()[1]) // 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
 @app.get('/health')
-def health(): return {'status':'ok'}
+def health():
+    rss = _rss_mb()
+    return {'status':'ok', **({'rss_mb': rss} if rss is not None else {})}
 
 @app.get('/version')
 def version():
@@ -180,7 +194,9 @@ def ready():
         with Session() as session:session.execute(text('SELECT 1'))
         # Render-to-database readiness latency: connection management (pool pre-ping) plus one
         # round trip and session cleanup. Latency only, no data.
-        return {'status':'ok','database':'ok','database_ms':int((time.monotonic()-started)*1000)}
+        rss=_rss_mb()
+        return {'status':'ok','database':'ok','database_ms':int((time.monotonic()-started)*1000),
+                **({'rss_mb':rss} if rss is not None else {})}
     except Exception:raise HTTPException(503,'資料庫暫不可用')
 @app.get('/defensive/swing/{symbol}')
 def defensive_swing(symbol: str, holding: bool = False, benchmark: str = 'combined',
