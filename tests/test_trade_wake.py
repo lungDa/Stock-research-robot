@@ -175,3 +175,19 @@ def test_late_failure_restarts_the_watcher_only_to_settle():
     assert sent == [tw.WATCHER] and result['state'] == 'watcher_missing'
     assert keys == [('trade:wake:settle:2026-12-16', tw.SETTLE_RESTARTS)] and alerts == ['settle_watchdog:2026-12-16']
     assert go(lambda key, cap: False)['error'] == 'restart_cap' and len(sent) == 1
+
+
+def test_price_alerts_count_as_work(monkeypatch):
+    import jobs.trade_wake as tw
+    monkeypatch.setattr(tw, 'keyless_has_work', lambda day: False)
+    monkeypatch.setattr(tw, 'alert_work', lambda env: True)
+    start = datetime(2026, 12, 14, 20, 0, tzinfo=sl.TAIPEI)
+    _, clock, sleep = clocked(start)
+    seen = []
+    result = tw.run({}, clock=clock, sleep=sleep, is_session=weekday, has_settle=lambda d: False,
+                    send=lambda wf, env: seen.append(wf), read=lambda k, d=None: d, reserve=lambda k, c: True)
+    assert seen and seen[0] in ('spark-live.yml', 'trade-wake.yml')
+    monkeypatch.setattr(tw, 'alert_work', lambda env: (_ for _ in ()).throw(RuntimeError('db')))
+    _, clock, sleep = clocked(start)
+    assert tw.run({}, clock=clock, sleep=sleep, is_session=weekday, has_settle=lambda d: False,
+                  send=lambda wf, env: None, read=lambda k, d=None: d, reserve=lambda k, c: True)['state'] == 'nothing'

@@ -571,6 +571,14 @@ def _gap_lines(user):
 
 _ALERT_HELP = '設定：股價提醒 2330 上限 1000 下限 900\n查詢：查股價提醒\n取消：股價提醒 2330 取消'
 _ALERT_PAUSED = '即時行情尚未接通，不會推播。'
+_ALERT_LIVE = ('盤中用元大即時成交價檢查，碰到上限或下限當天各推播一次，只提醒、不下單。'
+               '盤中程式已在執行時約一分鐘內生效，否則從下一個交易日開盤起。')
+
+
+def _alert_note(user):
+    import os
+    # Only the owner's alerts are watched (the SPARK watcher holds the owner's login).
+    return _ALERT_LIVE if user == os.getenv('TRADE_OWNER_LINE_ID', '').strip() else _ALERT_PAUSED
 
 
 def is_price_alert_command(text):
@@ -592,11 +600,11 @@ def price_alert_response(user, text, *, group=False):
             parts = [f"{assistant.display_symbol(symbol)}｜" + '｜'.join(
                 f"{label} {rule[key]}" for key, label in (('upper', '上限'), ('lower', '下限')) if key in rule)
                 for symbol, rule in rules.items()]
-            return '\n'.join([*(parts or ['沒有股價提醒。']), _ALERT_PAUSED])
+            return '\n'.join([*(parts or ['沒有股價提醒。']), _alert_note(user)])
         symbol = resolve(argument)
         if action == 'set':
             price_alerts.change_rule(user, symbol, updates=changes)
-            return '已儲存個人設定，請私訊查詢。' if group else f"已儲存 {assistant.display_symbol(symbol)} 股價提醒。\n{_ALERT_PAUSED}"
+            return '已儲存個人設定，請私訊查詢。' if group else f"已儲存 {assistant.display_symbol(symbol)} 股價提醒。\n{_alert_note(user)}"
         price_alerts.change_rule(user, symbol, remove=changes.get('side'), remove_all=changes.get('side') is None)
         return '已更新個人提醒，請私訊查詢。' if group else f"已更新 {assistant.display_symbol(symbol)} 股價提醒。"
     except ValueError as exc:

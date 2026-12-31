@@ -108,3 +108,10 @@ def test_no_signal_on_missing_calendar_close_or_rule_update():
     close=NOW.replace(hour=13,minute=31)
     assert alerts.evaluate_crossing(RULE,replace(EARLY,exchange_at=close-timedelta(seconds=5)),
                                     replace(newer,exchange_at=close),now=close,read=calendar) is None
+
+
+def test_alert_reply_says_live_only_for_the_owner(monkeypatch):
+    from app.channels import commands
+    monkeypatch.setenv('TRADE_OWNER_LINE_ID', 'Uowner')
+    assert commands._alert_note('Uowner') == commands._ALERT_LIVE
+    assert commands._alert_note('Ualice') == commands._ALERT_PAUSED
