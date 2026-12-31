@@ -674,3 +674,30 @@ def test_early_ready_counts_codes_the_dated_report_lists_without_a_trade():
     assert j._snapshots_complete({'TW': tw, 'TWO': two}, target, universe, seen) and seen == {'TWO': 0.99}
     two['_meta']['dated_no_close'] = codes[96:97]           # 97%: still waits
     assert not j._snapshots_complete({'TW': tw, 'TWO': two}, target, universe)
+
+
+def test_research_archive_is_written_after_every_push(monkeypatch):
+    from app.day_trader import reporting
+    from app.services import factor_archive
+    from app.providers import taiwan_official
+    j=setup_job(monkeypatch)
+    monkeypatch.setattr(taiwan_official,'snapshot',lambda market,**k:{
+        '2412' if market=='TW' else '6488':{'date':'2026-11-10','close':100,'name':'stock'},'_meta':{'complete':True}})
+    clock={'now':datetime(2026,11,10,19,18,tzinfo=TAIPEI)}
+    monkeypatch.setattr(j,'local_now',lambda:clock['now'])
+    monkeypatch.setattr(reporting,'preferences',lambda u:{'enabled':u=='Ualice'})
+    monkeypatch.setattr(reporting,'refresh_cached',lambda user,day,**kwargs:{'as_of':day,'rankings':{'long_term':[{'symbol':'2330.TW'}]}})
+    monkeypatch.setattr(reporting,'summary',lambda report:'four')
+    monkeypatch.setattr(j,'four_payload',lambda report,summary:summary(report))
+    monkeypatch.setattr(j,'quota',lambda:100)
+    order=[]
+    monkeypatch.setattr(j,'push',lambda *a:order.append('four'))
+    monkeypatch.setattr(j,'push_messages',lambda *a:order.append('top10'))
+    def failed(*a,**k):
+        order.append('archive factors');return 'failed_X'
+    monkeypatch.setattr(factor_archive,'keep_factors',failed)
+    monkeypatch.setattr(factor_archive,'keep',lambda *a:order.append('archive four') or 'kept')
+    def sleep(seconds):clock['now']+=timedelta(seconds=seconds)
+    result=j.run('evening',False,clock['now'],catch_up=True,early=True,sleep=sleep)
+    assert result['status']=='sent'   # A failed archive changes nothing for the reports.
+    assert order==['top10','four','archive factors','archive four']

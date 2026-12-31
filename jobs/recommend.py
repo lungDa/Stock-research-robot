@@ -1,4 +1,5 @@
 """交易日11:30/19:30排名，固定outbox及retry key防重送。"""
+from functools import partial as partial_call
 import argparse,json,time,uuid
 from datetime import datetime,time as dt_time
 from requests.exceptions import ConnectionError, HTTPError, RequestException, Timeout
@@ -531,6 +532,9 @@ def run(slot,dry_run=True,now=None,catch_up=False,*,observe_top10_acceptance=Non
                'four_seconds':four_inputs.get('four_seconds',0),
                'top10_seconds':stage_seconds.get('top10'),'top10_symbols':top10_out.get('symbols'),
                'collect_readers':COLLECT_READERS},flush=True)
+        for name,write in [*top10_out.get('archive',[]),*four_out.get('archive',[])]:
+            began=time.monotonic()
+            print({'stage':'research_archive','kind':name,'state':write(),'seconds':round(time.monotonic()-began,1)},flush=True)
         if errors:
             exc=errors[0]  # Top 10's error first; otherwise the four-mode one.
             exc.counts={'top10_messages_accepted':progress['top10'],'four_rank_messages_accepted':progress['four']}
@@ -647,6 +651,7 @@ def _run_top10(users,today,slot,target,now,dry_run,deadline,market_rows,send,req
         # The bounded existing price worker can repair one missing quote
         # per scheduled run without increasing the daily provider cap.
         gaps=coverage.pop('missing_price_symbols',None)
+        public_rows=coverage.pop('public_rows',None)
         if gaps is not None:
             put('market:price_gaps:'+str(target),{'at':time.time(),'target_date':str(target),'symbols':gaps})
         report={**rank(items,settings_for(user),today),'coverage':coverage,'target_date':str(target),'date':str(today),'slot':slot,'slot_label':'11:30' if slot=='morning' else '19:30','universe_partial':partial,'missing_markets':missing_markets,'generated_at':now.isoformat()}
@@ -656,6 +661,13 @@ def _run_top10(users,today,slot,target,now,dry_run,deadline,market_rows,send,req
         put('recommendations:'+('preview:' if dry_run else 'latest:')+user,report)
         send(user,key,texts,'top10')
         out['reports'].append({'matched':report['matched'],'round':report['round'],'coverage':coverage,'messages':len(texts)})
+        if slot=='evening' and not dry_run and not missing_markets and not out.get('archive'):
+            # What the market looked like, for later out-of-sample tests. run() writes it after
+            # every push has gone out.
+            from app.services.factor_archive import keep_factors
+            out.setdefault('archive',[]).append(('factors',partial_call(
+                keep_factors,items,coverage,target=target,now=now,scored_at=local_now().isoformat(),
+                public_rows=public_rows,missing_prices=gaps or (),partial=partial)))
 
 
 def _run_four(users,today,slot,target,dry_run,deadline,market_rows,send,out):
@@ -685,7 +697,8 @@ def _run_four(users,today,slot,target,dry_run,deadline,market_rows,send,out):
             send(user,four_key,[],'four')
             continue
         try:
-            four_report=refresh_cached(user,str(target),snapshots=snapshots,deadline=deadline)
+            candidates=[]
+            four_report=refresh_cached(user,str(target),snapshots=snapshots,deadline=deadline,candidates=candidates)
             for mode in FOUR_LABELS:
                 rows=(four_report.get('rankings') or {}).get(mode)
                 out['rows'][mode]=out['rows'].get(mode,0)+(len(rows) if isinstance(rows,list) else 0)
@@ -701,6 +714,10 @@ def _run_four(users,today,slot,target,dry_run,deadline,market_rows,send,out):
         if four_text:
             send(user,four_key,[four_text],'four')
             out['reports']+=1
+            if slot=='evening' and not dry_run:
+                from app.services.factor_archive import FOUR, keep
+                out.setdefault('archive',[]).append(('four',partial_call(
+                    keep,FOUR+user+':',target,{**four_report,'candidates':candidates})))
     four_inputs['four_seconds']=int(time.monotonic()-four_started)
 
 

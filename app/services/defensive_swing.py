@@ -13,6 +13,7 @@ from app.services.defensive_regime import regime_at
 from app.services.defensive_notifications import RISK_SNAPSHOT
 from app.services.defensive_research import market_context
 from app.services.freshness import TAIPEI
+from app.services.limit_fills import opening_states, without_limits
 from app.trading.return_costs import asset_type_for
 
 LABELS = {'buy': '建議買進', 'hold': '持續持有', 'watch': '觀望',
@@ -91,11 +92,31 @@ def report(symbol, now, *, holding=False, benchmark='combined'):
     # Keep the full exchange index. Missing bars suppress affected trades, not sessions.
     asset_type = asset_type_for(symbol)
 
-    def simulate(position_signals, run=backtest):
+    # Archives written before raw rows were kept cannot be checked: say so, keep the old fills.
+    raw_rows = history.get('raw_rows')
+    states = (opening_states(sessions, raw_rows, history.get('adjustment_events') or [], asset_type)
+              if raw_rows else None)
+
+    def simulate(position_signals, run=backtest, limit_states=states):
         return {str(years): {str(duration): run(
             opening_prices, signals, closes[-1], years, duration,
             allow_missing_opens=True, management=position_signals, asset_type=asset_type,
+            limit_states=limit_states,
         ) for duration in HOLDING_SESSIONS} for years in LOOKBACK_YEARS}
+
+    def with_control(position_signals):
+        """Each trial carries the same run with limit-locked opens filled, to show the difference."""
+        trials = simulate(position_signals)
+        if states is None:
+            return trials
+        control = simulate(position_signals, limit_states=without_limits(states))
+        for years, by_days in trials.items():
+            for days_held, trial in by_days.items():
+                other = control[years][days_held]
+                trial['without_limit_rules'] = {
+                    'trades': other['summary']['count'],
+                    'net_summary_by_slippage_bps': other['net_summary_by_slippage_bps']}
+        return trials
 
     today = str(end)
     action = (swing_action(prices[today], ma20[today], ma60[today], levels.get(today), holding)
@@ -104,7 +125,8 @@ def report(symbol, now, *, holding=False, benchmark='combined'):
         'state': 'evaluated', 'symbol': symbol, 'as_of': today, 'benchmark': benchmark,
         'action': action, 'label': LABELS[action], 'risk_level': levels.get(today),
         'verified_risk_sessions': len(levels), 'entry_signals': len(signals),
-        'backtests': simulate(None), 'managed_backtests': simulate(management),
+        'limit_rules': 'daily_open_10pct' if states is not None else 'unavailable',
+        'backtests': with_control(None), 'managed_backtests': with_control(management),
         'risk_policy_comparison': {'fixed': simulate(None, compare_risk_policies),
                                    'managed': simulate(management, compare_risk_policies)},
         'limitations': [
@@ -115,5 +137,7 @@ def report(symbol, now, *, holding=False, benchmark='combined'):
             '多空分類為電子類指數趨勢（收盤相對 60 日均線與均線 20 日斜率），不是整體大盤；'
             '嚴格模式只用訊號當時已觀測到的指數收盤，補抓的歷史資料歸為未知。',
             '風控對照（連虧 3 筆或回撤 10% 後暫停 20 個交易日）為研究參數，不是實單設定。',
+            '只能回測目前仍有資料的股票，已下市的股票不在內（幸存者偏誤），跨股票彙整的績效可能偏高。',
+            *(['這檔的歷史檔沒有原始價格，未套用漲跌停成交限制。'] if states is None else []),
         ],
     }

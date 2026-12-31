@@ -309,6 +309,10 @@ def _paid_or_resolved(r):
     return r.get('cash_dividend_per_share',paid)
 
 
+def _tidy(v):
+    """Drop float noise, so growth of exactly 5% is not 5.000000000000004 and past a '> 5' rule."""
+    return round(v,9)
+
 def value_for(data,rows,metric,years,today,*,market_check=None):
     if metric in ANNUAL:
         end=latest_annual_year(rows,metric,years,today)
@@ -323,14 +327,15 @@ def value_for(data,rows,metric,years,today,*,market_check=None):
             return None if vals is None else sum(1 for _ in _positive_prefix(vals))
         key={'eps_latest':'eps','eps_avg':'eps','yield_avg':'cash_yield_pct','roe_avg':'roe_pct','revenue_cagr':'revenue'}.get(metric)
         if metric=='yield_avg':
-            return _yield_avg(selected)[0]
+            value=_yield_avg(selected)[0]
+            return None if value is None else _tidy(value)
         if key:
             vals=series(key)
             if vals is None:return None
             if metric=='eps_latest':return vals[0]
             if metric=='revenue_cagr':
-                return ((vals[0]/vals[-1])**(1/years)-1)*100 if vals[-1]>0 and vals[0]>=0 else None
-            return sum(vals)/len(vals)
+                return _tidy(((vals[0]/vals[-1])**(1/years)-1)*100) if vals[-1]>0 and vals[0]>=0 else None
+            return _tidy(sum(vals)/len(vals))
         ocf=series('operating_cash_flow');capex=series('capital_expenditure')
         if ocf is None or capex is None:return None
         if not all(_fcf_pair_consistent(r) for r in selected):return None
@@ -339,7 +344,7 @@ def value_for(data,rows,metric,years,today,*,market_check=None):
         div=series('cash_dividends_paid')
         if div is None:return None
         # 無股利且FCF為正視為足以覆蓋，避免除以0；FCF非正仍不符合。
-        return min(a/b if b>0 else (1 if a>0 else 0) for a,b in zip(fcf,div))
+        return _tidy(min(a/b if b>0 else (1 if a>0 else 0) for a,b in zip(fcf,div)))
     if data.get('data_status')=='stale':return None
     if data.get('symbol','').endswith(('.TW','.TWO')):
         from app.services.freshness import market_usable

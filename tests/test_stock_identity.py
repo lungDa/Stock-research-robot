@@ -125,3 +125,22 @@ def test_financial_feeds_use_one_shared_read(monkeypatch):
     assert status['available_feeds'] == 1
     assert status['total_feeds'] == len(finance.TW_DATASETS)
     assert status['feeds'][0]['latest_record_date'] == '2026-10-01'
+
+
+def test_letter_only_taiwan_names_resolve_and_us_tickers_do_not_look_up(monkeypatch):
+    from app.services import stock_identity as service
+    reads = []
+
+    def read(keys):
+        reads.append(keys)
+        return {'official:catalog:TW': {'data': {'3673': {'name': 'TPK-KY'}, '6902': {'name': 'GOGOLOOK'}}},
+                'official:catalog:TWO': {'data': {'6741': {'name': '91APP*-KY'}}}}
+    monkeypatch.setattr(service, 'get_many', read)
+    assert service.resolve_input('tpk-ky') == '3673.TW'
+    assert service.resolve_input('GOGOLOOK') == '6902.TW'
+    assert service.resolve_input('91APP-KY') == '6741.TWO'
+    assert len(reads) == 3
+    for ticker in ('AAPL', 'GOOGL', 'BRK-B', '2330', '6488.TWO'):
+        service.resolve_input(ticker)
+    assert len(reads) == 3
+    assert service.resolve_input('UNKNOWNX') == 'UNKNOWNX'   # As before: left to the quote source.

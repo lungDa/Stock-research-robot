@@ -389,9 +389,10 @@ def _official_close(quote, official):
     return row['close'] if row else None
 
 
-def refresh_cached(user, target_date=None, *, snapshots=None, deadline=None):
+def refresh_cached(user, target_date=None, *, snapshots=None, deadline=None, candidates=None):
     """Bounded personal watchlist report. Reads DB caches, never calls providers.
 
+    candidates: optional list that receives every stock's scores (research archive).
     snapshots: optional target-day market snapshots (jobs.recommend) used for
     stocks whose cached quote is not dated target_date."""
     import time
@@ -488,6 +489,7 @@ def refresh_cached(user, target_date=None, *, snapshots=None, deadline=None):
                   # summaries that fail verification = ordinary data gap.
                   mode_status={'intraday':'awaiting_minute_feed'} if rows and not minute_found else {})
     put('four_rankings:latest:'+user,report)
+    if candidates is not None:candidates.extend(rows)
     return report
 
 def summary(report):

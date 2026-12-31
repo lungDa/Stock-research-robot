@@ -642,3 +642,41 @@ def test_combined_cash_column_with_any_split_column_is_refused():
     html = "<html><body><center>股利分派情形彙總表 股利所屬年度:108</center><table>" + head + row + "</table></body></html>"
     with pytest.raises(mb.ContractError, match='ambiguous'):
         mb.parse_dividends(html, 'sii', 2019)
+
+
+def _eps_snaps(income, ratios):
+    s = lambda d: {'schema': job.SCHEMA, 'at': 1e9, 'as_of': '2026-12-31', 'data': d}
+    out = {('t163sb04', 'otc', 2025): s({c: {'eps': e, 'revenue_thousand': 10.0} for c, e in income.items()})}
+    if ratios is not None:
+        out[('t51sb02', 'otc', 2025)] = s({c: {'eps': e, 'roe_pct': 5.0} for c, e in ratios.items()})
+    return out
+
+
+def test_disputed_eps_is_withheld_and_our_old_value_withdrawn():
+    snaps = _eps_snaps({'7780': 0.51, '6488': 2.0, '6264': -0.5, '5000': 1.0},
+                       {'7780': 5.06, '6488': 2.005, '6264': 0.5})       # 5000: no ratio row
+    assert set(job.eps_disputes(snaps)[('otc', 2025)]) == {'7780', '6264'}
+    updates, retract = job.collect(snaps, {'7780.TWO', '6488.TWO', '6264.TWO', '5000.TWO'})
+    assert 'eps' not in updates['7780.TWO'][2025] and 'revenue' in updates['7780.TWO'][2025]
+    assert updates['6488.TWO'][2025]['eps'][0] == 2.0 and updates['5000.TWO'][2025]['eps'][0] == 1.0
+    keep = retract[('TWO', 2025, 'eps')]
+    assert '7780' not in keep and '6488' in keep and '5000' in keep and '9999' in keep
+    meta = job.source('t163sb04', 2025, 'TWD_PER_SHARE', 'b', '2026-12-01', market='otc')
+    other = {'provenance': 'TPEx_eps', 'as_of': '2026-12-01'}
+    store = FakeDB({
+        'financial:official:7780.TWO': {'rows': {'2025': {'eps': 0.51, 'field_sources': {'eps': meta}}}},
+        'financial:official:6264.TWO': {'rows': {'2025': {'eps': 0.5, 'field_sources': {'eps': other}}}},
+        'financial:official:6488.TWO': {'rows': {'2025': {'eps': 2.0, 'field_sources': {'eps': meta}}}}})
+    out = job.write(updates, retract, {'7780.TWO', '6488.TWO', '6264.TWO', '5000.TWO'}, store.db())
+    assert out['retracted'] == 1
+    assert 'eps' not in store['financial:official:7780.TWO']['rows']['2025']
+    assert store['financial:official:6264.TWO']['rows']['2025']['eps'] == 0.5   # another source: untouched
+    assert store['financial:official:6488.TWO']['rows']['2025']['eps'] == 2.0
+
+
+def test_eps_returns_once_the_pages_agree_and_nothing_is_withdrawn_without_ratios():
+    agreed = _eps_snaps({'7780': 5.06}, {'7780': 5.06})
+    updates, retract = job.collect(agreed, {'7780.TWO'})
+    assert updates['7780.TWO'][2025]['eps'][0] == 5.06 and '7780' in retract[('TWO', 2025, 'eps')]
+    _, alone = job.collect(_eps_snaps({'7780': 0.51}, None), {'7780.TWO'})
+    assert ('TWO', 2025, 'eps') not in alone

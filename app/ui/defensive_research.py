@@ -276,6 +276,14 @@ def render_swing(api, personal):
                                     ('max_consecutive_losses', '最長連虧', 'd')):
                 value = net[key]
                 row[label] = format(value, fmt) if value is not None else '—'
+        fills = trial.get('limit_fills')
+        if fills is not None:
+            before = trial['without_limit_rules']['net_summary_by_slippage_bps'][str(slippage)]['cumulative_return']
+            row['不計漲跌停的淨累積報酬'] = format(before, '.2%') if before is not None else '—'
+            row['漲停買不到'] = fills['limit_up_entries']
+            row['順延賣出'] = fills['delayed_exits']
+            row['無法核對而未買'] = fills['unknown_entries']
+            row['截止仍未賣出'] = fills['open_positions']
         rows.append(row)
     st.dataframe(rows, hide_index=True)
     if any('net_summary_by_slippage_bps' in trial for trial in comparisons.values()):

@@ -244,7 +244,22 @@ Dates before 2017-04-28 are outside this model's coverage.
 ATR reports include the paired tick-adjusted 60-minute result; trailing
 also links the matching fixed ATR result by scenario. These are research
 stress prices, not observed or guaranteed fills. The replay does not model
-daily price limits, market depth, payment settlement, or order execution.
+market depth, payment settlement, or order execution. It also fills orders at
+the daily price limits; `app/day_trader/limit_stress.py` measures that effect
+afterwards, on past data only, without feeding back into the replay or the
+registered forward validation. A buy at an open on limit-up is dropped; a sell
+while locked at limit-down waits for the first later traded bar that opens
+above the limit, also on following sessions. On 158 TWSE stocks from
+2024-02-15 to 2026-04-01 (`scripts/report_limit_stress.py`, 9,218 matched
+signals, 23 exits, 5 bps slippage per side) 104 signals were dropped and 22
+single exits delayed, 17 of them overnight. Mean net results stay between
+-2,558 and -2,495 TWD per 1,000-share trade; the change is -1 to +6 TWD, from
+the dropped signals, and within 0.3 TWD on the trades that remain. The archive
+has no closing auction, so its previous close can differ from the official
+one; with every price within 1% of a limit treated as locked, 307 signals
+drop, 168 exits are delayed (86 overnight) and the change is -7 to +8 TWD.
+Not covered: signals whose next hour had a bar without trades (10,698), which
+the replay already excludes and where a locked stock is most likely to end up.
 
 ### Matched after-cost performance (exit phase 05)
 
