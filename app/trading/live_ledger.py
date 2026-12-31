@@ -354,10 +354,12 @@ def find_owner_intents(owner, prefix):
                                                        LiveIntent.id.startswith(prefix, autoescape=True))))
 
 
-def move_intent(row, **values):
+def move_intent(row, notice=None, **values):
     """Compare-and-swap update; False when someone else changed the row first.
 
     A cancelled or frozen intent never moves again, except frozen -> frozen.
+    notice=(event id, text): the owner's LINE message, queued in the same transaction, so a
+    program that dies here can never leave an order stopped without the owner being told.
     """
     if row.state in FINAL_STATES or not intact(row):
         return False  # Never write from a row that is not exactly as last written.
@@ -371,6 +373,7 @@ def move_intent(row, **values):
                 LiveIntent.state.not_in(FINAL_STATES)).values(**values)).rowcount
             if changed:
                 _record(s, "i", row.id, values["mac"], row.mac)
+                _queue(s, notice, row.owner)
     except _Stale:
         return False
     if changed:
@@ -461,7 +464,8 @@ def reserve_order(row, request_id, side, board, trade_date, symbol, shares, pric
     return "ok"
 
 
-def move_order(row, **values):
+def move_order(row, notice=None, **values):
+    """Compare-and-swap update of one order. notice=(event id, owner, text): as in move_intent."""
     if not intact(row):
         return False  # Never write from a row that is not exactly as last written.
     values = dict(values, version=row.version + 1)
@@ -473,6 +477,8 @@ def move_order(row, **values):
                                                         LiveOrder.version == row.version).values(**values)).rowcount
             if changed:
                 _record(s, "o", row.request_id, values["mac"], row.mac)
+                if notice:
+                    _queue(s, (notice[0], notice[2]), notice[1])
     except _Stale:
         return False
     if changed:
@@ -482,6 +488,20 @@ def move_order(row, **values):
 
 
 # Outbox -------------------------------------------------------------------
+def _queue(s, notice, owner):
+    """Queue (event id, text) inside the caller's transaction, once per event id. The caller holds
+    the manifest row, which every keyed write locks, so two such writes cannot race on one id;
+    against notify() the savepoint keeps the state change when the id was just taken."""
+    if not notice or s.get(LiveOutbox, notice[0][:80]) is not None:
+        return
+    try:
+        with s.begin_nested():
+            s.add(LiveOutbox(event_id=notice[0][:80], owner=owner, text=notice[1], state="pending",
+                             attempts=0, created_at=time.time()))
+    except IntegrityError:
+        pass
+
+
 def notify(event_id, owner, text):
     """Queue one LINE message; the same event id is queued once."""
     try:

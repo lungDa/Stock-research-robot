@@ -36,7 +36,8 @@ from decimal import ROUND_HALF_UP, Decimal
 
 from app.providers import yuanta_spark_orders as so
 from app.trading import live_ledger as ledger
-from app.trading.live_exposure import MAX_HOLDING_COST, exposure, released, total
+from app.trading.live_exposure import MAX_HOLDING_COST, total
+from app.trading.live_release import read_freed
 from app.trading.order_intents import BUY_RULE_SESSION_DAY, BUY_RULE_UNTIL_FILLED, gain_target
 from app.trading.sizing import on_tick_grid
 from app.services.freshness import TAIPEI
@@ -57,7 +58,7 @@ DAY_LIMIT_CODES = ("over_orders_per_day", "over_notional_per_day")  # Tomorrow i
 FINAL = frozenset(ledger.FINAL_STATES)
 CANCEL_TRIES = 3               # Per order and run. Cancelling again is harmless; a missed cancel is not.
 NOTICE_RETRY = (0, 15, 30, 60, 120, 300)  # Seconds before the next try of a LINE notice that failed.
-INVENTORY_EVERY = 300          # Seconds between inventory reads for the holding cap.
+RECORD_WAITS = (0.5, 2)        # Seconds between tries to store the broker's answer.
 NOTICE_PAUSE = 15              # Seconds without any push after a failed one.
 CANCEL_LIMITS = so.POSITION_ONLY   # Cancels add no shares or money; validate() still wants limits.
 LIMIT_SKIP_CODES = DAY_LIMIT_CODES + ("over_shares_per_order", "over_notional_per_order")
@@ -130,9 +131,9 @@ class Executor(ReconciliationMixin, SettlementMixin):
         self.lease = lease                      # (acquire, renew) or None for the database lease
         self.clock = clock                      # () -> aware datetime, for the last pre-send check (tests)
         self.max_holding = max_holding          # The owner's cap on the system's total holding cost.
-        self._released = Decimal(0)             # Ended intents' cost no longer in the account (this pass's buy).
         self._buys = []                         # This pass's buys, run after every cancel and sell.
-        self._inventory = None                  # (report time, stock rows) for the holding cap.
+        self._answers = {}                      # request_id -> (order, notice, values) not stored yet
+        self.retry_wait = time.sleep
         self.counters = Counters()
         self._last_report = None
         self._report = None
@@ -223,10 +224,10 @@ class Executor(ReconciliationMixin, SettlementMixin):
         if row is None:
             return
         fresh = ledger.get_intent(row.id) or row
-        if ledger.move_intent(fresh, state="frozen", reason=code):
+        if ledger.move_intent(fresh, state="frozen", reason=code, notice=(
+                f"{fresh.id}:frozen",
+                f"下單 {fresh.id[:8]} 已暫停：{text}。請到元大 App 確認委託與庫存，系統不會再自動處理這筆。")):
             self.counters.frozen += 1
-            self.notice(fresh, f"{fresh.id}:frozen",
-                        f"下單 {fresh.id[:8]} 已暫停：{text}。請到元大 App 確認委託與庫存，系統不會再自動處理這筆。")
 
     def previous_session(self, day):
         probe = day
@@ -306,7 +307,10 @@ class Executor(ReconciliationMixin, SettlementMixin):
         if row.owner != self.owner:
             self.freeze(row, "wrong_owner", "不是設定的帳號")
             return False
-        orders = self.orders_for(row.id)
+        intents, every = self.verified()
+        if row.id not in intents or intents[row.id].version != row.version:
+            return False  # Moved since it was read (LINE cancel, another executor): read again next pass.
+        orders = [o for o in every if o.intent_id == row.id]
         if any(not ledger.intact(o) for o in orders):
             self.freeze(row, "ledger_changed", "委託紀錄被改動過")
             return False
@@ -342,6 +346,9 @@ class Executor(ReconciliationMixin, SettlementMixin):
             # run takes a new one instead of failing with lease_lost.
             self.release()
             return
+        for request_id in list(self._answers):  # Before anything reads or sends on the old state.
+            if not self.store_answer(request_id):
+                raise Halt("answer_not_stored")
         self.hold_lease()
         if problem:  # A row was deleted or put back: trust nothing, send nothing, tell the owner once a day.
             self.counters.halted += 1
@@ -351,7 +358,14 @@ class Executor(ReconciliationMixin, SettlementMixin):
             self.flush_notices()
             return
         if self._last_report is None or monotonic - self._last_report >= REPORT_EVERY:
-            self.refresh(today, monotonic, local)
+            try:
+                self.refresh(today, monotonic, local)
+            except Exception:
+                # The session usually ends here, and the next one may fail the same way: what does not
+                # need a report (an order the owner took back, an unclear send) must not wait for one.
+                self.without_report(local, today)
+                raise
+            self.tell_orphans(today)
         self._entry_gate = None  # Decided again at this pass's first buy (after reconciliation).
         window = OPEN <= local.time() < LAST_SEND
         # Re-read after reconciliation: freezes take effect now. Cancels first: a query that fails
@@ -373,6 +387,17 @@ class Executor(ReconciliationMixin, SettlementMixin):
         if local.time() >= SETTLE_FROM:
             self.close_day(today, late=local.time() >= SETTLE_BY)
         self.flush_notices()
+
+    def without_report(self, local, today):
+        """After a failed report: say unclear sends and try each cancel not tried before."""
+        try:
+            self.tell_orphans(today)
+            for row in self.live_rows():
+                if row.state == "cancel_requested":
+                    self.act(row, local, today, window=False)
+            self.flush_notices()
+        except Exception:
+            pass  # The report's own failure is the one to raise.
 
     def refresh(self, today, monotonic, local=None):
         self._report = self.broker.order_trade_report()
@@ -399,8 +424,8 @@ class Executor(ReconciliationMixin, SettlementMixin):
             if not ledger.move_intent(row, state="active"):
                 return
         if row.state == "armed" and session < today:
-            if ledger.move_intent(row, state="expired", reason="session_passed"):
-                self.notice(row, f"{row.id}:expired", f"下單 {row.id[:8]}（{intent['symbol']}）的買進日 {session} 已過，沒有送單。")
+            ledger.move_intent(row, state="expired", reason="session_passed", notice=(
+                f"{row.id}:expired", f"下單 {row.id[:8]}（{intent['symbol']}）的買進日 {session} 已過，沒有送單。"))
             return
         if session == today and row.state == "armed":
             if window:
@@ -420,10 +445,10 @@ class Executor(ReconciliationMixin, SettlementMixin):
                 if rule == BUY_RULE_SESSION_DAY and row.state == "active":
                     # Confirmed under the session-only rule and nothing bought (it may have been
                     # settled as "active" by a newer executor): end it, send nothing.
-                    if ledger.move_intent(row, state="done", reason="not_filled"):
-                        self.notice(row, f"{row.id}:legacy_end",
-                                    f"{intent['symbol']} 買單在買進日 {session} 沒有成交；這筆是系統更新前建立的委託，"
-                                    "沒有記錄續掛規則，所以不續掛，已結束。需要的話請重新下單。")
+                    ledger.move_intent(row, state="done", reason="not_filled", notice=(
+                        f"{row.id}:legacy_end",
+                        f"{intent['symbol']} 買單在買進日 {session} 沒有成交；這筆是系統更新前建立的委託，"
+                        "沒有記錄續掛規則，所以不續掛，已結束。需要的話請重新下單。"))
                     return
             if not window:
                 return
@@ -517,10 +542,12 @@ class Executor(ReconciliationMixin, SettlementMixin):
             # Same as a used-up quota: nothing frozen, tried again on every pass and session.
             if row.state == "armed":
                 ledger.move_intent(row, state="active")
+            # Shares sold in the App are not seen here: say how to give their room back.
             self.notice(row, f"{row.id}:holdcap:{today.isoformat()}",
                         f"{intent['symbol']} 買單先不掛：系統持倉加未成交買單已有 {money(over.quantize(Decimal('1')))} 元，"
                         f"加上這筆會超過總持倉成本上限 {money(self.max_holding)} 元。賣單和撤單照常，"
-                        + ("賣出後有空間會自動再掛。" if rule == BUY_RULE_UNTIL_FILLED else "這筆只在今天買進，收盤後結束。"))
+                        + ("賣出後有空間會自動再掛。" if rule == BUY_RULE_UNTIL_FILLED else "這筆只在今天買進，收盤後結束。")
+                        + "已停掉的舊單也會占用，傳「交易狀態」可以查看和釋放。")
             return
         if row.state == "armed" and not ledger.move_intent(row, state="active"):
             return  # Someone else moved it; the next pass rereads.
@@ -529,46 +556,13 @@ class Executor(ReconciliationMixin, SettlementMixin):
                 break
 
     def over_holding_cap(self, adding, today):
-        """The cost already at risk when adding this buy would pass the cap, else None. The broker's
-        inventory is read only when shares of ended intents, sold in the App since, could decide it."""
-        intents, orders = self.verified()
-        self._released = Decimal(0)
-        day = today.isoformat()
-        now = total(intents, orders, day)
-        if now + adding <= self.max_holding:
-            return None
-        _, ended, live_shares = exposure(intents, orders, day)
-        if ended:
-            rows = self.inventory_rows()
-
-            def available(symbol):
-                """The larger of sellable now and the whole stock, so shares in a resting App sell are
-                not taken as gone. Unknown while a live intent holds the same stock: which of the
-                shares the owner sold cannot be told apart."""
-                if rows is None or live_shares.get(symbol):
-                    return None
-                if any(not isinstance(i, dict) or not str(i.get("StkCode") or "").strip() for i in rows):
-                    return None  # A row that cannot be read could be this stock.
-                mine = [i for i in rows if str(i["StkCode"]).strip() == symbol]
-                if any(_int(i.get("TradeKind")) is None for i in mine):
-                    return None
-                mine = [i for i in mine if _int(i.get("TradeKind")) == 0]
-                sellable, stock = ([_int(i.get(name)) for i in mine] for name in ("TradingQty", "StockQty"))
-                if any(c is None or c < 0 for c in sellable + stock):
-                    return None
-                return max(sum(sellable), sum(stock))
-            self._released = released(ended, available)
-        now -= self._released
+        """The cost already at risk when adding this buy would pass the cap, else None."""
+        now = self.at_risk(*self.verified())
         return now if now + adding > self.max_holding else None
 
-    def inventory_rows(self):
-        """The account's stock rows for the holding cap, read at most every INVENTORY_EVERY seconds
-        (each query can fail and end the session); None when unreadable."""
-        if self._inventory is None or self._last_report - self._inventory[0] >= INVENTORY_EVERY:
-            store = self.broker.store_summary()
-            rows = store.get("StkStoreList") if isinstance(store, dict) else None
-            self._inventory = (self._last_report, rows if isinstance(rows, list) else None)
-        return self._inventory[1]
+    def at_risk(self, intents, orders):
+        """The system's holding cost, without the ended orders the owner confirmed as gone."""
+        return total(intents, orders, read_freed(self.key, intents, orders))
 
     def sell(self, row, intent, local):
         today = local.date()
@@ -760,7 +754,7 @@ class Executor(ReconciliationMixin, SettlementMixin):
             if self.usage_before(order, today, orders) != sent_usage:
                 return False  # Today's usage of this side changed since it was checked.
             if request.side == "buy":  # The reservation itself is already counted in the total.
-                return total(intents, orders, today.isoformat()) - self._released <= self.max_holding
+                return self.at_risk(intents, orders) <= self.max_holding
             # Sell: re-derive what may be sold, and the lowest price, from the same snapshot.
             own = [o for o in orders if o.intent_id == row.id]
             bought, cost, sold = position(own)
@@ -777,39 +771,88 @@ class Executor(ReconciliationMixin, SettlementMixin):
                                                     instrument=instrument, trading_day=True, market=market,
                                                     confirmed=CONFIRMED, guard=still_allowed)
         except so.OrderHalted:
-            ledger.move_order(order, state="rejected", code="halted")
+            self.record(order, None, state="rejected", code="halted")
             self.counters.halted += 1
             return False
         except so.OrderRejected as exc:
-            ledger.move_order(order, state="rejected", code="pre_" + exc.code)
+            self.record(order, (f"{order.request_id}:pre", row.owner, f"{request.symbol} {self.word(request)} "
+                                f"送出前檢查未通過（{exc.code}），沒有送出。"), state="rejected", code="pre_" + exc.code)
             self.counters.rejected += 1
-            self.notice(row, f"{order.request_id}:pre", f"{request.symbol} {self.word(request)} 送出前檢查未通過（{exc.code}），沒有送出。")
             return False
         except PermissionError:
-            ledger.move_order(order, state="rejected", code="orders_disabled")
+            self.record(order, (f"{order.request_id}:off", row.owner, f"{request.symbol} {self.word(request)} "
+                                "沒有送出：正式下單開關未開。"), state="rejected", code="orders_disabled")
             self.counters.rejected += 1
-            self.notice(row, f"{order.request_id}:off", f"{request.symbol} {self.word(request)} 沒有送出：正式下單開關未開。")
             return False
         except Exception:  # The SDK may have sent it: unknown, reconcile from the report.
             outcome = type("O", (), {"state": "unknown", "code": "send_error", "order_no": ""})()
         self.counters.sent += 1  # Reached (or may have reached) the SDK call.
         if outcome.state == "accepted":
-            ledger.move_order(order, state="accepted", order_no=outcome.order_no)
             self.counters.accepted += 1
-            self.notice(row, f"{order.request_id}:accepted",
-                        f"已送出 {request.symbol} {self.word(request)} {request.shares} 股 @ {money(request.price)}（委託書號 {outcome.order_no}）。")
-            return True
+            return self.record(order, (
+                f"{order.request_id}:accepted", row.owner, f"已送出 {request.symbol} {self.word(request)} "
+                f"{request.shares} 股 @ {money(request.price)}（委託書號 {outcome.order_no}）。"),
+                state="accepted", order_no=outcome.order_no)
         if outcome.state == "rejected":
-            ledger.move_order(order, state="rejected", code=outcome.code)
             self.counters.rejected += 1
-            self.notice(row, f"{order.request_id}:rejected",
-                        f"{request.symbol} {self.word(request)} 被元大拒絕（{outcome.code}），沒有成交。")
-            return request.side != "buy"  # A refused buy stops the other legs too.
-        ledger.move_order(order, state="unknown", code=outcome.code)
+            stored = self.record(order, (
+                f"{order.request_id}:rejected", row.owner,
+                f"{request.symbol} {self.word(request)} 被元大拒絕（{outcome.code}），沒有成交。"),
+                state="rejected", code=outcome.code)
+            return stored and request.side != "buy"  # A refused buy stops the other legs too.
         self.counters.unknown += 1
-        self.notice(row, f"{order.request_id}:unknown",
-                    f"{request.symbol} {self.word(request)} 送出結果不明，系統會用委託回報對帳，不會重送。")
+        self.record(order, (
+            f"{order.request_id}:unknown", row.owner,
+            f"{request.symbol} {self.word(request)} 送出結果不明，系統會用委託回報對帳，不會重送。"),
+            state="unknown", code=outcome.code)
         return False
+
+    # -- the broker's answer must not get lost ------------------------------
+    def record(self, order, notice, **values):
+        """Store what the broker answered. Yuanta rewrites our id in its reports, so an order number
+        that is not stored can neither be reconciled nor cancelled: a database blip is retried here,
+        then kept in memory for the next passes, and the owner hears the number straight away."""
+        self._answers[order.request_id] = (order, notice, values)
+        for wait in RECORD_WAITS:
+            if self.store_answer(order.request_id):
+                return True
+            self.retry_wait(wait)
+        if self.store_answer(order.request_id):
+            return True
+        if notice and values["state"] in ("accepted", "unknown") and self.notify_send is not None:
+            try:  # LINE does not need our database.
+                self.notify_send(notice[1], notice[2] + "但系統資料庫暫時寫不進去，會再補寫；"
+                                 "收到對帳通知前，請以元大 App 為準。", f"{order.request_id}:unstored")
+            except Exception:
+                pass
+        return False
+
+    def store_answer(self, request_id):
+        """True when the kept answer is in the ledger (or no longer applies)."""
+        order, notice, values = self._answers[request_id]
+        try:
+            fresh = next((o for o in self.orders_for(order.intent_id) if o.request_id == request_id), None)
+            done = fresh is not None and all(getattr(fresh, k) == v for k, v in values.items())
+            if fresh is not None and not done and fresh.state not in ("submitting", "unknown"):
+                done = True  # Reconciled or settled meanwhile: the report is newer than the answer.
+            elif not done:
+                done = fresh is not None and ledger.move_order(fresh, notice=notice, **values)
+        except Exception:  # Database down, or the ledger unreadable: keep the answer.
+            return False
+        if done:
+            self._answers.pop(request_id, None)
+        return done
+
+    def tell_orphans(self, today):
+        """Orders an earlier run was sending when it died: whether they reached the broker is not
+        known, and the report could not name them. Said at once; never sent again, never guessed."""
+        for o in self.orders_on(today.isoformat()):
+            if o.state == "submitting" and o.request_id not in self._answers:
+                row = self.intent(o.intent_id)
+                self.notice(row, f"{o.request_id}:orphan",
+                            f"{o.symbol} {'買進' if o.side == 'buy' else '賣出'}{'零股' if o.board == 'odd' else '整股'} "
+                            f"{o.shares} 股 @ {money(o.price)} 送單途中程式中斷，不確定元大有沒有收到，可能會成交。"
+                            "請到元大 App 確認，不要的話請自行刪單。系統不會重送，收盤後會再對帳。")
 
     def unreserve(self, intent_id, request_id):
         """Best effort: mark a reservation that never reached the provider as not sent, so it uses
@@ -845,15 +888,15 @@ class Executor(ReconciliationMixin, SettlementMixin):
             # An earlier day was never settled, so the fills are not certain. End it as frozen: final,
             # and unlike "cancelled" its open order does not hold back every later buy (entry gate).
             fresh = ledger.get_intent(row.id) or row
-            if ledger.move_intent(fresh, state="frozen", reason="cancel_unsettled"):
-                self.notice(row, f"{row.id}:cancelled", f"下單 {row.id[:8]} 已取消，之後不會再掛單。之前有一天收盤沒有完成對帳，"
-                            "實際成交股數請以元大 App 為準。")
+            ledger.move_intent(fresh, state="frozen", reason="cancel_unsettled", notice=(
+                f"{row.id}:cancelled", f"下單 {row.id[:8]} 已取消，之後不會再掛單。之前有一天收盤沒有完成對帳，"
+                "實際成交股數請以元大 App 為準。"))
             return
         orders = [o for o in every if o.trade_date == today_iso]
         if not [o for o in orders if o.state != "rejected"]:
             bought, _, sold = position(self.orders_for(row.id))
-            if ledger.move_intent(row, state="cancelled", reason="owner_cancel"):
-                self.notice(row, f"{row.id}:cancelled", f"下單 {row.id[:8]} 已取消，目前這筆持有 {bought - sold} 股，之後不會再掛單。")
+            ledger.move_intent(row, state="cancelled", reason="owner_cancel", notice=(
+                f"{row.id}:cancelled", f"下單 {row.id[:8]} 已取消，目前這筆持有 {bought - sold} 股，之後不會再掛單。"))
             return  # Orders sent today are settled at the close, which then finishes the cancel.
         if not OPEN <= local.time() < CANCEL_END:
             # Still at risk: not ended at the broker and not fully filled, whatever we sent. A cancel
@@ -876,7 +919,12 @@ class Executor(ReconciliationMixin, SettlementMixin):
             if tries >= CANCEL_TRIES or (tries and read == self._last_report):
                 continue  # Given up, or no newer report yet since the last try.
             if order.cancel_state and not self._seen.get(order.request_id):
-                continue  # Tried before: only again when this run's report shows the order, still open.
+                # Tried before (or cut off by a crash): only again when this run's report shows the
+                # order, still open. Until such a report comes, the owner has to know.
+                self.notice(row, f"{order.request_id}:cancel_retry",
+                            f"{order.symbol} 委託 {order.order_no} 的撤單還沒有確認，現在仍可能成交。系統會再查，"
+                            "急的話請直接到元大 App 刪單。")
+                continue
             self._cancel_tries[order.request_id] = (tries + 1, self._last_report)
             if not ledger.move_order(order, cancel_state="requested"):
                 continue
@@ -906,16 +954,18 @@ class Executor(ReconciliationMixin, SettlementMixin):
             except Exception:
                 state = "unknown"
             given_up = state in ("not_sent", "unknown") and tries + 1 >= CANCEL_TRIES
-            ledger.move_order(order, cancel_state="gave_up" if given_up else state)
-            if state in ("not_sent", "unknown") and tries == 0:  # Said at the first failure, not after the last.
-                word = "沒有送出" if state == "not_sent" else "結果不明"
-                self.notice(row, f"{order.request_id}:cancel_retry",
-                            f"{order.symbol} 委託 {order.order_no} 的撤單{word}，現在仍可能成交。系統會再試，"
-                            "急的話請直接到元大 App 刪單。")
+            told = None
             if state == "rejected" or given_up:  # The owner has to look now.
                 word = {"rejected": "被元大拒絕", "not_sent": "一直沒有送出"}.get(state, "結果不明")
-                self.notice(row, f"{order.request_id}:cancel_{state}",
-                            f"{order.symbol} 委託 {order.order_no} 的撤單{word}，可能還會成交，請到元大 App 確認並自行刪單。")
+                told = (f"{order.request_id}:cancel_{state}", row.owner,
+                        f"{order.symbol} 委託 {order.order_no} 的撤單{word}，可能還會成交，請到元大 App 確認並自行刪單。")
+            elif state != "sent" and tries == 0:  # Said at the first failure, not after the last.
+                word = "沒有送出" if state == "not_sent" else "結果不明"
+                told = (f"{order.request_id}:cancel_retry", row.owner,
+                        f"{order.symbol} 委託 {order.order_no} 的撤單{word}，現在仍可能成交。系統會再試，"
+                        "急的話請直接到元大 App 刪單。")
+            # Not stored (database down): the row stays "requested" and is tried again.
+            ledger.move_order(order, cancel_state="gave_up" if given_up else state, notice=told)
 
     # -- reconciliation: ReconciliationMixin (live_reconciliation.py) ----------
     @staticmethod

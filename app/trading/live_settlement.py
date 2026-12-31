@@ -101,10 +101,8 @@ class SettlementMixin:
             text += f"；{later}。" if left else "。"
         # Nothing happened today (e.g. out of range) and nothing ended: no message.
         quiet = row.state in ("active", "holding") and not orders and values.get("state") not in FINAL
-        if ledger.move_intent(row, **values):
+        if ledger.move_intent(row, notice=None if quiet else (f"{row.id}:close:{today_iso}", text), **values):
             self.counters.closed_days += 1
-            if not quiet:
-                self.notice(row, f"{row.id}:close:{today_iso}", text)
 
     @staticmethod
     def unsettled(today, live=None):
