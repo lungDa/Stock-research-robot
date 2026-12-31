@@ -8,13 +8,11 @@ at or below MAX_HOLDING_COST. Sells, cancels and settlement never pass through h
 Cost is price x shares without fees, the same figure as the card's amount and the order limits.
 Pure functions over ledger rows; no I/O.
 """
-import json
 from collections import defaultdict
 from decimal import Decimal
 
 MAX_HOLDING_COST = Decimal("100000")
 OPEN_STATES = ("submitting", "accepted", "unknown")
-LIVE = ("armed", "active", "holding", "cancel_requested")
 
 
 def _held(orders):
@@ -42,53 +40,22 @@ def _held(orders):
     return shares, cost, pending
 
 
-def exposure(intents, orders, today):
-    """(fixed cost, {symbol: [(shares, cost)] of ended intents}, {symbol: shares live intents hold}).
-
-    Ended intents (cancelled, frozen, stopped) may still hold shares, but the owner sells those in
-    the broker App, which the ledger never sees: only that part may be released by the inventory.
-    A buy of today never is: until tomorrow its shares would not show there. An ended intent's buy
-    of an earlier day (a day order, long gone) either shows in the inventory or never filled."""
+def total(intents, orders, freed=frozenset()):
+    """The whole cost by the ledger. freed: ended orders the owner confirmed are not held any more
+    (live_release.freed), the only thing that ever takes an ended order's cost out."""
     by_intent = defaultdict(list)
     for o in orders:
-        by_intent[o.intent_id].append(o)
-    fixed, ended, live_shares = Decimal(0), defaultdict(list), defaultdict(int)
-    for intent_id, rows in by_intent.items():
-        shares, cost, pending = _held(rows)
-        symbol = json.loads(intents[intent_id].payload)["symbol"]
-        live = intents[intent_id].state in LIVE
-        for o in pending:
-            value = Decimal(o.price) * o.shares
-            if live or o.trade_date >= today:
-                fixed += value
-            else:
-                ended[symbol].append((o.shares, value))
-        if live:
-            fixed += cost
-            live_shares[symbol] += shares
-        elif shares:
-            ended[symbol].append((shares, cost))
-    return fixed, dict(ended), dict(live_shares)
+        if o.intent_id not in freed:
+            by_intent[o.intent_id].append(o)
+    return sum((cost_of(rows) for rows in by_intent.values()), Decimal(0))
 
 
-def total(intents, orders, today):
-    """The whole cost by the ledger alone (nothing released)."""
-    fixed, ended, _ = exposure(intents, orders, today)
-    return fixed + sum((cost for lots in ended.values() for _, cost in lots), Decimal(0))
+def cost_of(rows):
+    """One order's cost at risk: shares still held plus buys that may have filled."""
+    _, cost, pending = _held(rows)
+    return cost + sum((Decimal(o.price) * o.shares for o in pending), Decimal(0))
 
 
-def released(ended, available):
-    """Cost of ended intents whose shares are no longer in the account.
-
-    available: symbol -> the account's shares, or None when unknown or shared with a live intent
-    (then nothing is released). Which lot was sold is not known, so the dearest ones are kept."""
-    out = Decimal(0)
-    for symbol, lots in ended.items():
-        free = available(symbol)
-        if free is None:
-            continue
-        for shares, cost in sorted(lots, key=lambda lot: lot[1] / lot[0], reverse=True):
-            kept = min(shares, max(0, free))
-            free -= kept
-            out += cost * (shares - kept) / shares
-    return out
+def shares_of(rows):
+    shares, _, pending = _held(rows)
+    return shares + sum(o.shares for o in pending)

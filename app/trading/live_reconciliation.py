@@ -11,7 +11,7 @@ from datetime import timedelta
 from decimal import Decimal
 
 from app.trading import live_ledger as ledger
-from app.trading.live_calculations import _dec, _int, _trade_day, _yuanta_date, basket_matches, basket_shape
+from app.trading.live_calculations import _dec, _int, _trade_day, _yuanta_date, basket_matches, basket_shape, money
 
 # An order the broker still shows as 20 (委託成功, i.e. not cancelled/failed) after the close
 # is final only when its fills stayed the same over this long after 13:40. The SDK has no
@@ -110,8 +110,14 @@ class ReconciliationMixin:
                 self.freeze(row, "report_" + problem, f"委託回報與送出內容不符（{problem}）")
                 continue
             values = {"order_no": number, "report_status": status}
+            found_now = None
             if order.state in ("submitting", "unknown"):
                 values["state"] = "accepted"
+                # The run that sent it died or got no clear answer: the owner never saw the number.
+                found_now = (f"{order.request_id}:accepted", row.owner,
+                             f"已在元大查到 {order.symbol} {'買進' if order.side == 'buy' else '賣出'}"
+                             f"{'零股' if order.board == 'odd' else '整股'} {order.shares} 股 @ {money(order.price)}"
+                             f"（委託書號 {number}）。")
             traded = sum(_int(t.get("OkQty")) for t in mine)
             consistent = traded == filled
             if consistent:  # Only take fills when the trade list adds up to the order's total.
@@ -120,7 +126,7 @@ class ReconciliationMixin:
                 if filled > order.filled:
                     self.notice(row, f"{order.request_id}:fill:{filled}",
                                 f"{order.symbol} {'買進' if order.side == 'buy' else '賣出'}成交 {filled}/{order.shares} 股。")
-            if ledger.move_order(order, **values):
+            if ledger.move_order(order, notice=found_now, **values):
                 self._seen[order.request_id] = consistent
                 if consistent and settling:
                     # Final when the broker says so, when fully filled, or when the fills of an

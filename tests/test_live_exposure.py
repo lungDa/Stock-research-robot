@@ -35,7 +35,7 @@ def buys(broker):
 
 
 def total():
-    return ex.total(*ledger.snapshot()[1:], '2026-12-15')
+    return ex.total(*ledger.snapshot()[1:])
 
 
 def bought(broker, executor, day, price=940.0):
@@ -135,21 +135,6 @@ def test_sells_go_out_at_the_cap_and_only_a_settled_sell_makes_room():
     assert total() == Decimal('5640')          # 6 of 10 shares left, at cost (not at the sell price).
 
 
-@pytest.mark.parametrize('in_account, sent', [(10, 1), (0, 2), (None, 1)])
-def test_shares_of_a_cancelled_order_count_until_they_leave_the_account(in_account, sent):
-    broker = Broker()
-    cap = Decimal('10000')
-    held_then_next_day(broker, cap)
-    row = ledger.get_intent('a' * 20)
-    assert ledger.move_intent(row, state='cancelled', reason='owner_cancel')
-    if in_account is None:
-        broker.store = {}                       # Unreadable inventory releases nothing.
-    else:
-        broker.store['StkStoreList'][0].update(TradingQty=in_account, StockQty=in_account)
-    run(make(broker, cap=cap), at(DAY2, 9, 0, 5))
-    assert len(buys(broker)) == sent
-
-
 def test_cap_is_checked_again_right_before_the_send(monkeypatch):
     card('a')
     broker = Broker()
@@ -179,112 +164,68 @@ def test_cancelled_partial_fill_keeps_its_full_room_until_settled():
     assert len(buys(broker)) == 1 and total() == Decimal('9400')
 
 
-def test_todays_buy_of_a_frozen_order_is_never_released_by_the_inventory():
-    card('a')
+
+# -- Only the owner's confirmation gives an ended order's room back (2026-12-31) ----------------
+def line(monkeypatch, text, day, user=OWNER):
+    from app.channels import commands
+    monkeypatch.setenv('TRADE_OWNER_LINE_ID', OWNER)
+    monkeypatch.setenv('TRADE_SIGNING_KEY', KEY)
+    monkeypatch.setattr('app.services.freshness.local_now', lambda: at(day, 8, 0))
+    return commands.respond(user, text)['text']
+
+
+@pytest.mark.parametrize('store', [{'StkStoreList': []}, {}, None])
+def test_an_empty_inventory_reply_releases_nothing(store):
+    """An empty list may be a cut-off reply: it used to free every ended order's room."""
     broker = Broker()
-    executor = make(broker, cap=Decimal('10000'))
-    run(executor, at(DAY1, 9, 0, 5))
-    assert ledger.move_intent(ledger.get_intent('a' * 20), state='frozen', reason='test')
-    broker.store['StkStoreList'][0].update(TradingQty=0, StockQty=0)   # Not filled (yet).
-    card('b')
-    run(executor, at(DAY1, 9, 5))
-    assert len(buys(broker)) == 1
-    drop_lease()
-    new_day(broker, DAY2)                                              # A day order: gone, and never filled.
-    broker.orders = []
+    held_then_next_day(broker, Decimal('10000'))
+    assert ledger.move_intent(ledger.get_intent('a' * 20), state='cancelled', reason='owner_cancel')
+    broker.store = store
     run(make(broker, cap=Decimal('10000')), at(DAY2, 9, 0, 5))
-    assert len(buys(broker)) == 2
-
-
-@pytest.mark.parametrize('stock, sent', [(10, 1), (0, 2), (None, 1)])
-def test_shares_in_a_resting_app_sell_are_not_released(stock, sent):
-    broker = Broker()
-    cap = Decimal('10000')
-    held_then_next_day(broker, cap)
-    assert ledger.move_intent(ledger.get_intent('a' * 20), state='cancelled', reason='owner_cancel')
-    broker.store['StkStoreList'][0].update(TradingQty=0, StockQty=stock)
-    run(make(broker, cap=cap), at(DAY2, 9, 0, 5))
-    assert len(buys(broker)) == sent
-
-
-def test_release_keeps_the_dearest_lots():
-    lots = {'2330': [(100, Decimal('6000')), (100, Decimal('10000'))]}
-    assert ex.released(lots, lambda symbol: 100) == Decimal('6000')
-    assert ex.released(lots, lambda symbol: 0) == Decimal('16000')
-    assert ex.released(lots, lambda symbol: None) == 0
-
-
-def test_a_failed_inventory_read_does_not_come_before_a_cancel():
-    broker = Broker()
-    cap = Decimal('10000')
-    held_then_next_day(broker, cap)
-    assert ledger.move_intent(ledger.get_intent('a' * 20), state='cancelled', reason='owner_cancel')
-    executor = make(broker, cap=Decimal('100000'))
-    run(executor, at(DAY2, 9, 0, 5))
-    card('a2', DAY2)
-    ledger.request_cancel('b' * 20, OWNER)
-    executor.max_holding = cap
-    broker.store_summary = lambda: (_ for _ in ()).throw(ConnectionError())
-    with pytest.raises(ConnectionError):
-        run(executor, at(DAY2, 9, 1))
-    assert [r.action for r in broker.sent][-1] == 'cancel'
-
-
-# -- Codex review round 3 (2026-12-31) ---------------------------------------------------------
-def test_nothing_is_released_while_a_live_order_holds_the_same_stock():
-    """Which shares were sold in the App cannot be told apart, so the dearer ended ones stay counted."""
-    broker = Broker()
-    held_then_next_day(broker, Decimal('100000'))        # 'a' bought on DAY1; make 'c' a live holding too.
-    row = ledger.get_intent('a' * 20)
-    assert ledger.move_intent(row, state='cancelled', reason='owner_cancel')
-    executor = make(broker, cap=Decimal('100000'))
-    run(executor, at(DAY2, 9, 0, 5))
-    bought(broker, executor, DAY2)
-    assert ledger.get_intent('b' * 20).state == 'holding'
-    drop_lease()
-    day3 = base.DAY3
-    new_day(broker, day3)
-    broker.orders, broker.trades = [], []
-    broker.store['StkStoreList'][0].update(TradingQty=10, OddTradingQty=10, StockQty=10)  # 10 of 20 sold in the App.
-    card('c', day3)
-    run(make(broker, cap=Decimal('20000')), at(day3, 9, 0, 5))
-    assert len(buys(broker)) == 2
-
-
-def test_a_failed_inventory_read_for_a_buy_does_not_come_before_another_orders_sell():
-    broker = Broker()
-    card('h', sell_price='990.00')
-    card('e', symbol='2317')
-    executor = make(broker, cap=Decimal('100000'))
-    run(executor, at(DAY1, 9, 0, 5))
-    bought(broker, executor, DAY1)
-    assert ledger.move_intent(ledger.get_intent('e' * 20), state='cancelled', reason='owner_cancel')
-    drop_lease()
-    new_day(broker, DAY2)
-    broker.orders, broker.trades = [], []
-    broker.store['StkStoreList'][0].update(TradingQty=10, OddTradingQty=10, StockQty=10)
-    # An older buy that needs the inventory, listed before the holding order.
-    assert ledger.create_intent(KEY, 'z' * 20, OWNER, intent(
-        session=DAY2.isoformat(), shares=10, notional='9400.00', legs=[{'board': 'odd', 'shares': 10}]), now=1_764_000_000)
-    real, calls = broker.store_summary, []
-
-    def first_only():
-        calls.append(1)
-        if len(calls) > 1:                      # The sell's own read works, the cap's read fails.
-            raise ConnectionError()
-        return real()
-    broker.store_summary = first_only
-    with pytest.raises(ConnectionError):
-        run(make(broker, cap=Decimal('20000')), at(DAY2, 9, 0, 5))
-    assert [r.side for r in broker.sent][-1] == 'sell'
-
-
-@pytest.mark.parametrize('bad', [{'TradeKind': None}, {'StkCode': None}, {'TradingQty': None}, {'StockQty': 'x'}])
-def test_an_unreadable_inventory_row_releases_nothing(bad):
-    broker = Broker()
-    cap = Decimal('10000')
-    held_then_next_day(broker, cap)
-    assert ledger.move_intent(ledger.get_intent('a' * 20), state='cancelled', reason='owner_cancel')
-    broker.store['StkStoreList'][0].update({'TradingQty': 0, 'StockQty': 0, **bad})
-    run(make(broker, cap=cap), at(DAY2, 9, 0, 5))
     assert len(buys(broker)) == 1
+
+
+def test_owner_releases_an_ended_order_in_two_steps(monkeypatch):
+    broker = Broker()
+    cap = Decimal('10000')
+    held_then_next_day(broker, cap)
+    assert '還在進行中' in line(monkeypatch, '確認釋放 aaaaaaaa', DAY2) and total() == Decimal('9400')
+    assert ledger.move_intent(ledger.get_intent('a' * 20), state='cancelled', reason='owner_cancel')
+    assert '・2330 最多 10 股、9,400 元：釋放 aaaaaaaa' in line(monkeypatch, '交易狀態', DAY2)
+    ask = line(monkeypatch, '釋放 aaaaaaaa', DAY2)
+    assert '確認釋放 aaaaaaaa' in ask and '9,400 元' in ask
+    executor = make(broker, cap=cap)
+    run(executor, at(DAY2, 9, 0, 5))
+    assert len(buys(broker)) == 1                       # Asking alone releases nothing.
+    assert line(monkeypatch, '確認釋放 aaaaaaaa', DAY2, user='U' + 'c' * 32) == '目前沒有開放下單。'
+    done = line(monkeypatch, '確認釋放 AAAAAAAA', DAY2)
+    assert done.startswith('已釋放舊單') and '：0 / 上限' in done
+    assert '已經釋放過' in line(monkeypatch, '確認釋放 aaaaaaaa', DAY2)
+    run(executor, at(DAY2, 9, 1))
+    assert len(buys(broker)) == 2
+
+
+def test_an_order_of_today_cannot_be_released_until_tomorrow(monkeypatch):
+    card('a')
+    run(make(Broker(), cap=Decimal('10000')), at(DAY1, 9, 0, 5))
+    assert ledger.move_intent(ledger.get_intent('a' * 20), state='frozen', reason='test')
+    assert '明天才能釋放' in line(monkeypatch, '確認釋放 aaaaaaaa', DAY1)
+    assert line(monkeypatch, '確認釋放 aaaaaaaa', DAY2).startswith('已釋放')
+
+
+@pytest.mark.parametrize('damage', ['mac', 'other_order', 'not_a_dict'])
+def test_a_changed_release_counts_the_cost_again(monkeypatch, damage):
+    from app.db import get, put
+    from app.trading import live_release as rel
+    for name in 'ab':
+        card(name)
+    run(make(Broker()), at(DAY1, 9, 0, 5))
+    for name in 'ab':
+        assert ledger.move_intent(ledger.get_intent(name * 20), state='frozen', reason='test')
+    assert line(monkeypatch, '確認釋放 aaaaaaaa', DAY2).startswith('已釋放')
+    intents, orders = ledger.snapshot()[1:]
+    assert ex.total(intents, orders, rel.read_freed(KEY, intents, orders)) == Decimal('9400')
+    entry = get(rel.KEY)['a' * 20]
+    put(rel.KEY, {'mac': {'a' * 20: {**entry, 'mac': '0' * 64}}, 'other_order': {'b' * 20: entry},
+                  'not_a_dict': ['a' * 20]}[damage])
+    assert ex.total(intents, orders, rel.read_freed(KEY, intents, orders)) == Decimal('18800')

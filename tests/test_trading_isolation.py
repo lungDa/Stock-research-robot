@@ -16,6 +16,7 @@ ORDER_IMPORTERS = {
     'app/trading/live_settlement.py',  # the executor's end-of-day settlement (moved from it)
     'app/api/trade.py',                # signs confirmed cards into the ledger
     'app/channels/commands.py',        # LINE 查單 / 取消
+    'app/trading/live_release.py',     # owner's 釋放: reads ledger rows, writes its own document, sends nothing
     'app/db.py',                       # registers the ledger tables
     'jobs/spark_live.py',              # runs the executor
     'jobs/trade_wake.py',              # reads the ledger to decide when to wake
