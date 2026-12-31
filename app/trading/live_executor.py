@@ -479,10 +479,8 @@ class Executor(ReconciliationMixin, SettlementMixin):
         # At the day's first try, before any sell of today fills and takes lots of that day away.
         doubt = self.rebuy_problem(row.id, intent, orders, today)
         if doubt == "bought_more":  # Certain enough to stop for good: later sells would hide it again.
-            last = live_rebuy_check.open_day(orders, today.isoformat())
-            for o in orders:            # First, so the hidden shares use the holding cap from here on.
-                if o.side == "buy" and o.trade_date == last and o.state == "closed" and o.filled < o.shares:
-                    ledger.move_order(o, code=MORE_BOUGHT)
+            for o in live_rebuy_check.unproven(orders, today.isoformat()):
+                ledger.move_order(o, code=MORE_BOUGHT)   # First: the hidden shares use the holding cap.
             ledger.move_intent(row, reason=live_rebuy_check.HELD, notice=(
                 f"{row.id}:rebuy_held", f"{intent['symbol']} 不再續掛買單：{live_rebuy_check.TEXT[doubt]}。"
                 f"請到元大 App 確認實際股數，多出的股數系統不會幫你賣。還要買的話，請傳「取消 {row.id[:8]}」後重新下單。"))
@@ -580,8 +578,8 @@ class Executor(ReconciliationMixin, SettlementMixin):
         live_rebuy_check). The broker's replies are read once per stock and day, and judged once."""
         from app.db import budget_used, reserve_budget
         day, symbol = today.isoformat(), intent["symbol"]
-        last = live_rebuy_check.open_day(orders, day)
-        if not last:
+        open_buys = live_rebuy_check.unproven(orders, day)
+        if not open_buys:
             return ""
         if (day, intent_id) in self._rebuy:
             return self._rebuy[(day, intent_id)]
@@ -596,7 +594,12 @@ class Executor(ReconciliationMixin, SettlementMixin):
                 reserve_budget(failed, live_rebuy_check.FAILURES_PER_DAY)
                 raise  # The session is gone; the next run tries once more, then holds the buy.
         self._rebuy[(day, intent_id)] = code = self.count_rebuy(live_rebuy_check.problem(
-            *self._lots[(day, symbol)], symbol, last, self.verified()[1]))
+            *self._lots[(day, symbol)], symbol, open_buys[0].trade_date, self.verified()[1], day))
+        if not code:
+            for o in open_buys:   # Stored: later sells of these shares must not raise the question again.
+                if not ledger.move_order(o, code=live_rebuy_check.CHECKED):
+                    self._rebuy.pop((day, intent_id))
+                    return "unreadable"
         return code
 
     def count_rebuy(self, code):

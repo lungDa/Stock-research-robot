@@ -79,11 +79,11 @@ def test_what_the_brokers_lots_say(detail, stock, code):
          'TradeDate': d if isinstance(d, str) else f'{d:%Y/%m/%d}'} for d, q in detail]
     lots = {} if detail == 'no list' else {'UnGainLossDetailList': rows}
     summary = {'StkStoreList': [] if stock is None else [{'StkCode': '2330', 'TradeKind': 0, 'StockQty': stock}]}
-    assert check.problem(lots, summary, '2330', DAY1.isoformat(), []) == code
+    assert check.problem(lots, summary, '2330', DAY1.isoformat(), [], DAY2.isoformat()) == code
 
 
 def order(day, side, filled):
-    return ledger.LiveOrder(side=side, symbol='2330', trade_date=day.isoformat(), filled=filled)
+    return ledger.LiveOrder(state='closed', side=side, symbol='2330', trade_date=day.isoformat(), filled=filled)
 
 
 @pytest.mark.parametrize('held, sold, code', [(40, 0, ''), (0, 0, 'not_updated'), (0, 40, ''), (30, 40, 'sold_since'),
@@ -94,7 +94,10 @@ def test_sells_since_that_day_are_taken_into_account(held, sold, code):
                                       'TradeDate': f'{DAY1:%Y/%m/%d}'}]}
     summary = {'StkStoreList': [{'StkCode': '2330', 'TradeKind': 0, 'StockQty': held}]}
     orders = [order(DAY1, 'buy', 40), order(DAY2, 'sell', sold)]
-    assert check.problem(lots, summary, '2330', DAY1.isoformat(), orders) == code
+    assert check.problem(lots, summary, '2330', DAY1.isoformat(), orders, DAY2.isoformat()) == code
+    if sold:                                  # A day later nothing about it can be proved any more.
+        assert check.problem(lots, summary, '2330', DAY1.isoformat(), orders, DAY3.isoformat()) == (
+            'bought_more' if held > 40 else 'sold_since')
 
 
 def test_failing_queries_end_two_runs_then_only_hold_the_buy():

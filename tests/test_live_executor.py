@@ -1534,9 +1534,10 @@ def test_rebuy_is_skipped_when_our_own_sell_would_trade_with_it():
     run(ex, at(DAY2, 9, 1))
     assert [(r.side, r.shares, r.price) for r in broker.sent[1:]] == [('sell', 4, Decimal('918'))]
     assert len([t for _, t, _ in notices if '互相成交' in t]) == 1
-    # The sell fills: nothing to trade with any more, so the held-back buy goes out. (A new executor
-    # could not compare yesterday's lots any more after this sell: it waits until tomorrow.)
+    # The sell fills: nothing to trade with any more, so the held-back buy goes out (a new executor too).
     broker.fill(broker.sent[1], 4, 918.0)
+    ex.release()
+    ex = make(broker, notices=notices)
     run(ex, at(DAY2, 9, 30), mono=at(DAY2, 9, 30).timestamp() + 100)
     assert [(r.side, r.shares, r.price) for r in broker.sent[2:]] == [('buy', 6, Decimal('940.00'))]
     assert len([t for _, t, _ in notices if '互相成交' in t]) == 1  # Said once.

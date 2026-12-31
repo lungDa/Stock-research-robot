@@ -14,6 +14,7 @@ from datetime import datetime
 from app.trading.live_calculations import _int, reached_broker
 
 HELD = "rebuy_held"      # LiveIntent.reason once more shares showed up: no more buying, for good.
+CHECKED = "rebuy_checked"   # LiveOrder.code: the broker's lots agreed once; never judged again.
 FAILURES_PER_DAY = 2     # A failed query ends the broker session; do not use up the day's restarts.
 TEXT = {
     "bought_more": "元大顯示先前掛單那天買進的股數比系統紀錄多，可能那筆其實已經買到，或你自己在 App 買過",
@@ -24,12 +25,13 @@ TEXT = {
 }
 
 
-def open_day(orders, today):
-    """The last earlier day this intent had a buy out that ended without being filled in full, or ''.
-    Days before it were checked when that later buy was placed."""
-    days = [o.trade_date for o in orders if o.side == "buy" and o.trade_date < today and reached_broker(o)]
-    last = max(days, default="")
-    return last if any(o.trade_date == last and o.side == "buy" and o.filled < o.shares for o in orders) else ""
+def unproven(orders, today):
+    """This intent's buys of its last earlier buy day that ended without being filled in full, unless
+    that day already passed (CHECKED). Days before it passed when that later buy was placed."""
+    buys = [o for o in orders if o.side == "buy" and o.trade_date < today and reached_broker(o)]
+    last = max((o.trade_date for o in buys), default="")
+    return [o for o in buys if o.trade_date == last and o.state == "closed" and o.filled < o.shares
+            and o.code != CHECKED]
 
 
 def failure_key(today):
@@ -56,7 +58,7 @@ def _shares(rows, symbol):
     return out
 
 
-def problem(detail, summary, symbol, day, orders):
+def problem(detail, summary, symbol, day, orders, today):
     """'' when the broker's lots agree that nothing more was bought on `day`, else a TEXT code.
 
     orders: every ledger order (all intents: lots do not say which order they came from)."""
@@ -75,9 +77,11 @@ def problem(detail, summary, symbol, day, orders):
         held += shares if when == day else 0
     mine = [o for o in orders if o.symbol == symbol]
     bought = sum(o.filled for o in mine if o.side == "buy" and o.trade_date == day)
-    sold = sum(o.filled for o in mine if o.side == "sell" and o.trade_date > day)
+    sold = sum(o.filled for o in mine if o.side == "sell" and o.trade_date == today)
     if held > bought:
         return "bought_more"
+    if any(o.side == "sell" and day < o.trade_date < today and reached_broker(o) for o in mine):
+        return "sold_since"   # Not judged before a session with sells: a late sell report could hide a late buy.
     if sum(shares for _, shares in lots) < sum(shares for _, shares in stock):
         return "incomplete"
     # Every share of that day we know of is either still held or was sold by us since. More sells
