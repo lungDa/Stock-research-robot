@@ -236,3 +236,13 @@ def test_personal_yield_counts_at_once():
     rows = history()
     rows['2026'] = {'cash_yield_pct': 1.0, 'currency': 'TWD'}
     assert judged(rows, 'yield_avg', date(2027, 1, 4)) == (2026, 5.0)
+
+
+def test_one_fiscal_year_among_paid_ones_does_not_hold_back_a_paid_window():
+    rows = history()
+    for row in rows.values():
+        row.update(field_sources={}, yield_basis=PAID_YIELD_BASIS)
+    rows['2024'].update(field_sources=copy.deepcopy(SOURCES), **{m.PAID_YIELD: {'value': 6.0, 'yield_basis': PAID_YIELD_BASIS}})
+    rows['2026'] = {'cash_dividend_per_share': 0.0, 'cash_yield_pct': 0.0, 'yield_basis': PAID_YIELD_BASIS, 'currency': 'TWD'}
+    year, value = judged(rows, 'yield_avg', date(2027, 1, 4))
+    assert year == 2026 and value == pytest.approx(4.8)

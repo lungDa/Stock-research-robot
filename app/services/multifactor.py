@@ -231,7 +231,8 @@ def latest_annual_year(rows,metric,years,today):
         return window_end('financial',today,any(_finite(row.get(f)) for f in fields))
     value,basis=_dividend_state(row,metric)
     older=[rows.get(str(last-i),{}) for i in range(1,years+1)]
-    fiscal=any(_dividend_state(r,metric)[1]=='fiscal' for r in older)
+    if metric=='yield_avg':fiscal=_yield_avg(older)[1]!=PAID_YIELD_BASIS   # The definition the window really uses.
+    else:fiscal=any(_dividend_state(r,metric)[1]=='fiscal' for r in older)
     # Cash paid in the year is known in January, long before that fiscal year's own dividend is
     # resolved, and it is mostly the dividend already counted for the year before. It must not
     # extend a fiscal-year window (double count, or a silent change of yield definition).
