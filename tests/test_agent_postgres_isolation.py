@@ -15,6 +15,7 @@ def pg(monkeypatch):
     engine=create_engine("postgresql+psycopg://agent_test:agent_test@127.0.0.1:55432/agent_isolated",pool_size=2,max_overflow=0,pool_timeout=0.5,pool_pre_ping=True,connect_args={"connect_timeout":5})
     monkeypatch.setattr(db,"engine",engine)
     monkeypatch.setattr(db,"Session",sessionmaker(bind=engine))
+    monkeypatch.setattr(db,"ReadSession",db.read_sessionmaker(engine))
     try:
         with engine.begin() as c:
             assert c.execute(text("SELECT current_database()")).scalar_one()=="agent_isolated"
@@ -206,3 +207,34 @@ def test_postgres_locked_update_waits_for_the_first_writer(pg):
     with pg.connect() as c:
         rows=dict(c.execute(text("SELECT key,payload FROM documents WHERE key LIKE 'pglock:%'")).all())
     assert json.loads(rows['pglock:k'])=={'n':4} and json.loads(rows['pglock:other'])==2
+
+
+def test_plain_reads_send_no_begin_or_rollback(pg):
+    """Item 36: app.db.get is pre-ping + SELECT, not pre-ping + BEGIN + SELECT + ROLLBACK."""
+    import app.db as db
+    from sqlalchemy import event
+    db.Base.metadata.create_all(pg, tables=[db.Document.__table__, db.ProviderBudget.__table__])
+    with db.Session.begin() as s:
+        s.merge(db.Document(key="probe:read", payload='{"a": 1}'))
+    from psycopg.pq import TransactionStatus
+    seen = []
+    def after(conn, cursor, statement, *a):
+        # IDLE right after the SELECT means no BEGIN was sent and no ROLLBACK will be needed.
+        seen.append(conn.connection.dbapi_connection.info.transaction_status)
+    event.listen(pg, "after_cursor_execute", after)
+    try:
+        assert db.get("probe:read") == {"a": 1}
+        assert db.get_many(["probe:read", "probe:none"]) == {"probe:read": {"a": 1}}
+        assert db.budget_used("probe:none") == 0
+        assert seen and set(seen) == {TransactionStatus.IDLE}
+        with db.ReadSession() as s:
+            assert s.connection().connection.dbapi_connection.autocommit is True
+        # A bounded read still needs a transaction for SET LOCAL; writes are unchanged.
+        seen.clear()
+        assert db.get_many(["probe:read"], timeout_seconds=5) == {"probe:read": {"a": 1}}
+        assert set(seen) == {TransactionStatus.INTRANS}
+        with db.Session.begin() as s:
+            assert s.connection().connection.dbapi_connection.autocommit is False
+            assert s.execute(text("SHOW transaction_isolation")).scalar_one() == "read committed"
+    finally:
+        event.remove(pg, "after_cursor_execute", after)
