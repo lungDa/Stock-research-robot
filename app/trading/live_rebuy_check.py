@@ -7,13 +7,13 @@ unrealized-position detail lists every lot still held with its trade date, so th
 compare: more shares bought that day than the ledger knows means "do not buy again".
 
 What it cannot see: lots of that day the owner already sold in the App, and two queries that are both
-still on an older state while nothing of that day was known to be bought.
+still on an older state that happens to match what the ledger knows.
 """
 from datetime import datetime
 
 from app.trading.live_calculations import _int, reached_broker
+from app.trading.live_exposure import REBUY_HELD as HELD   # Once more shares showed up: no more buying.
 
-HELD = "rebuy_held"      # LiveIntent.reason once more shares showed up: no more buying, for good.
 FAILURES_PER_DAY = 2     # A failed query ends the broker session; do not use up the day's restarts.
 TEXT = {
     "bought_more": "元大顯示先前掛單那天買進的股數比系統紀錄多，可能那筆其實已經買到，或你自己在 App 買過",

@@ -279,7 +279,8 @@ class DrillBroker:
         risk = sum((self.resting(b) * b['price'] for b in self.of(side='buy')), Decimal(0)) + sum(
             (self.held(i)[1] for i in {b['intent'] for b in self.orders}), Decimal(0))
         # A fill no report ever showed is outside the cap until the next session finds it (known limit).
-        if risk > MAX_HOLD and not any(b['late'] and b['fills'] for b in self.orders):
+        risk -= sum((q * p for b in self.of(side='buy', late=True) for q, p, _ in b['fills']), Decimal(0))
+        if risk > MAX_HOLD:
             raise Violation(f'over the total holding cap: {risk}')
 
 
@@ -450,7 +451,7 @@ class Episode:
                     k in told for k in (f'{row.id}:close:{day.isoformat()}', f'{row.id}:cancelled')):
                 raise Violation(f'{row.state} without telling the owner')
             settled = row.reconciled_through == day.isoformat() or row.state in ('done', 'cancelled')
-            if settled and not any(o['late'] for o in self.broker.of(intent=row.id)) and row.bought - row.sold != shares:
+            if settled and not any(o['late'] and o['fills'] for o in self.broker.of(intent=row.id)) and row.bought - row.sold != shares:
                 raise Violation(f'ledger holds {row.bought - row.sold}, broker {shares}')
             if ran and sent and not settled:
                 raise Violation('neither settled nor frozen after the close')

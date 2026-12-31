@@ -5,6 +5,7 @@ import pytest
 
 from app.channels import commands
 from app.trading import live_executor as lx
+from app.trading import live_exposure as ex
 from app.trading import live_ledger as ledger
 from app.trading import live_rebuy_check as check
 from tests import order_drill as drill
@@ -46,6 +47,7 @@ def test_a_late_fill_is_not_bought_again_and_the_owner_is_told(monkeypatch):
     assert [t for _, t, k in notices if k.endswith(':rebuy_held') and '不再續掛' in t]
     monkeypatch.setenv('TRADE_OWNER_LINE_ID', OWNER)
     monkeypatch.setattr('app.api.trade.ready', lambda: True)
+    assert ex.total(*ledger.snapshot()[1:]) == 94000    # The hidden shares use the holding cap.
     assert '已停止續掛買單' in commands.order_command(OWNER, '查單', '')
     close(executor, DAY2)
     new_day(broker, DAY3)
