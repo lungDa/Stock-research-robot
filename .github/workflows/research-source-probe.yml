@@ -1,0 +1,27 @@
+name: Probe sources for delisted companies (research)
+# Manual, one-off: about 20 requests, prints counts only (docs/MONTHLY_REVENUE_RESEARCH.md).
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Refuse case variants of main (GitHub's own ref compare ignores case)
+        id: ref_gate
+        shell: bash
+        run: '[ "${GITHUB_REF,,}" != "refs/heads/main" ] || [ "$GITHUB_REF" = "refs/heads/main" ] || { echo "::error::case variant of main"; exit 1; }'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+          cache: pip
+      - run: pip install --disable-pip-version-check -r requirements-worker.txt
+      - name: Probe
+        env:
+          FINMIND_TOKEN: ${{ secrets.FINMIND_TOKEN }}
+        run: python -m scripts.probe_delisted_sources

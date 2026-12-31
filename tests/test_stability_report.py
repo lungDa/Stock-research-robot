@@ -14,6 +14,7 @@ def test_cron_times_cover_lists_ranges_steps_and_weekdays():
     assert len(sr.cron_times('41 6,8,10 * * 1-5', start, week)) == 15
     assert len(sr.cron_times('17 19 * * 6', start, week)) == 1
     assert len(sr.cron_times('7,17,27,37,47,57 * * * *', start, start + timedelta(hours=1))) == 6
+    assert [t.day for t in sr.cron_times('23 14 1-20 * *', start, week)] == [1, 2, 3]
 
 
 def test_every_cron_in_the_repository_is_understood():
