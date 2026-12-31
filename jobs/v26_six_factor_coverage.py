@@ -29,15 +29,36 @@ def valid_record(record, year, field):
     return bool(record.get('unit') and record.get('period_end') == f'{year}-12-31')
 
 
-def inspect(symbol, factors, current_year=None):
-    """factors: field -> year -> standardized record; no guessed fallbacks."""
-    current_year = date.today().year if current_year is None else current_year
-    years = range(current_year - HISTORY_YEARS, current_year)
-    dividend_years = range(current_year - DIVIDEND_YEARS, current_year)
+# Which publication deadline each factor follows (app.services.fiscal_year.DEADLINES).
+KINDS = {'eps': 'financial', 'roe_pct': 'financial', 'fcf': 'financial', 'revenue_cagr': 'financial',
+         'cash_yield_pct': 'dividend', 'cash_dividend_years': 'dividend'}
+
+
+def field_ends(today=None, current_year=None):
+    """{factor: last fiscal year that is due}. Until a factor's publication deadline the
+    previous year is not yet a gap (fiscal_year.window_end with nothing published). An
+    explicit current_year keeps the old fixed window (current_year - 1 for every factor)."""
+    if current_year is not None and today is None:
+        return {field: current_year - 1 for field in KINDS}
+    from app.services.fiscal_year import window_end
+    if today is None:
+        from app.services.freshness import local_now
+        today = local_now().date()
+    return {field: window_end(kind, today, False) for field, kind in KINDS.items()}
+
+
+def inspect(symbol, factors, current_year=None, today=None):
+    """factors: field -> year -> standardized record; no guessed fallbacks.
+
+    Each factor's window ends at the latest fiscal year that is due (app.services.fiscal_year):
+    from 1 January until the publication deadline the previous year is not yet a gap."""
+    ends = field_ends(today, current_year)
+    span = lambda field, n: range(ends[field] - n + 1, ends[field] + 1)
     requirements = {
-        'eps': years, 'roe_pct': years, 'fcf': years,
-        'revenue_cagr': (current_year - 1,),
-        'cash_yield_pct': years, 'cash_dividend_years': dividend_years,
+        'eps': span('eps', HISTORY_YEARS), 'roe_pct': span('roe_pct', HISTORY_YEARS),
+        'fcf': span('fcf', HISTORY_YEARS), 'revenue_cagr': (ends['revenue_cagr'],),
+        'cash_yield_pct': span('cash_yield_pct', HISTORY_YEARS),
+        'cash_dividend_years': span('cash_dividend_years', DIVIDEND_YEARS),
     }
     missing = {}
     available = 0

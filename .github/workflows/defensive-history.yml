@@ -41,3 +41,10 @@ jobs:
         run: |
           python -m jobs.maintenance_guard
           python -m jobs.refresh_defensive_universe
+      - name: Measure the FinMind quota (numbers only)
+        if: ${{ !cancelled() && steps.ref_gate.outcome == 'success' }}
+        timeout-minutes: 1
+        continue-on-error: true
+        run: |
+          python -m jobs.maintenance_guard
+          python -m jobs.finmind_quota
