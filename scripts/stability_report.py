@@ -47,16 +47,18 @@ def _field(text, low, high):
 
 
 def cron_times(expression, start, end):
-    """UTC datetimes in [start, end) matching a 5-field cron (day-of-month and month must be *)."""
+    """UTC datetimes in [start, end) matching a 5-field cron (month must be *; a day of
+    month and a weekday together mean "either" in cron and are not supported)."""
     minute, hour, dom, month, dow = expression.split()
-    if dom != '*' or month != '*':
+    if month != '*' or (dom != '*' and dow != '*'):
         raise ValueError('unsupported cron: ' + expression)
     minutes, hours = sorted(_field(minute, 0, 59)), _field(hour, 0, 23)
     days = {d % 7 for d in _field(dow, 0, 7)}   # 0 and 7 are Sunday
+    month_days = _field(dom, 1, 31)
     out = []
     day = start.replace(hour=0, minute=0, second=0, microsecond=0)
     while day < end:
-        if (day.isoweekday() % 7) in days:
+        if (day.isoweekday() % 7) in days and day.day in month_days:
             for h in sorted(hours):
                 for m in minutes:
                     t = day.replace(hour=h, minute=m)
