@@ -33,6 +33,8 @@ def parse(text):
     if short in ('交易狀態','下單開關'):return '交易狀態',''
     found=re.fullmatch(r'取消(?:下單)?([0-9a-fA-F]{8,20})',short)
     if found:return '取消下單',found[1].lower()
+    found=re.fullmatch(r'(確認)?釋放([0-9a-fA-F]{8,20})',short)
+    if found:return ('確認釋放' if found[1] else '釋放'),found[2].lower()
     known={'排名通知開啟','排名通知關閉','排名通知狀態','功能選單','我的清單','我的分級','今日重點','綁定','個人設定','修改密碼','歷史資料','使用說明','通知設定','通知開啟','通知關閉','盤後摘要開啟','盤後摘要關閉','只看重要訊號','資料狀態','存股選股','波段選股','查詢','追蹤','取消追蹤'}
     if short in known:return short,''
     patterns=[('重大訊息',r'^(?:查)?重大訊息\s*(.+?)[。!！]?$'),
@@ -297,13 +299,65 @@ def _holding_text():
     from app.trading import live_ledger as ledger
     from app.services.freshness import local_now as now
     from app.trading.live_exposure import MAX_HOLDING_COST, total
+    from app.trading.live_release import leftovers, read_freed
     try:
         problem, intents, orders = ledger.snapshot()
         if problem:
             raise RuntimeError(problem)
-        return f'總持倉成本（含未成交買單，帳本估算）：{total(intents, orders, now().date().isoformat()):,.0f} / 上限 {MAX_HOLDING_COST:,.0f} 元'
+        done = read_freed(ledger.current_key(), intents, orders)
+        text = f'總持倉成本（含未成交買單，帳本估算）：{total(intents, orders, done):,.0f} / 上限 {MAX_HOLDING_COST:,.0f} 元'
+        old = [x for x in leftovers(intents, orders, done, now().date().isoformat()) if x[3]]
+        if old:
+            text += f'\n其中已停掉的舊單占 {sum(x[2] for x in old):,.0f} 元。確定沒買到或已在元大 App 賣掉的，可以釋放：'
+            text += ''.join(f'\n・{_old_order(*x[:3])}：釋放 {x[0].id[:8]}' for x in old[:5])
+            text += f'\n另有 {len(old) - 5} 筆，釋放後會再列出。' if len(old) > 5 else ''
+        return text
     except Exception:
         return '總持倉成本：讀不到'
+
+
+def _old_order(row, shares, cost):
+    import json
+    return f"{json.loads(row.payload)['symbol']} 最多 {shares} 股、{cost:,.0f} 元"
+
+
+def release_command(user, command, prefix):
+    """Owner-only 「釋放 編號」 then 「確認釋放 編號」: an ended order stops using the holding cap
+    (live_release). Only the confirmation writes. Sends nothing and changes no order."""
+    if not _is_owner(user):
+        return '目前沒有開放下單。'
+    from app.services.freshness import local_now as now
+    from app.trading import live_ledger as ledger
+    from app.trading import live_release as rel
+    try:
+        key = ledger.current_key()
+        problem, intents, orders = ledger.snapshot()
+        if problem:
+            raise RuntimeError(problem)
+        found = [r for r in intents.values() if r.owner == user and r.id.startswith(prefix)]
+        if len(found) != 1:
+            return '編號重複，請多打幾碼。' if found else '找不到這個編號，請傳「交易狀態」看可以釋放的舊單。'
+        row, done = found[0], rel.read_freed(key, intents, orders)
+        if row.id in done:
+            return '這筆已經釋放過了，不占用總持倉上限。'
+        if row.state not in ledger.FINAL_STATES:
+            return f'這筆還在進行中，不能釋放。不想要的話請傳「取消 {row.id[:8]}」。'
+        left = next((x for x in rel.leftovers(intents, orders, done, now().date().isoformat()) if x[0].id == row.id), None)
+        if left is None:
+            return '這筆沒有占用總持倉上限，不需要釋放。'
+        if not left[3]:
+            return '這筆今天還有委託，可能會成交，明天才能釋放。'
+        what = _old_order(*left[:3])
+        if command == '釋放':
+            return (f'舊單 {row.id[:8]}：{what}。\n請先到元大 App 確認：這筆沒有買到，或已經賣掉。'
+                    '如果股票還在，請不要釋放，否則總持倉會超過你設定的上限。\n'
+                    f'確定的話請傳「確認釋放 {row.id[:8]}」。這不會送出或取消任何委託。')
+        rel.confirm(key, row, [o for o in orders if o.intent_id == row.id], now().strftime('%Y-%m-%d %H:%M'))
+        if row.id not in rel.read_freed(key, intents, orders):
+            raise RuntimeError('not stored')
+        return f'已釋放舊單 {row.id[:8]}（{what}）。\n{_holding_text()}'
+    except Exception:
+        return '現在無法確認釋放結果，請稍後傳「交易狀態」查看。沒有送出或取消任何委託。'
 
 
 def _stamp_text(stamp):
@@ -458,6 +512,8 @@ def handle(user,text):
         return performance_text(user)
     if command in ('查單','取消下單'):
         return order_command(user,command,arg)
+    if command in ('釋放','確認釋放'):
+        return release_command(user,command,arg)
     if command in ('停止下單','恢復下單','交易狀態'):
         return kill_command(user,command)
     if command=='恢復買進':
