@@ -132,3 +132,19 @@ def test_four_mode_archive_holds_every_candidate(monkeypatch):
             assert write() == 'kept'
         saved = get(archive.FOUR + 'u1:2026-11-24')
         assert (saved is None) if slot == 'morning' else saved['candidates'] == rows
+
+
+def test_database_reads_do_not_grow_with_the_number_of_stocks(monkeypatch):
+    # 2026-12-31: every stock read the trading calendar again, and the first archive run was
+    # still at it 15 minutes after the push, when the job hit its time limit.
+    import app.db
+    reads, real = [], app.db.get
+    monkeypatch.setattr(app.db, 'get', lambda *a, **k: reads.append(a[0]) or real(*a, **k))
+    assert _keep([_item(f'{code}.TW', _rows()) for code in range(1101, 1131)]) == 'kept'
+    assert len(reads) <= 5, reads[:8]
+
+
+def test_archive_gives_up_when_it_takes_too_long(monkeypatch):
+    monkeypatch.setattr(archive, 'BUILD_SECONDS', -1)
+    assert _keep([_item('2330.TW', _rows())]) == 'failed_TimeoutError'
+    assert get(KEY) is None
