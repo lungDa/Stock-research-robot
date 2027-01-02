@@ -6,7 +6,8 @@ report, takes the time LINE accepted the last message of that report across ever
 ``GRACE`` of the scheduled minute. A day's result is kept in one history document (90 days),
 so the rate keeps accumulating after the outboxes are gone.
 
-States per report and day: on_time, late, partial (some message not sent), missed (trading day,
+States per report and day: on_time (from 1 min before to 2 min after; the digest from 18:17
+to 19:02), early, late, partial (some message not sent), missed (trading day,
 no outbox, and the slot's run did not finish as closed/no_subscribers), not_due (it did),
 no_outbox (digest only: an empty watchlist also sends nothing, so it is not called missed),
 unknown (sent before accepted_at existed, or a LINE 409 re-acceptance of an earlier send). Prints one ``LINE_DELIVERY`` JSON line
@@ -28,6 +29,7 @@ HISTORY = 'jobs:line_delivery:history'
 KEEP_DAYS = 90
 LOOKBACK_DAYS = 7          # The outboxes' retention (jobs/maintenance.py).
 GRACE = 120                # Seconds after the scheduled minute.
+EARLY = 60                 # Ranking pushes: more than this many seconds before the minute is 'early'.
 READY = (20, 5)            # Today counts from here (the digest may wait until 20:00; runs at 20:10).
 REPORTS = (                # (name, outbox prefix, slot or None, scheduled hour, minute)
     ('top10_morning', 'recommendations', 'morning', 11, 30),
@@ -36,9 +38,12 @@ REPORTS = (                # (name, outbox prefix, slot or None, scheduled hour,
     ('top10_evening', 'recommendations', 'evening', 19, 30),
     ('four_evening', 'four_rankings', 'evening', 19, 30),
 )
+# The digest is meant to go out as soon as the day's closes are in, from 18:17 (README,
+# jobs/watch_digest), with 19:00 as the deadline: before 18:17 would be early.
+OPENS = {'digest': (18, 17)}
 
 
-def judge(docs, scheduled, finished=None):
+def judge(docs, scheduled, finished=None, opens=None):
     """One report on one day from its outboxes (one per recipient)."""
     if not docs:
         if finished is None:
@@ -51,7 +56,9 @@ def judge(docs, scheduled, finished=None):
     if not all(isinstance(t, (int, float)) for t in times):
         return {'state': 'unknown', 'recipients': len(docs)}
     delay = max(times) - scheduled.timestamp()
-    return {'state': 'on_time' if delay <= GRACE else 'late', 'delay_min': round(delay / 60, 1),
+    earliest = (opens or scheduled).timestamp() - (0 if opens else EARLY)
+    state = 'early' if max(times) < earliest else 'on_time' if delay <= GRACE else 'late'
+    return {'state': state, 'delay_min': round(delay / 60, 1),
             'recipients': len(docs)}
 
 
@@ -65,7 +72,9 @@ def day_result(day, read_prefix, tz, read=get):
         finished = None
         if slot and not docs:
             finished = (read(github_completed_key(slot, str(day)), {}) or {}).get('outcome', '')
-        out[name] = judge(docs, scheduled, finished)
+        opening = OPENS.get(name)
+        opens = datetime(day.year, day.month, day.day, *opening, tzinfo=tz) if opening else None
+        out[name] = judge(docs, scheduled, finished, opens)
     return out
 
 
@@ -77,7 +86,7 @@ def summarize(history):
             bucket[row['state']] = bucket.get(row['state'], 0) + 1
     rate = {}
     for name, bucket in counts.items():
-        known = bucket.get('on_time', 0) + bucket.get('late', 0)
+        known = bucket.get('on_time', 0) + bucket.get('late', 0) + bucket.get('early', 0)
         due = known + bucket.get('missed', 0) + bucket.get('partial', 0)
         rate[name] = {'on_time_of_sent': round(bucket.get('on_time', 0) / known, 3) if known else None,
                       'on_time_of_due': round(bucket.get('on_time', 0) / due, 3) if due else None,

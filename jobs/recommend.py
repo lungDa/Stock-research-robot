@@ -16,6 +16,8 @@ from app.services.ranking_diagnostics import (
     retain_github_latest, retain_top10_acceptance,
 )
 
+ARCHIVE_SECONDS = 90  # All research archives together; the job's own result is recorded after them.
+
 
 
 class RankingBlocked(RuntimeError):
@@ -538,8 +540,12 @@ def run(slot,dry_run=True,now=None,catch_up=False,*,observe_top10_acceptance=Non
                'four_seconds':four_inputs.get('four_seconds',0),
                'top10_seconds':stage_seconds.get('top10'),'top10_symbols':top10_out.get('symbols'),
                'collect_readers':COLLECT_READERS},flush=True)
+        archive_until=time.monotonic()+ARCHIVE_SECONDS
         for name,write in [*top10_out.get('archive',[]),*four_out.get('archive',[])]:
             began=time.monotonic()
+            if began>archive_until:
+                print({'stage':'research_archive','kind':name,'state':'skipped_time'},flush=True)
+                continue
             print({'stage':'research_archive','kind':name,'state':write(),'seconds':round(time.monotonic()-began,1)},flush=True)
         if errors:
             exc=errors[0]  # Top 10's error first; otherwise the four-mode one.

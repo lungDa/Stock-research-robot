@@ -3,6 +3,7 @@ import gzip
 import json
 
 import pytest
+import requests
 
 from app.providers.year_end_close import SourceBlocked
 from scripts import collect_market_history as collector
@@ -80,6 +81,34 @@ def test_a_refusal_stops_at_once_and_repeated_errors_stop_too(tmp_path):
     assert collector.collect(tmp_path, 'sii', date(2026, 1, 1), DAY, -1, get=refuse, **args)['stopped'] == 'time'
 
 
+def test_an_exchange_that_does_not_answer_is_asked_again_and_given_rest(tmp_path):
+    calls, waits = [], []
+
+    def silent(market, day):
+        calls.append(day)
+        raise requests.ConnectionError
+
+    result = collector.collect(tmp_path, 'otc', date(2025, 1, 1), DAY, 1e18, get=silent, sleep=waits.append)
+    assert result['stopped'] == 'failures' and waits.count(collector.REST_SECONDS) == collector.MAX_RESTS
+    days = collector.MAX_FAILURES * (collector.MAX_RESTS + 1)
+    assert len(result['failed']) == days and len(calls) == 3 * days and result['retries'] == 2 * days
+    # No wait may run past the time budget.
+    result = collector.collect(tmp_path, 'otc', date(2025, 1, 1), DAY, 5, get=silent, sleep=waits.append, clock=lambda: 0)
+    assert 'retries' not in result and result['stopped'] == 'failures' and len(result['failed']) == collector.MAX_FAILURES
+
+
+def test_a_day_that_answers_the_second_time_is_saved(tmp_path):
+    answers = iter([requests.ReadTimeout(), _otc(DAY)])
+
+    def get(market, day):
+        answer = next(answers)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+    result = collector.collect(tmp_path, 'otc', DAY, DAY, 1e18, get=get, sleep=lambda s: None)
+    assert result['saved'] == 1 and result['failed'] == [] and result['retries'] == 1
+
+
 def test_official_delisting_lists_are_read_with_the_reason():
     def get(url, params):
         if url == collector.TWSE_DELISTED:
@@ -127,3 +156,12 @@ def test_history_tells_moves_from_delistings_and_counts_coverage(tmp_path):
     assert coverage['missing']['4444']['longest_run_of_traded_sessions'] == 35
     assert coverage['moved_to_twse'] == ['3333'] and coverage['code_used_again_later'] == ['6666']
     assert coverage['outside_the_dates'] == ['2222', '5555'] and coverage['days_of_one_market_only'] == 1
+
+
+def test_only_silence_and_server_errors_are_asked_again(tmp_path):
+    def answered(status):
+        reply = requests.Response()
+        reply.status_code = status
+        return requests.HTTPError(response=reply)
+    assert collector.unanswered(requests.ConnectTimeout()) and collector.unanswered(answered(522))
+    assert not collector.unanswered(answered(401)) and not collector.unanswered(ValueError())
