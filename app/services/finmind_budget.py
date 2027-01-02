@@ -9,11 +9,15 @@ the provider's hour even if a whole day's budget were spent in one hour:
 - BACKGROUND: what background loops may use of DAILY (Daily scan and on-demand keep the rest).
 - DEFENSIVE: the defensive-history share of DAILY.
 - HOURLY: every FinMind request also takes one slot of the current Taipei hour.
+- ETF_DIVIDENDS: ETF distributions (jobs/refresh_etf_dividends), a part of BACKGROUND that
+  never eats into defensive-history's unused share or FOREGROUND.
 """
 DAILY = 300
 BACKGROUND = 240
 DEFENSIVE = 120
 HOURLY = 280
+ETF_DIVIDENDS = 60
+FOREGROUND = DAILY - BACKGROUND   # Daily scan, LINE and on-demand lookups keep at least this.
 
 
 def hourly_slot():
