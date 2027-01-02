@@ -37,7 +37,8 @@ class Broker:
         self.orders = []      # StkOrderList rows
         self.trades = []      # StkTradeList rows
         self.store = {'StkStoreList': [{'StkCode': '2330', 'TradeKind': 0, 'TradingQty': 0, 'OddTradingQty': 999,
-                                        'LotSize': 1000}]}
+                                        'StockQty': 0, 'LotSize': 1000}]}
+        self.lots = []        # UnGainLossDetailList rows: every fill, by trade date
         self.band = {'limit_up': 1034.0, 'limit_down': 846.0}
         self.outcome = None   # override: callable(request) -> OrderOutcome
         self.counter = 0
@@ -49,6 +50,9 @@ class Broker:
 
     def order_trade_report(self):
         return {'StkOrderList': list(self.orders), 'StkTradeList': list(self.trades)}
+
+    def unrealized_detail(self, symbol):
+        return {'UnGainLossDetailList': [r for r in self.lots if r['StkCode'] == symbol.split('.')[0]]}
 
     def store_summary(self):
         return self.store
@@ -82,6 +86,9 @@ class Broker:
     def fill(self, request, shares, price):
         row = next(o for o in self.orders if o['BasketNo'] == request.request_id)
         row['OkQty'] += shares
+        if row['BS'] == 'B':
+            self.lots.append({'StkCode': row['CompanyNo'], 'TradeKind': 0, 'StockQty': shares, 'Price': price,
+                              'TradeDate': f'{self.today:%Y/%m/%d}'})
         self.trades.append({'OrderNo': row['OrderNo'], 'CompanyNo': row['CompanyNo'], 'OkQty': shares,
                             'Account': ACCOUNT, 'BS': row['BS'], 'OrderType': 0, 'MarketNo': 'TWSE', 'OPrice': row['Price'],
                             'SPrice': price, 'DateTime': at(self.today, 10, 30).isoformat()})

@@ -12,6 +12,7 @@ from collections import defaultdict
 from decimal import Decimal
 
 MAX_HOLDING_COST = Decimal("100000")
+MORE_BOUGHT = "more_bought"   # LiveOrder.code: the broker bought more than its reports said in time.
 OPEN_STATES = ("submitting", "accepted", "unknown")
 
 
@@ -50,12 +51,22 @@ def total(intents, orders, freed=frozenset()):
     return sum((cost_of(rows) for rows in by_intent.values()), Decimal(0))
 
 
+def _missed(rows):
+    """Buys the broker filled without reporting it in time (marked by live_rebuy_check). How many is
+    not certain, so all of them count, also after a cancel, until the owner releases the order. One
+    marked leg speaks for every buy of that day: a crash or a cancel may come before the next mark."""
+    days = {o.trade_date for o in rows if o.code == MORE_BOUGHT}
+    return [(o.shares - o.filled, Decimal(o.price)) for o in rows
+            if o.side == "buy" and o.state == "closed" and o.trade_date in days]
+
+
 def cost_of(rows):
     """One order's cost at risk: shares still held plus buys that may have filled."""
     _, cost, pending = _held(rows)
-    return cost + sum((Decimal(o.price) * o.shares for o in pending), Decimal(0))
+    return (cost + sum((Decimal(o.price) * o.shares for o in pending), Decimal(0))
+            + sum((n * price for n, price in _missed(rows)), Decimal(0)))
 
 
 def shares_of(rows):
     shares, _, pending = _held(rows)
-    return shares + sum(o.shares for o in pending)
+    return shares + sum(o.shares for o in pending) + sum(n for n, _ in _missed(rows))
