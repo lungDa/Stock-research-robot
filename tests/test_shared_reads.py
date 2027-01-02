@@ -260,4 +260,10 @@ def test_cached_quote_reads_calendar_once_and_batches_quote_documents(taiwan_mar
     finally:
         stop()
     assert quote['symbol'] == '2330.TW' and quote['price'] == 100.0
-    assert len(seen) <= 7, len(seen)
+    # One calendar document per year: early January also reads last year's to find the last session.
+    from app.db import get
+    from app.services.trading_calendar import expected_close
+    now = local_now()
+    last = expected_close(now, get)
+    years = 1 + (last is not None and last.year != now.year)
+    assert len(seen) <= 6 + years, len(seen)
