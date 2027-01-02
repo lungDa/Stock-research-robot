@@ -31,6 +31,8 @@ SNAPSHOT_KEY = 'mops_bulk:snap:{report}:{market}:{year}'
 # promotes the FCF pair) and only checked against mopsfin for now: nothing reads them yet.
 DIVIDEND_KEY = 'mops_bulk:dividends:{year}'
 DIVIDEND_AUDIT_KEY = 'mops_bulk:dividend_audit:{year}'
+# Full-year basic EPS from the XBRL archive: only a referee for disputed EPS, never written.
+XBRL_EPS_KEY = 'mops_bulk:xbrl_eps:{year}'
 AUDIT_MIN_COMPARED = 30
 AUDIT_AGREE_SHARE = 0.95
 LEASE_KEY = 'mops_bulk'
@@ -302,6 +304,57 @@ def eps_disputes(snapshots):
             if mine is not None and other is not None and abs(mine - other) > EPS_TOLERANCE:
                 found[code] = (mine, other)
         out[(market, year)] = found
+    return out
+
+
+def store_xbrl_eps(year, eps, db, now, today):
+    """Keep the archive's EPS as its own snapshot (same size guards as dividends)."""
+    if not isinstance(eps, dict):
+        return {'status': 'no_eps'}
+    key = XBRL_EPS_KEY.format(year=year)
+    previous = (db['get'](key, {}) or {}).get('data') or {}
+    if len(eps) < MIN_CODES:
+        return {'status': 'too_few', 'codes': len(eps)}
+    if previous and len(eps) < KEEP_SHARE * len(previous):
+        return {'status': 'shrank', 'codes': len(eps), 'previous': len(previous)}
+    db['put'](key, {'schema': 1, 'at': now, 'as_of': str(today), 'data': eps})
+    return {'status': 'stored', 'codes': len(eps)}
+
+
+def adjudicate_eps(disputes, db, rejected_years=()):
+    """Which page the XBRL annual report agrees with, for every disputed company.
+
+    Returns {'market:year': {'income': [...], 'ratio': [...], 'both': [...], 'neither': [...],
+    'no_xbrl': [...], 'xbrl_refresh_rejected': [...]}} with company codes only, plus the referee
+    snapshot's as_of. A year whose archive refresh was rejected in this run gets no verdict: the
+    older snapshot may predate a restatement. Report only: nothing is written yet."""
+    years = sorted({year for (_market, year), found in disputes.items() if found})
+    snaps = {}
+    for year in years:
+        snap = db['get'](XBRL_EPS_KEY.format(year=year), {}) or {}
+        snaps[year] = (snap.get('data'), snap.get('as_of')) if snap.get('schema') == 1 else (None, None)
+    out = {}
+    for (market, year), found in sorted(disputes.items()):
+        if not found:
+            continue
+        verdict = {'income': [], 'ratio': [], 'both': [], 'neither': [], 'no_xbrl': [], 'xbrl_refresh_rejected': []}
+        data, as_of = snaps.get(year, (None, None))
+        for code, (income, ratio) in sorted(found.items()):
+            if year in rejected_years:
+                verdict['xbrl_refresh_rejected'].append(code)
+                continue
+            item = (data or {}).get(code)
+            value = item.get('eps') if isinstance(item, dict) else None
+            if not isinstance(value, (int, float)):
+                verdict['no_xbrl'].append(code)
+                continue
+            near_income = abs(value - income) <= EPS_TOLERANCE
+            near_ratio = abs(value - ratio) <= EPS_TOLERANCE
+            verdict['both' if near_income and near_ratio else 'income' if near_income
+                    else 'ratio' if near_ratio else 'neither'].append(code)
+        out[f'{market}:{year}'] = {k: v for k, v in verdict.items() if v}
+        if data is not None and year not in rejected_years:
+            out[f'{market}:{year}']['xbrl_as_of'] = as_of
     return out
 
 
@@ -797,10 +850,15 @@ def run(seconds=1200, max_requests=60, db=None, fetch=None, now=None, today=None
                 except Exception as exc:   # The shadow check must never stop the FCF refresh.
                     shadow = {'status': 'error', 'error': type(exc).__name__}
                 result.setdefault('dividend_audit', {})[str(year)] = shadow
+                try:
+                    eps_shadow = store_xbrl_eps(year, data.get('eps'), db, now, today)
+                except Exception as exc:   # Never stop the FCF refresh either.
+                    eps_shadow = {'status': 'error', 'error': type(exc).__name__}
+                result.setdefault('xbrl_eps', {})[str(year)] = eps_shadow
                 # Dividends paid are kept apart (shadow_dividends above); the stored tifrs
                 # snapshot stays exactly as before.
                 audit = {k: v for k, v in data.get('stats', {}).items() if k.startswith('dividend')}
-                data = {k: v for k, v in data.items() if k != 'dividends'}
+                data = {k: v for k, v in data.items() if k not in ('dividends', 'eps')}
                 data['stats'] = {k: v for k, v in data.get('stats', {}).items() if k not in audit}
             db['put'](key, {'schema': SCHEMA, 'at': now, 'as_of': str(today), 'data': data})
             count = len(snapshot_codes(report, data)) if report in ('tifrs', 'close') else (
@@ -819,8 +877,15 @@ def run(seconds=1200, max_requests=60, db=None, fetch=None, now=None, today=None
         result['snapshots'] = len(snapshots)
         updates, retract = collect(snapshots, allowed)
         # Company codes are public; values stay out of the log.
+        disputes = eps_disputes(snapshots)
         result['eps_disputed'] = {f'{market}:{year}': sorted(found)
-                                  for (market, year), found in sorted(eps_disputes(snapshots).items()) if found}
+                                  for (market, year), found in sorted(disputes.items()) if found}
+        try:
+            rejected = {int(y) for y, v in result.get('xbrl_eps', {}).items() if v.get('status') != 'stored'}
+            rejected |= {int(f['job'].rsplit('|', 1)[1]) for f in result['failures'] if f['job'].startswith('tifrs|')}
+            result['eps_adjudication'] = adjudicate_eps(disputes, db, rejected)
+        except Exception as exc:   # A report; never stops the write below.
+            result['eps_adjudication'] = {'error': type(exc).__name__}
         result['outside_universe'] = sum(1 for s in updates if s not in allowed)
         try:
             extra, gone, result['dividend_promotion'] = dividend_promotion(db, allowed)

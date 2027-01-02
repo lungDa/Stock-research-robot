@@ -33,6 +33,9 @@ REPORT_RANK = {'cr': 0, 'ir': 1}
 # absent (about 25 filings a year). Read from consolidated reports only.
 DIVIDENDS = ('ifrs-full:DividendsPaidClassifiedAsFinancingActivities',
              'ifrs-full:DividendsPaidClassifiedAsOperatingActivities')
+# Basic EPS of the full year (TWD per share): the tie-breaker when the two MOPS summary pages
+# (t163sb04 income statement, t51sb02 ratios) print different EPS for one company.
+EPS = 'ifrs-full:BasicEarningsLossPerShare'
 MEMBER = re.compile(r'^tifrs-fr\d-m\d-([a-z]+)-([a-z]{2})-(\d{4})-(\d{4})Q4\.html$')
 FACT = re.compile(r'<ix:nonFraction\b([^>]*)>([^<]*)</ix:nonFraction>', re.S)
 ATTR = re.compile(r'([A-Za-z:_-]+)="([^"]*)"')
@@ -141,6 +144,18 @@ def _twd_units(html):
             if re.fullmatch(r'\s*<xbrli:measure>\s*iso4217:TWD\s*</xbrli:measure>\s*', body)}
 
 
+def _per_share_units(html):
+    """Unit ids of exactly TWD divided by shares."""
+    out = set()
+    for uid, body in UNIT.findall(html):
+        flat = re.sub(r'\s+', '', body)
+        if flat == ('<xbrli:divide><xbrli:unitNumerator><xbrli:measure>iso4217:TWD</xbrli:measure>'
+                    '</xbrli:unitNumerator><xbrli:unitDenominator><xbrli:measure>xbrli:shares'
+                    '</xbrli:measure></xbrli:unitDenominator></xbrli:divide>'):
+            out.add(uid)
+    return out
+
+
 def _dividends(found, bad, used_context):
     """Cash dividends paid as a non-negative TWD amount, or a rejection reason.
 
@@ -169,6 +184,7 @@ def parse_report(html, year, code):
     (non-zero, no sign) is ``capex_rejected``; the caller never writes half a pair."""
     contexts = _full_year_contexts(html, year, code)
     units = _twd_units(html)
+    per_share = _per_share_units(html)
     found = {}
     bad = set()
     used_context = {}
@@ -179,9 +195,9 @@ def parse_report(html, year, code):
         if name and 'dividend' in name.lower() and attrs.get('contextRef') in contexts \
                 and attrs.get('unitRef') in units:
             seen_dividends.add(name)   # Diagnostic only: which concept carries dividends paid.
-        if name != OCF and name not in CAPEX and name not in DIVIDENDS:
+        if name != OCF and name != EPS and name not in CAPEX and name not in DIVIDENDS:
             continue
-        if attrs.get('contextRef') not in contexts or attrs.get('unitRef') not in units:
+        if attrs.get('contextRef') not in contexts or attrs.get('unitRef') not in (per_share if name == EPS else units):
             continue
         value = _number(attrs, match.group(2))
         if value is None or (name in found and found[name] != value):
@@ -191,8 +207,13 @@ def parse_report(html, year, code):
         used_context[name] = attrs['contextRef']
     out = {'dividend_concepts': sorted(seen_dividends)} if seen_dividends else {}
     out.update(_dividends(found, bad, used_context))
+    if EPS in bad:
+        out['eps_rejected'] = 'unreadable_or_conflicting'
+    elif EPS in found:
+        out['eps'] = float(found[EPS])
     dividend_keys = {k: out[k] for k in ('dividend_concepts', 'dividends_paid', 'dividends_concept',
-                                         'dividends_context', 'dividends_signed', 'dividends_rejected') if k in out}
+                                         'dividends_context', 'dividends_signed', 'dividends_rejected',
+                                         'eps', 'eps_rejected') if k in out}
     if OCF in found and OCF not in bad:
         out['ocf'] = int(found[OCF])
     for name in CAPEX:
@@ -219,17 +240,19 @@ MAX_TOTAL_BYTES = 4 * 1024 * 1024 * 1024
 PARSE_SECONDS = 240
 
 
-def parse_archive(path, year, *, clock=time.monotonic, with_dividends=False):
+def parse_archive(path, year, *, clock=time.monotonic, with_dividends=False, with_eps=False):
     """Map four-digit company code -> facts of its chosen annual report.
 
     Returns (companies, stats). A company's report is chosen by type first
     (consolidated, else individual); a missing fact in the chosen report never
-    falls back to another report, and two reports of the same type are ambiguous."""
+    falls back to another report, and two reports of the same type are ambiguous.
+    ``with_eps`` appends {code: {'eps', 'scope', 'filing'}} (basic EPS of the full year)."""
     started = clock()
     stats = {'members': 0, 'reports': 0, 'codes': 0, 'pairs': 0, 'rejected': {}, 'uncompressed_bytes': 0,
              'dividend_concepts': {}, 'dividends': 0, 'dividends_zero': 0, 'dividends_operating': 0,
-             'dividends_rejected': {}, 'dividends_individual_skipped': 0}
+             'dividends_rejected': {}, 'dividends_individual_skipped': 0, 'eps': 0, 'eps_rejected': 0}
     dividends = {}
+    eps = {}
     chosen = {}
     with zipfile.ZipFile(path) as archive:
         infos = archive.infolist()
@@ -273,6 +296,10 @@ def parse_archive(path, year, *, clock=time.monotonic, with_dividends=False):
     out = {}
     for code, (rank, facts, industry, filename) in chosen.items():
         stats['codes'] += 1
+        if 'eps' in facts:
+            stats['eps'] += 1
+            eps[code] = {'eps': facts['eps'], 'scope': 'cr' if rank == 0 else 'ir', 'filing': os.path.basename(filename)}
+        stats['eps_rejected'] += 'eps_rejected' in facts
         for name in facts.get('dividend_concepts', ()):
             stats['dividend_concepts'][name] = stats['dividend_concepts'].get(name, 0) + 1
         # Dividends stand on their own: a filing without a usable FCF pair still counts.
@@ -300,18 +327,19 @@ def parse_archive(path, year, *, clock=time.monotonic, with_dividends=False):
                      'filing': os.path.basename(filename), 'scope': 'cr' if rank == 0 else 'ir',
                      'industry': industry}
     stats['parse_seconds'] = round(clock() - started, 1)
-    return (out, stats, dividends) if with_dividends else (out, stats)
+    parts = (out, stats) + ((dividends,) if with_dividends else ()) + ((eps,) if with_eps else ())
+    return parts
 
 
 def fetch(year, *, session=None):
-    """Download and parse one year. Returns {'pairs': {...}, 'stats': {...}, 'dividends': {...}}."""
+    """Download and parse one year. Returns {'pairs', 'stats', 'dividends', 'eps'}."""
     started = time.monotonic()
     path = download(year, session=session)
     try:
         download_seconds = round(time.monotonic() - started, 1)
-        pairs, stats, dividends = parse_archive(path, year, with_dividends=True)
+        pairs, stats, dividends, eps = parse_archive(path, year, with_dividends=True, with_eps=True)
         stats.update(zip_bytes=os.path.getsize(path), download_seconds=download_seconds)
         # 'dividends' is not written anywhere yet: it is checked by the dry run first.
-        return {'pairs': pairs, 'stats': stats, 'dividends': dividends}
+        return {'pairs': pairs, 'stats': stats, 'dividends': dividends, 'eps': eps}
     finally:
         os.unlink(path)
