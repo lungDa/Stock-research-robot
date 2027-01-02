@@ -1,7 +1,14 @@
 name: Probe sources for delisted companies (research)
 # Manual, one-off: about 20 requests, prints counts only (docs/MONTHLY_REVENUE_RESEARCH.md).
+# probe_etf_dividends: 8 FinMind requests, no database (ETF distributions with payment dates).
 on:
   workflow_dispatch:
+    inputs:
+      probe:
+        description: Which probe to run
+        type: choice
+        options: [probe_delisted_sources, probe_etf_dividends]
+        default: probe_delisted_sources
 permissions:
   contents: read
 jobs:
@@ -24,4 +31,5 @@ jobs:
       - name: Probe
         env:
           FINMIND_TOKEN: ${{ secrets.FINMIND_TOKEN }}
-        run: python -m scripts.probe_delisted_sources
+          PROBE: ${{ inputs.probe }}
+        run: python -m "scripts.${PROBE:-probe_delisted_sources}"
