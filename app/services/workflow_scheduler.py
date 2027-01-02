@@ -32,6 +32,7 @@ TICK = 20
 SCHEDULE = (
     ('ranking-wake.yml', ((9, 41), (13, 11), (17, 11)), (0, 1, 2, 3, 4), 45, {}),
     ('data-refresh.yml', ((6, 11), (12, 11), (16, 41), (23, 11)), None, 90, {}),
+    ('etf-dividends.yml', ((5, 35),), None, 120, {}),   # FinMind shadow, before the day's other users.
 )
 
 
