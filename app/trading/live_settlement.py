@@ -14,6 +14,7 @@ from decimal import ROUND_HALF_UP, Decimal
 from app.trading import live_ledger as ledger
 from app.trading.live_calculations import buy_left, buy_stop, money, position_problem
 from app.trading.live_common import Halt
+from app.trading.live_rebuy_check import HELD
 from app.trading.order_intents import BUY_RULE_SESSION_DAY
 
 FINAL = frozenset(ledger.FINAL_STATES)   # Same value as live_executor.FINAL.
@@ -71,6 +72,8 @@ class SettlementMixin:
         left = sum(buy_left(intent, self.orders_for(row.id), rule).values())
         stop = buy_stop(self.orders_for(row.id))
         later = f"沒買到的 {left} 股下個交易日開盤繼續以 {money(Decimal(intent['buy_price']))} 掛買單"
+        if row.reason == HELD:
+            later = f"沒買到的 {left} 股已停止續掛，需要的話請取消後重新下單"
         stop_word = {"buy_rejected": "買單被元大拒絕或失敗", "buy_deleted_at_broker": "買單在元大被刪除"}.get(stop, "")
         if row.state == "cancel_requested":
             pass

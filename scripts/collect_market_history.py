@@ -31,11 +31,16 @@ COLUMNS = ('code', 'name', 'open', 'high', 'low', 'close', 'shares', 'value', 's
 FIELDS = {'sii': ('證券代號', '證券名稱', '開盤價', '最高價', '最低價', '收盤價', '成交股數', '成交金額',
                   '漲跌(+/-)', '漲跌價差', None),
           'otc': ('代號', '名稱', '開盤', '最高', '最低', '收盤', '成交股數', '成交金額(元)', None, '漲跌', '次日參考價')}
-PAUSE_SECONDS = {'sii': 3.5, 'otc': 3.0}
+PAUSE_SECONDS = {'sii': 3.5, 'otc': 4.0}
+# TPEx left about a third of the requests unanswered on 2026-12-31, for minutes at a time: ask for
+# the same day again after these waits, and rest before going on when several days fail in a row.
+RETRY_SECONDS = (10, 60)
+REST_SECONDS = 600
+MAX_RESTS = 3
 MIN_COMPANIES = 500
 FINAL_AFTER_DAYS = 10
 OLDEST = date(2010, 1, 1)
-MAX_FAILURES = 5   # In a row: the exchange is not answering, try again in the next run.
+MAX_FAILURES = 5   # Days in a row, each asked three times: the exchange is not answering.
 TWSE_DELISTED = 'https://openapi.twse.com.tw/v1/company/suspendListingCsvAndHtml'
 TPEX_DELISTED = 'https://www.tpex.org.tw/www/zh-tw/company/deListed'
 
@@ -78,10 +83,16 @@ def write(path, rows):
     part.replace(path)
 
 
+def unanswered(error):
+    """No answer, or a server error (5xx). Anything the exchange did answer is not worth repeating."""
+    status = getattr(getattr(error, 'response', None), 'status_code', None)
+    return isinstance(error, requests.RequestException) and (status is None or status >= 500)
+
+
 def collect(root, market, start, end, deadline, *, today=None, get=fetch, sleep=time.sleep, clock=time.monotonic):
     today = today or datetime.now(TAIPEI).date()
     result = {'saved': 0, 'closed': 0, 'failed': [], 'stopped': None}
-    in_a_row = 0
+    in_a_row = rests = 0
     day = end + timedelta(1)
     while day > start:
         day -= timedelta(1)
@@ -93,7 +104,16 @@ def collect(root, market, start, end, deadline, *, today=None, get=fetch, sleep=
             result['stopped'] = 'time'
             break
         try:
-            rows = rows_of(market, get(market, day), day)
+            for wait in (*RETRY_SECONDS, None):
+                try:
+                    payload = get(market, day)
+                    break
+                except requests.RequestException as error:
+                    if wait is None or not unanswered(error) or clock() + wait > deadline:
+                        raise
+                    result['retries'] = result.get('retries', 0) + 1
+                    sleep(wait)
+            rows = rows_of(market, payload, day)
             if rows is None and (today - day).days < FINAL_AFTER_DAYS:
                 result['empty_recent'] = result.get('empty_recent', 0) + 1
             elif rows is None:
@@ -103,7 +123,7 @@ def collect(root, market, start, end, deadline, *, today=None, get=fetch, sleep=
             else:
                 write(done, rows)
                 result['saved'] += 1
-            in_a_row = 0
+            in_a_row = rests = 0
         except SourceBlocked as error:
             result['stopped'] = str(error)
             break
@@ -111,9 +131,14 @@ def collect(root, market, start, end, deadline, *, today=None, get=fetch, sleep=
             result['failed'].append(f'{day} {type(error).__name__}')
             in_a_row += 1
             if in_a_row == MAX_FAILURES:
-                result['stopped'] = 'failures'
-                break
-            sleep(20)
+                # Waiting helps an exchange that does not answer, not one that answers something else.
+                if not unanswered(error) or rests == MAX_RESTS or clock() + REST_SECONDS > deadline:
+                    result['stopped'] = 'failures'
+                    break
+                rests, in_a_row = rests + 1, 0
+                sleep(REST_SECONDS)
+            else:
+                sleep(20)
         sleep(PAUSE_SECONDS[market])
     return result
 
@@ -157,6 +182,7 @@ def main(argv=None):
     today = datetime.now(TAIPEI).date()
     if not OLDEST <= args.start < today:
         parser.error(f'--start must be from {OLDEST} to yesterday')
+    deadline = time.monotonic() + args.minutes * 60
     lists = args.root / 'delisted' / f'{today}-from-{args.start.year}.json'
     if not lists.exists():
         try:
@@ -167,7 +193,6 @@ def main(argv=None):
             lists.write_text(json.dumps(found, ensure_ascii=False, indent=0) + '\n')
         except (requests.RequestException, SourceBlocked, ValueError, KeyError, StopIteration) as error:
             print(f'delisting lists not saved, the next run tries again: {type(error).__name__}')
-    deadline = time.monotonic() + args.minutes * 60
     # Yesterday at the latest: today's report may still be missing, which looks like a closed day.
     end = today - timedelta(1)
     with ThreadPoolExecutor(2) as pool:   # One polite request at a time per exchange.

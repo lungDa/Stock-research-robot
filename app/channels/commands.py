@@ -121,6 +121,7 @@ def order_command(user, command, arg):
             return '目前沒有系統下單。'
         words = {'armed': '待買進', 'active': '掛買單中', 'holding': '持有中，掛賣單', 'cancel_requested': '取消中',
                  'done': '已結束', 'cancelled': '已取消', 'frozen': '已暫停（需人工確認）', 'expired': '已過期未送',
+                 'rebuy_held': '已停止續掛買單，賣單照常（股數對不上，請看元大 App）',
                  'cancel_unsettled': '已取消（那天沒完成對帳，股數以元大 App 為準）'}
         lines = []
         for row in rows[:10]:

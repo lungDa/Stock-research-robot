@@ -681,7 +681,8 @@ def test_early_ready_counts_codes_the_dated_report_lists_without_a_trade():
     assert not j._snapshots_complete({'TW': tw, 'TWO': two}, target, universe)
 
 
-def test_research_archive_is_written_after_every_push(monkeypatch):
+@pytest.mark.parametrize('budget, kept', [(90, ['archive factors','archive four']), (-1, [])])
+def test_research_archive_is_written_after_every_push(monkeypatch, budget, kept):
     from app.day_trader import reporting
     from app.services import factor_archive
     from app.providers import taiwan_official
@@ -703,6 +704,7 @@ def test_research_archive_is_written_after_every_push(monkeypatch):
     monkeypatch.setattr(factor_archive,'keep_factors',failed)
     monkeypatch.setattr(factor_archive,'keep',lambda *a:order.append('archive four') or 'kept')
     def sleep(seconds):clock['now']+=timedelta(seconds=seconds)
+    monkeypatch.setattr(j,'ARCHIVE_SECONDS',budget)
     result=j.run('evening',False,clock['now'],catch_up=True,early=True,sleep=sleep)
     assert result['status']=='sent'   # A failed archive changes nothing for the reports.
-    assert order==['top10','four','archive factors','archive four']
+    assert order==['top10','four',*kept]
