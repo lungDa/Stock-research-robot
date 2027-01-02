@@ -22,7 +22,7 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 TAIPEI = ZoneInfo('Asia/Taipei')
-LOG = logging.getLogger(__name__)
+LOG = logging.getLogger('uvicorn.error')  # Render shows only uvicorn's logger (as spark_live).
 PREFIX = 'scheduler:v1:'
 TICK = 20
 # (workflow file, Taipei (hour, minute) times, weekdays (Mon=0) or None for every day,

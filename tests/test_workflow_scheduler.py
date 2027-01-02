@@ -143,3 +143,7 @@ def test_shutdown_leaves_the_next_slot_unclaimed():
     assert len(ws.slots(local(2026, 12, 31, 17, 12), ws.SCHEDULE)) == 2   # Two slots due at once.
     s.tick()
     assert len(claimed) == 1
+
+
+def test_logs_go_to_the_logger_render_shows():
+    assert ws.LOG.name == 'uvicorn.error'
