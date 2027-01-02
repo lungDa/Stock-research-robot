@@ -103,3 +103,22 @@ def test_a_409_re_acceptance_has_no_known_time(monkeypatch):
     entry = saved['k']['messages'][0]
     assert entry['accepted_at'] is None and entry['sent'] is True
     assert stats.judge([saved['k']], datetime(2026, 12, 30, 11, 30, tzinfo=TPE))['state'] == 'unknown'
+
+
+def test_more_than_a_minute_early_is_early_and_not_on_time():
+    day = '2026-12-31'
+    top10 = datetime(2026, 12, 31, 19, 30, tzinfo=TPE)
+    assert stats.judge([outbox(at(day, 19, 28, 0))], top10) == {'state': 'early', 'delay_min': -2.0, 'recipients': 1}
+    assert stats.judge([outbox(at(day, 19, 29, 30))], top10)['state'] == 'on_time'
+    counts, rate = stats.summarize({day: {'top10_evening': {'state': 'early'}}, '2026-12-30': {'top10_evening': {'state': 'on_time'}}})
+    assert rate['top10_evening'] == {'on_time_of_sent': 0.5, 'on_time_of_due': 0.5, 'samples': 2}
+
+
+def test_the_digest_is_on_time_from_18_17_to_19_02(monkeypatch):
+    day = '2026-12-31'
+    for when, state in (((18, 41, 12), 'on_time'), ((18, 10, 0), 'early'), ((19, 3, 0), 'late')):
+        boxes = {f'watch_digest:outbox:{day}:u1': outbox(at(day, *when))}
+        read, read_prefix, write, written = fake_store(boxes)
+        monkeypatch.setattr(stats, 'session', lambda d, r: str(d) == day)
+        stats.run(datetime(2026, 12, 31, 20, 10, tzinfo=TPE), read_prefix=read_prefix, read=read, write=write)
+        assert written[stats.HISTORY]['days'][day]['digest']['state'] == state, when
