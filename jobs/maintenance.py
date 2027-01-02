@@ -17,6 +17,7 @@ RETENTION={
     'line:queue:':3600,
     'watch_digest:outbox:':7*86400,'recommendations:outbox:':7*86400,'four_rankings:outbox:':7*86400,
     RANKING_ACCEPTANCE_PREFIX:30*86400,
+    'scheduler:v1:':30*86400,   # app.services.workflow_scheduler slot claims ('at')
     GITHUB_RANKING_LATEST_PREFIX:30*86400,
 }
 
